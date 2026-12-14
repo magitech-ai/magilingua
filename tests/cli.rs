@@ -898,3 +898,27 @@ fn nested_write_creates_directories_inside_root() {
         "deep"
     );
 }
+
+#[test]
+fn deep_enum_print_is_bounded() {
+    // Rendering a 600-deep value must elide past the depth bound
+    // (512, mirroring E0607) instead of recursing unbounded — the
+    // old twin traversals stack-overflowed on sufficiently deep
+    // values reachable from ordinary print/str/interpolation.
+    let dir = TempDir::new("deep-print");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { Leaf(Int), Node(T) }\nfn main() {\n let mut a = T.Leaf(0)\n let mut i = 0\n while i < 600 {\n  a = T.Node(a)\n  i = i + 1\n }\n print(str(a))\n print(\"done\")\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout(&output);
+    assert!(text.contains('…'), "deep render must elide: {text:.100}");
+    assert!(text.ends_with("done\n"), "got: {text:.100}");
+    assert!(!text.contains("Leaf"), "leaf past the bound must be elided");
+}

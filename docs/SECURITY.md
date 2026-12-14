@@ -65,6 +65,12 @@ and protecting secrets the operator deliberately placed inside
   concatenation doubling, `range` materialization up to the step budget).
   Hosts running hostile code should also set memory limits (cgroups,
   `ulimit`) around the process.
+- **Deep-value teardown.** Rendering and equality over values are
+  depth-bounded (elision past 512, `E0607` trap), but dropping an
+  ultra-deep `Rc` chain at interpreter shutdown still recurses in
+  `Drop`; a program that builds a ~100k-deep value within its step
+  budget can abort the process while exiting, after producing its
+  output. Tracked in ROADMAP (flattened teardown).
 - **Interpreter trust.** The Rust interpreter is part of the trusted
   computing base. It is ~2k lines in `src/runtime.rs`, depends only on
   `std`, and is exercised by end-to-end tests including a

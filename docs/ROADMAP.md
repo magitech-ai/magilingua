@@ -38,12 +38,19 @@ ease. Nothing here is implied to exist today.
       ASTs. The load-pipeline fuzzing intentionally covers source input only;
       lexer diagnostics stop that input before parsing/checking. Acceptor:
       Magilingua maintainers; phase: v0.2 hardening.
-- [ ] Depth-guard `Value::display`/`debug` rendering: self-referential
-      values (a list pushed into itself) recurse unbounded today and
-      can overflow the stack when printed or stringified. Needs
-      runtime probes (load-pipeline fuzzing cannot reach it). Deferred
-      from the diagnostic-catalogue deepening, where equality got the
-      same treatment (`E0607` trap).
+- [x] Depth-guard `Value::display`/`debug` rendering: one bounded
+      traversal owns depth (512, mirroring `E0607`), ancestor-cycle
+      elision, and a 10,000-node budget; past any bound a subtree
+      renders as `…`. Pinned by unit tests (cyclic/deep/shallow) and
+      a CLI deep-print test. Deferred from the diagnostic-catalogue
+      deepening, where equality got the same treatment (`E0607` trap).
+- [ ] Flatten deep-value teardown: dropping an ultra-deep `Rc` chain
+      (constructible within the step budget, e.g. a 100k-deep list)
+      recurses in `Drop` and can overflow the stack at interpreter
+      shutdown, after output. Rendering and equality are bounded;
+      drop (and derived recursive `Clone` of non-`Rc` payloads)
+      remain. Needs an explicit teardown walk or depth-accounted
+      construction limit.
 - [ ] Split catch-all `E0606` into granular runtime codes (loop
       control outside a loop, invalid assignment target, unknown name
       at runtime, ...). Deferred from the diagnostic-catalogue
