@@ -788,6 +788,39 @@ fn allocation_budget_charges_record_and_enum_constructors() {
 }
 
 #[test]
+fn enum_clone_push_loop_completes_under_budget() {
+    // B4 regression: enum clones are Rc bumps, so pushing the same
+    // enum 5,000 times retains pointer bumps (~24 charged/push),
+    // not a deep payload copy per push. Completes under 1MB.
+    let dir = TempDir::new("alloc-enum-push");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { V(List<Int>) }\nfn main() {\n let e = T.V(range(0, 200))\n let mut xs = [e]\n let mut j = 0\n while j < 5000 {\n  push(xs, e)\n  j = j + 1\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "1000000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("\"ok\":true"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn allocation_budget_traps_range_materialization() {
     let dir = TempDir::new("alloc-range");
     let file = dir.write(

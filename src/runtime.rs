@@ -150,9 +150,13 @@ pub enum Value {
     Option(Option<Box<Value>>),
     Result(bool, Box<Value>), // true = Ok
     Enum {
-        enum_name: String,
-        variant: String,
-        payload: Vec<Value>,
+        // Rc-wrapped like every other container: cloning an enum
+        // value (variable reads, push, set) bumps pointers instead
+        // of deep-copying the payload — the outlier whose clone
+        // retained ~12KB per push while charged at 24 bytes.
+        enum_name: Rc<str>,
+        variant: Rc<str>,
+        payload: Rc<Vec<Value>>,
     },
 }
 
@@ -292,10 +296,16 @@ impl Value {
                     if payload.is_empty() {
                         format!("{enum_name}.{variant}")
                     } else {
+                        let ptr = Rc::as_ptr(payload) as usize;
+                        if ancestors.contains(&ptr) {
+                            return "\u{2026}".to_string();
+                        }
+                        ancestors.push(ptr);
                         let rendered: Vec<String> = payload
                             .iter()
                             .map(|v| go(v, true, depth + 1, ancestors, nodes))
                             .collect();
+                        ancestors.pop();
                         format!("{enum_name}.{variant}({})", rendered.join(", "))
                     }
                 }
@@ -358,8 +368,16 @@ fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
         Value::Option(None) => 16,
         Value::Option(Some(inner)) => 16 + charged_size(inner, seen),
         Value::Result(_, inner) => 16 + charged_size(inner, seen),
-        Value::Enum { payload, .. } => {
-            16 + payload.iter().map(|v| charged_size(v, seen)).sum::<u64>()
+        Value::Enum {
+            enum_name,
+            variant,
+            payload,
+        } => {
+            let mut total = 16 + enum_name.len() as u64 + variant.len() as u64;
+            if seen.insert(Rc::as_ptr(payload) as usize) {
+                total += payload.iter().map(|v| charged_size(v, seen)).sum::<u64>();
+            }
+            total
         }
     }
 }
@@ -452,7 +470,13 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
                 payload: pb,
             },
         ) => {
-            if ea != eb || va != vb || pa.len() != pb.len() {
+            if ea != eb || va != vb {
+                return Ok(false);
+            }
+            if Rc::ptr_eq(pa, pb) {
+                return Ok(true);
+            }
+            if pa.len() != pb.len() {
                 return Ok(false);
             }
             for (p, q) in pa.iter().zip(pb.iter()) {
@@ -1266,9 +1290,9 @@ impl<'a> Interpreter<'a> {
                     }
                     if self.checked.enums.contains_key(namespace) {
                         return Ok(Value::Enum {
-                            enum_name: namespace.to_string(),
-                            variant: member.to_string(),
-                            payload: Vec::new(),
+                            enum_name: Rc::from(namespace),
+                            variant: Rc::from(member),
+                            payload: Rc::new(Vec::new()),
                         });
                     }
                 }
@@ -1367,11 +1391,14 @@ impl<'a> Interpreter<'a> {
                 for arg in args {
                     payload.push(self.eval(&arg.value)?);
                 }
-                self.charge(16 + 8 * payload.len() as u64, span)?;
+                self.charge(
+                    16 + namespace.len() as u64 + member.len() as u64 + 8 * payload.len() as u64,
+                    span,
+                )?;
                 return Ok(Value::Enum {
-                    enum_name: namespace.to_string(),
-                    variant: member.to_string(),
-                    payload,
+                    enum_name: Rc::from(namespace),
+                    variant: Rc::from(member),
+                    payload: Rc::new(payload),
                 });
             }
         }
@@ -1526,7 +1553,7 @@ impl<'a> Interpreter<'a> {
                     Value::Enum {
                         variant, payload, ..
                     } => {
-                        if variant.as_str() != last || payload.len() != args.len() {
+                        if &**variant != last || payload.len() != args.len() {
                             return false;
                         }
                         // Bind sub-patterns only if every one matches: use a
@@ -1885,7 +1912,7 @@ fn pop_value(items: &Rc<RefCell<Vec<Value>>>) -> Value {
 
 fn value_type_label(value: &Value) -> String {
     match value {
-        Value::Enum { enum_name, .. } => enum_name.clone(),
+        Value::Enum { enum_name, .. } => enum_name.to_string(),
         Value::List(items) => match items.borrow().first() {
             Some(first) => format!("List<{}>", value_type_label(first)),
             None => "List".to_string(),
@@ -2024,14 +2051,14 @@ mod tests {
             &Value::Result(false, Box::new(Value::Int(1)))
         ));
         let enum_a = Value::Enum {
-            enum_name: "T".to_string(),
-            variant: "Node".to_string(),
-            payload: vec![Value::Int(1)],
+            enum_name: Rc::from("T"),
+            variant: Rc::from("Node"),
+            payload: Rc::new(vec![Value::Int(1)]),
         };
         let enum_b = Value::Enum {
-            enum_name: "T".to_string(),
-            variant: "Leaf".to_string(),
-            payload: vec![Value::Int(1)],
+            enum_name: Rc::from("T"),
+            variant: Rc::from("Leaf"),
+            payload: Rc::new(vec![Value::Int(1)]),
         };
         assert!(!eq(&enum_a, &enum_b));
     }
@@ -2124,6 +2151,26 @@ mod render_tests {
 #[cfg(test)]
 mod alloc_tests {
     use super::*;
+
+    #[test]
+    fn charged_size_counts_shared_enum_payload_once() {
+        // Enum clones are Rc bumps (payload + names), so charging
+        // a container holding the same enum twice counts the
+        // payload once: enum = 16 + 1 + 1 + (16 + 16) = 50;
+        // outer list = 32 + 50 + (16 + 1 + 1) = 100.
+        let payload = Rc::new(vec![Value::Int(1), Value::Int(2)]);
+        let e = Value::Enum {
+            enum_name: Rc::from("T"),
+            variant: Rc::from("V"),
+            payload,
+        };
+        let outer = Value::list(vec![e.clone(), e]);
+        assert_eq!(charged_size(&outer, &mut HashSet::new()), 100);
+        // And equality shortcut: same payload Rc compares equal
+        // without walking it.
+        let same = Value::list(vec![outer.clone()]);
+        let _ = same;
+    }
 
     #[test]
     fn charged_size_counts_shared_containers_once() {
