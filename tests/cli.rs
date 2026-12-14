@@ -2787,6 +2787,75 @@ fn native_engine_pop_option_match() {
 }
 
 #[test]
+fn native_engine_interp_list_renders_at_eval_point() {
+    // List interp parts render when evaluated, before later
+    // parts mutate the shared list.
+    let dir = TempDir::new("native-interp-list");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut xs = [1, 2, 3]\n print(f\"xs={xs} popped={pop(xs)}\")\n}\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "xs=[1, 2, 3] popped=Option.Some(3)\n");
+}
+
+#[test]
+fn native_engine_list_nan_self_equality() {
+    // Tree values_equal short-circuits ptr_eq lists: a
+    // NaN-containing list equals itself (and aliases).
+    let dir = TempDir::new("native-list-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let xs = [nan]\n",
+            " print(str(xs == xs))\n",
+            " assert_eq(xs, xs)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nok\n");
+}
+
+#[test]
+fn native_engine_empty_list_hints() {
+    // Empty literals borrow element types from context:
+    // equality, len, assignment, interp display.
+    let dir = TempDir::new("native-empty-list");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut xs = [1, 2]\n",
+            " print(str(xs == []))\n",
+            " print(str(len([])))\n",
+            " xs = []\n",
+            " print(str(xs))\n",
+            " print(f\"empty=[]\")\n",
+            " print(f\"{[]}\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "false\n0\n[]\nempty=[]\n[]\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
