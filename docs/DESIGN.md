@@ -131,9 +131,16 @@ principles rather than patches.
 - **Zero dependencies.** Hand-written lexer/parser/checker/interpreter
   in Rust, `std` only. The supply chain of a tool that executes
   agent-generated code should be empty.
-- **Tree-walking interpreter (v0.1).** Correctness and auditability
-  first; fib(25) in 0.09 s release shows it is not a toy, but native
-  speed claims wait for a bytecode/native backend (roadmap).
+- **Three engines, one semantics.** The tree-walking interpreter is
+  the reference oracle (correctness and auditability first); the
+  bytecode VM and the native AOT backend (`--engine native`, a
+  bounded fail-closed subset transpiling to self-contained Rust
+  via a `rustc` subprocess) must match it observably — identical
+  traps/messages/charges except documented step-trap points —
+  enforced by differential tests and a differential fuzz harness.
+  The native backend's subset boundaries (recursive enums, deep
+  container nesting, a configured library host) are enumerated in
+  `docs/ROADMAP.md` v0.5 and `docs/SECURITY.md`.
 - **Not built on Animas.** See the README's "Relationship to Animas":
   the trusted base must stay small, and a Python async kernel is the
   wrong shape for a sandboxed language runtime. The future seam is
