@@ -200,15 +200,15 @@ fn run_native_source(source: &str) -> RunResult {
         .arg(&bin_path)
         .arg(&src_path)
         .output();
-    if let Ok(out) = &compiled {
-        if !out.status.success() {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            compiled = Command::new("rustc")
-                .args(["-O", "--edition", "2021", "-o"])
-                .arg(&bin_path)
-                .arg(&src_path)
-                .output();
-        }
+    if let Ok(out) = &compiled
+        && !out.status.success()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        compiled = Command::new("rustc")
+            .args(["-O", "--edition", "2021", "-o"])
+            .arg(&bin_path)
+            .arg(&src_path)
+            .output();
     }
     let compiled = match compiled {
         Ok(out) if out.status.success() => out,
