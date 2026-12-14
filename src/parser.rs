@@ -29,10 +29,22 @@ pub fn parse(tokens: Vec<Token>, comments: Vec<Comment>) -> ParseOutput {
     }
 }
 
+/// Maximum expression/type/pattern nesting. The AST is walked recursively
+/// by the checker, the interpreter, the formatter, and Rust's own drop
+/// glue; bounding depth at parse time keeps every later stage stack-safe
+/// on adversarial input (see tests/fuzz_harness.rs).
+const MAX_DEPTH: usize = 100;
+
+/// Maximum operators in one flat binary chain (`a + b + c + ...`). Such a
+/// chain builds a left-deep tree whose depth is its length, so it needs
+/// its own bound independent of nesting depth.
+const MAX_CHAIN: usize = 512;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: Vec<Diagnostic>,
+    depth: usize,
 }
 
 impl Parser {
@@ -41,6 +53,7 @@ impl Parser {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -83,6 +96,24 @@ impl Parser {
 
     fn last_end(&self) -> usize {
         self.tokens[self.pos.saturating_sub(1)].span.end
+    }
+
+    fn enter(&mut self) -> Result<(), ()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            self.error(
+                "E0208",
+                "expression nested too deeply (limit 100)",
+                self.peek_span(),
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>, span: Span) -> Diagnostic {
@@ -395,6 +426,13 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, ()> {
+        self.enter()?;
+        let result = self.parse_block_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, ()> {
         let open = self.expect(&TokenKind::LBrace, "`{` to start a block")?;
         let mut stmts = Vec::new();
         self.skip_newlines();
@@ -523,11 +561,15 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ()> {
-        self.parse_binary(0)
+        self.enter()?;
+        let result = self.parse_binary(0);
+        self.leave();
+        result
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ()> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 TokenKind::Or => BinOp::Or,
@@ -550,6 +592,15 @@ impl Parser {
                 break;
             }
             self.advance();
+            chain += 1;
+            if chain > MAX_CHAIN {
+                self.error(
+                    "E0208",
+                    "expression chain too long (limit 512 operators); split it into steps",
+                    self.peek_span(),
+                );
+                return Err(());
+            }
             self.skip_newlines();
             let rhs = self.parse_binary(prec + 1)?;
             let span = lhs.span.merge(rhs.span);
@@ -563,7 +614,10 @@ impl Parser {
         match self.peek() {
             TokenKind::Minus => {
                 self.advance();
-                let operand = self.parse_unary()?;
+                self.enter()?;
+                let operand = self.parse_unary();
+                self.leave();
+                let operand = operand?;
                 let span = Span::new(start, operand.span.end);
                 Ok(Expr::new(
                     ExprKind::Unary(UnOp::Neg, Box::new(operand)),
@@ -572,7 +626,10 @@ impl Parser {
             }
             TokenKind::Not => {
                 self.advance();
-                let operand = self.parse_unary()?;
+                self.enter()?;
+                let operand = self.parse_unary();
+                self.leave();
+                let operand = operand?;
                 let span = Span::new(start, operand.span.end);
                 Ok(Expr::new(
                     ExprKind::Unary(UnOp::Not, Box::new(operand)),
@@ -796,6 +853,15 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> Result<Expr, ()> {
+        // `else if` chains recurse through here directly, bypassing the
+        // parse_expr guard, so count them too.
+        self.enter()?;
+        let result = self.parse_if_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_if_inner(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::If, "`if`")?.span.start;
         let cond = self.parse_expr()?;
         self.skip_newlines();
@@ -870,6 +936,13 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
+        self.enter()?;
+        let result = self.parse_pattern_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, ()> {
         let token = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
         match token.kind {
             TokenKind::Ident(name) => {
@@ -977,6 +1050,13 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
+        self.enter()?;
+        let result = self.parse_type_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_type_inner(&mut self) -> Result<TypeExpr, ()> {
         let token = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
         match token.kind {
             TokenKind::Ident(name) => {

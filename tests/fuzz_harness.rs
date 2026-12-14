@@ -1,0 +1,347 @@
+//! Bounded, deterministic mutation fuzzing for the load pipeline
+//! (lexer -> parser -> checker). The toolchain's contract: *no input
+//! may panic or hang* — every failure is a named diagnostic.
+//!
+//! Design (per docs/DESIGN.md principles): one harness, one corpus
+//! home (`fuzz/corpus/` plus the shipped examples/bench programs as
+//! seeds — read, never copied), one deterministic PRNG. The same
+//! harness runs in `cargo test` locally and in CI via scripts/gate.sh;
+//! raise MAGILINGUA_FUZZ_ITERS for deeper local runs.
+//!
+//! Non-goal for now: libFuzzer/cargo-fuzz coverage-guided fuzzing
+//! (needs nightly + a sys crate, breaking the zero-dependency rule).
+//! If a future consumer needs it, this harness stays as the
+//! regression-seed runner: every crash found anywhere becomes a
+//! corpus seed here first.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+
+const DEFAULT_ITERS: usize = 6_000;
+const MAX_INPUT_CHARS: usize = 8192;
+
+const FRAGMENTS: &[&str] = &[
+    "fn ",
+    "let ",
+    "let mut ",
+    "match ",
+    "if ",
+    "else",
+    "while ",
+    "for ",
+    "return ",
+    "break",
+    "enum ",
+    "type ",
+    "test ",
+    "requires(",
+    "ensures(",
+    "effects(",
+    "io",
+    "fs",
+    "(",
+    ")",
+    "{",
+    "}",
+    "[",
+    "]",
+    ",",
+    ":",
+    ";",
+    ".",
+    "?",
+    "=>",
+    "->",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "=",
+    "\"",
+    "f\"",
+    "\\",
+    "\\n",
+    "{interpolate}",
+    "{{",
+    "}}",
+    "\n",
+    " ",
+    "main",
+    "Int",
+    "List<",
+    "Option",
+    "Result",
+    "Some",
+    "None",
+    "999999999999999999999999999",
+    "1e999",
+    "_",
+    "é",
+    "🎉",
+    "\0",
+    "#",
+    "##",
+    "'",
+    "`",
+    "true",
+    "false",
+    "nil",
+    "and",
+    "or",
+    "not",
+];
+
+fn iterations() -> usize {
+    std::env::var("MAGILINGUA_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_ITERS)
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() % bound as u64) as usize
+    }
+}
+
+fn corpus_inputs() -> Vec<String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut inputs: Vec<String> = Vec::new();
+    let add_dir = |inputs: &mut Vec<String>, dir: &str, suffix: &str| {
+        let path = root.join(dir);
+        let mut entries: Vec<PathBuf> = match std::fs::read_dir(&path) {
+            Ok(read) => read.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+            Err(_) => Vec::new(),
+        };
+        entries.sort();
+        for entry in entries {
+            if entry.extension().is_some_and(|ext| ext == suffix)
+                && let Ok(text) = std::fs::read_to_string(&entry)
+            {
+                inputs.push(text);
+            }
+        }
+    };
+    add_dir(&mut inputs, "fuzz/corpus", "magilingua");
+    add_dir(&mut inputs, "examples", "magilingua");
+    add_dir(&mut inputs, "bench", "magilingua");
+    // Inline degenerate seeds: empty, whitespace/control, lone tokens.
+    for seed in [
+        "",
+        "\n\n\n",
+        "fn",
+        "(",
+        "}",
+        "\"unterminated",
+        "f\"{",
+        "f\"{x",
+        "\u{0}\u{1}\u{2}",
+        "é🎉🎉é",
+        "let x = ",
+        "fn main() {",
+        "match",
+        "1 +",
+        "a ?",
+        "////",
+        "####",
+        "List<",
+        "type T = List<List<List<",
+    ] {
+        inputs.push(seed.to_string());
+    }
+    inputs
+}
+
+fn hex_dump(input: &str) -> String {
+    input.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_case(input: &str, context: &str) {
+    let result = catch_unwind(AssertUnwindSafe(|| magilingua::load("fuzz", input)));
+    match result {
+        Ok(loaded) => {
+            for diag in &loaded.diagnostics {
+                if let Some(span) = diag.span {
+                    assert!(
+                        span.start <= span.end && span.end <= input.len() + 1,
+                        "diagnostic {} span {span:?} out of bounds for input len {} ({context})",
+                        diag.code,
+                        input.len()
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            panic!(
+                "toolchain panicked on fuzz input ({context}); \
+                 reproduce with input_hex={}",
+                hex_dump(input)
+            );
+        }
+    }
+}
+
+fn mutate(rng: &mut Rng, base: &str) -> String {
+    match rng.below(8) {
+        0 => {
+            // Token soup: random fragments joined.
+            let count = 1 + rng.below(40);
+            let mut out = String::new();
+            for _ in 0..count {
+                out.push_str(FRAGMENTS[rng.below(FRAGMENTS.len())]);
+            }
+            out
+        }
+        1 => {
+            // Truncation at a char boundary.
+            let chars: Vec<char> = base.chars().collect();
+            if chars.is_empty() {
+                return String::new();
+            }
+            let keep = rng.below(chars.len());
+            chars[..keep].iter().collect()
+        }
+        2 => {
+            // Char flips from the fragment alphabet.
+            let mut chars: Vec<char> = base.chars().collect();
+            if chars.is_empty() {
+                return base.to_string();
+            }
+            for _ in 0..(1 + rng.below(8)) {
+                let i = rng.below(chars.len());
+                let frag = FRAGMENTS[rng.below(FRAGMENTS.len())];
+                chars[i] = frag.chars().next().unwrap_or('?');
+            }
+            chars.into_iter().collect()
+        }
+        3 => {
+            // Insert a fragment.
+            let chars: Vec<char> = base.chars().collect();
+            let at = if chars.is_empty() {
+                0
+            } else {
+                rng.below(chars.len() + 1)
+            };
+            let frag = FRAGMENTS[rng.below(FRAGMENTS.len())];
+            let mut out: String = chars[..at].iter().collect();
+            out.push_str(frag);
+            out.extend(&chars[at..]);
+            out
+        }
+        4 => {
+            // Delete a slice.
+            let chars: Vec<char> = base.chars().collect();
+            if chars.is_empty() {
+                return String::new();
+            }
+            let start = rng.below(chars.len());
+            let end = (start + rng.below(64)).min(chars.len());
+            let mut kept: Vec<char> = chars[..start].to_vec();
+            kept.extend_from_slice(&chars[end..]);
+            kept.into_iter().collect()
+        }
+        5 => {
+            // Duplicate a slice.
+            let chars: Vec<char> = base.chars().collect();
+            if chars.is_empty() {
+                return String::new();
+            }
+            let start = rng.below(chars.len());
+            let end = (start + 1 + rng.below(64)).min(chars.len());
+            let mut out: String = chars[..end].iter().collect();
+            out.extend(&chars[start..end]);
+            out.extend(&chars[end..]);
+            out
+        }
+        6 => {
+            // Raw byte flips (lossy UTF-8 repair keeps a valid String).
+            let mut bytes = base.as_bytes().to_vec();
+            if bytes.is_empty() {
+                return String::new();
+            }
+            for _ in 0..(1 + rng.below(8)) {
+                let i = rng.below(bytes.len());
+                bytes[i] = rng.next_u64() as u8;
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        _ => {
+            // Swap two slices.
+            let chars: Vec<char> = base.chars().collect();
+            if chars.len() < 4 {
+                return base.to_string();
+            }
+            let mut chars = chars;
+            let a = rng.below(chars.len());
+            let b = rng.below(chars.len());
+            chars.swap(a, b);
+            chars.into_iter().collect()
+        }
+    }
+}
+
+#[test]
+fn corpus_never_panics_and_is_deterministic() {
+    let inputs = corpus_inputs();
+    assert!(!inputs.is_empty(), "fuzz corpus must not be empty");
+    for (i, input) in inputs.iter().enumerate() {
+        run_case(input, &format!("corpus[{i}]"));
+        // Determinism: the same input yields the same diagnostic codes.
+        let first: Vec<String> = magilingua::load("fuzz", input)
+            .diagnostics
+            .iter()
+            .map(|d| d.code.clone())
+            .collect();
+        let second: Vec<String> = magilingua::load("fuzz", input)
+            .diagnostics
+            .iter()
+            .map(|d| d.code.clone())
+            .collect();
+        assert_eq!(
+            first, second,
+            "nondeterministic diagnostics for corpus[{i}]"
+        );
+    }
+}
+
+#[test]
+fn mutations_never_panic() {
+    let corpus = corpus_inputs();
+    let iters = iterations();
+    let seed = std::env::var("MAGILINGUA_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0xA17C_7F00_D15E_0001);
+    let mut rng = Rng(seed);
+    for iter in 0..iters {
+        let base = &corpus[rng.below(corpus.len())];
+        let mut mutated = mutate(&mut rng, base);
+        if mutated.chars().count() > MAX_INPUT_CHARS {
+            mutated = mutated.chars().take(MAX_INPUT_CHARS).collect();
+        }
+        if std::env::var_os("MAGILINGUA_FUZZ_DEBUG").is_some() {
+            eprintln!("iter {iter} hex={}", hex_dump(&mutated));
+        }
+        run_case(&mutated, &format!("mutation iter {iter}"));
+    }
+}

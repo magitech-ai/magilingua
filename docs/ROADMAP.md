@@ -6,8 +6,17 @@ ease. Nothing here is implied to exist today.
 
 ## v0.2 — hardening
 
-- [ ] Fuzz targets for lexer/parser/checker (libFuzzer via cargo-fuzz);
-      the parser must never panic on adversarial input.
+- [x] Fuzzing for the lexer/parser/checker: deterministic in-repo
+      mutation harness (`tests/fuzz_harness.rs`) + corpus
+      (`fuzz/corpus/`), run bounded in the gate/CI on every change
+      (raise `MAGILINGUA_FUZZ_ITERS`/`MAGILINGUA_FUZZ_SEED` locally
+      for deeper campaigns). Found and fixed unbounded-recursion
+      stack overflows (deep parens/unary/binary chains/types/blocks/
+      else-if/interpolation now produce `E0208`/`E0102` diagnostics);
+      counterfactual: removing the guards makes the harness abort.
+      libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
+      against the zero-dependency rule; revisit if a consumer named
+      nightly toolchain coverage appears.
 - [ ] TOCTOU-safe path resolution (dirfd-relative opens on Linux).
 - [ ] Memory accounting: allocation budget alongside the step budget so
       `range`/concat bombs trap with a named code.
