@@ -3771,7 +3771,24 @@ impl<'a> FnGen<'a> {
                 span,
             ));
         }
-        let (ae, aty) = self.gen_expr(&args[0].value, operand_ctx)?;
+        // Propagate the expected inner type so nested
+        // ctors/`None` adopt the right type (e.g. `Some(None)`
+        // for an `Option<Option<T>>` parameter).
+        let inner_expect: Option<STy> = match (kind, &self.expect) {
+            (Ctor::Some, Some(STy::Option(i))) => Some((**i).clone()),
+            (Ctor::Ok, Some(STy::Result(ok, _))) => Some((**ok).clone()),
+            (Ctor::Err, Some(STy::Result(_, e))) => Some((**e).clone()),
+            _ => None,
+        };
+        let (ae, aty) = match inner_expect {
+            Some(ie) => {
+                let saved = self.expect.replace(ie);
+                let guided = self.gen_expr(&args[0].value, operand_ctx);
+                self.expect = saved;
+                guided?
+            }
+            None => self.gen_expr(&args[0].value, operand_ctx)?,
+        };
         let (s, e) = (span.start, span.end);
         let at = self.fresh("a");
         let (ctor_expr, ty) = match kind {
@@ -4737,9 +4754,11 @@ fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
         ),
         // Maps compare entrywise in key order (both sides are
         // BTreeMaps over the same MgKey order) after the
-        // ptr_eq shortcut.
+        // ptr_eq shortcut. The value comparison is
+        // parenthesized: it may itself be a top-level `||`
+        // form, and `&&` binds tighter than `||`.
         STy::Map(_, v) => format!(
-            "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && {}))",
+            "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && ({})))",
             value_eq_expr(v, "mg_v1", "mg_v2")
         ),
         STy::Option(inner) => format!(
@@ -4762,9 +4781,16 @@ fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
 }
 
 fn fields_eq_expr(fields: &[(String, STy)], a: &str, b: &str) -> String {
+    // Each conjunct is parenthesized: field comparisons may
+    // be top-level `||` forms, and `&&` binds tighter.
     fields
         .iter()
-        .map(|(n, ty)| value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}")))
+        .map(|(n, ty)| {
+            format!(
+                "({})",
+                value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}"))
+            )
+        })
         .collect::<Vec<_>>()
         .join(" && ")
 }

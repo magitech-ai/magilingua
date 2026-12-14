@@ -4374,8 +4374,10 @@ fn native_engine_map_container_values() {
         "prog.magilingua",
         concat!(
             "type P = { v: Float }\n",
+            "type FR = { a: List<Float>, b: Int }\n",
             "enum E { A(Int), B }\n",
             "fn show(m: Map<Str, P>) -> Str { str(m) }\n",
+            "fn take_opt(o: Option<Option<Int>>) -> Str { str(o) }\n",
             "fn main() {\n",
             " let m = [\"a\": [1, 2], \"b\": []]\n",
             " print(str(m))\n",
@@ -4393,6 +4395,12 @@ fn native_engine_map_container_values() {
             " let mut m2: Map<Str, List<Int>> = [:]\n",
             " set(m2, \"k\", [3])\n",
             " print(str(get(m2, \"k\")))\n",
+            " print(str([\"b\": [2]] == [\"c\": [2]]))\n",
+            " print(str([\"a\": [1], \"b\": [2]] == [\"a\": [1], \"c\": [2]]))\n",
+            " let shared_list = [nan]\n",
+            " print(str(FR(a: shared_list, b: 1) == FR(a: shared_list, b: 2)))\n",
+            " print(str(FR(a: shared_list, b: 1) == FR(a: shared_list, b: 1)))\n",
+            " print(take_opt(Some(None)))\n",
             " print(\"ok\")\n",
             "}\n",
         ),
@@ -4404,7 +4412,7 @@ fn native_engine_map_container_values() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "[\"a\": [1, 2], \"b\": []]\n[1, 2]\n[1: E.A(9), 2: E.B]\n[\"x\": { v: 1.5 }]\ntrue\nfalse\nOption.Some([3])\nok\n"
+        "[\"a\": [1, 2], \"b\": []]\n[1, 2]\n[1: E.A(9), 2: E.B]\n[\"x\": { v: 1.5 }]\ntrue\nfalse\nOption.Some([3])\nfalse\nfalse\nfalse\ntrue\nOption.Some(Option.None)\nok\n"
     );
 }
 
