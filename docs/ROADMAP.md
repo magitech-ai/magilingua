@@ -136,7 +136,10 @@ ease. Nothing here is implied to exist today.
       host unit tests (round-trip + denial-never-reaches-host)
       under both engines. `time`/`rand` remain core builtins
       (determinism); extending the seam is per-effect with a
-      named consumer.
+      named consumer. The native engine rejects a configured
+      host (`Policy::host_effects`) fail-closed E0705 — its
+      generated binary cannot consult a library host, and
+      silently bypassing the seam would be a security bug.
 
 ## v0.5 — native backend
 

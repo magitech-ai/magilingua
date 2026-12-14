@@ -59,7 +59,11 @@ and protecting secrets the operator deliberately placed inside
    seam): the `fs` effect gate still fires before the host is
    consulted, and host errors surface as `Result.Err` values like
    sandbox I/O errors, but path confinement then becomes the host
-   implementation's responsibility — hosts are trusted code.
+   implementation's responsibility — hosts are trusted code. The
+   native engine cannot consult a library host (its generated
+   binary performs its own sandboxed fs), so combining `--engine
+   native` with `Policy::host_effects` fails closed E0705 rather
+   than silently bypassing the seam.
 5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks),
    call-depth cap (`E0702`, default 256), and cumulative allocation
    budget (`E0704`, default 268,435,456 charged bytes for strings and
