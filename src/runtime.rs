@@ -51,7 +51,12 @@ pub enum Engine {
 /// before the host is consulted, and host errors surface as
 /// `Result.Err` values exactly like sandbox I/O errors. Host
 /// implementations are trusted code: confining paths is their
-/// responsibility (the sandbox default does it for them).
+/// responsibility (the sandbox default does it for them). The
+/// seam is held via `Rc`, so a `Policy` carrying a host is
+/// `!Send`/`!Sync` — both engines are single-threaded
+/// (`Rc`/`RefCell` throughout) regardless; switch the seam to
+/// `Arc<dyn HostEffects + Send + Sync>` when a host first needs
+/// to move a policy across threads.
 pub trait HostEffects: std::fmt::Debug {
     fn read_file(&self, path: &str) -> Result<String, String>;
     fn write_file(&self, path: &str, contents: &str) -> Result<(), String>;
