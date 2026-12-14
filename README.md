@@ -142,7 +142,7 @@ Commands: `run`, `check`, `test`, `describe`, `explain`, `fmt`.
 | Declared `effects(...)` must cover reality | Checker (`E0403`, warning `W0401`) |
 | Filesystem confined to `--fs-root` | Dirfd-anchored opens on Linux (any symlink component denied); canonicalize-then-open elsewhere (`E0703`) |
 | Contracts run on every call | `requires`/`ensures` (`E0501`/`E0502`), purity checked (`E0402`) |
-| Infinite loops/recursion bounded | Step budget + call depth (`E0701`/`E0702`) |
+| Infinite loops/recursion/allocation bounded | Step budget + call depth + allocation budget (`E0701`/`E0702`/`E0704`) |
 | Deterministic `rand_int` per `--seed` | Runtime PRNG (xorshift64*) |
 | Mutation requires `let mut` | Checker (`E0307`) |
 

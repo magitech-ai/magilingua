@@ -42,9 +42,12 @@ and protecting secrets the operator deliberately placed inside
    only inside the root, anchored the same way. Other platforms keep
    a canonicalize-then-open check that still follows symlinks landing
    inside the root (see Residual risks).
-5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks)
-   and call-depth cap (`E0702`, default 256) bound CPU and stack for any
-   single run. `range(a, b)` ticks per element while materializing.
+5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks),
+   call-depth cap (`E0702`, default 256), and cumulative allocation
+   budget (`E0704`, default 268,435,456 charged bytes for strings and
+   containers; `--max-memory`) bound CPU, stack, and allocation for
+   any single run. `range(a, b)` ticks per element while materializing
+   and charges its list at the result size.
 6. **Determinism.** `rand_int` uses xorshift64* seeded by `--seed`
    (default fixed), so any run is reproducible from (source, policy, seed).
    `clock_ms` is the only nondeterministic builtin and is `time`-gated.

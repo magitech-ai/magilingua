@@ -10,7 +10,7 @@
 //!   (E0501/E0502).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0605,
-    E0606, E0607, E0701, E0702,
+    E0606, E0607, E0701, E0702, E0704,
 };
 use crate::fs_sandbox::{FsOpenError, open_under_root};
 use crate::span::Span;
@@ -32,6 +32,7 @@ pub struct Policy {
     pub fs_root: PathBuf,
     pub max_steps: u64,
     pub max_depth: usize,
+    pub max_alloc_bytes: u64,
     pub seed: u64,
 }
 
@@ -42,6 +43,7 @@ impl Default for Policy {
             fs_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             max_steps: 5_000_000,
             max_depth: 256,
+            max_alloc_bytes: 268_435_456,
             seed: 0x5eed_1234_5678_9abc,
         }
     }
@@ -309,6 +311,59 @@ impl Value {
 const MAX_RENDER_DEPTH: usize = 512;
 const MAX_RENDER_NODES: usize = 10_000;
 
+/// Estimated charged bytes for a freshly built value under the
+/// allocation-accounting model: scalars 16, strings 16 + len,
+/// containers 16 + per-entry overhead + children. Distinct `Rc`
+/// containers are counted once per charge (shared structure is
+/// charged once, mirroring actual allocation); the model is
+/// cumulative across a run (see `Interpreter::charge`).
+fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
+    match value {
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => 16,
+        Value::Str(s) => 16 + s.len() as u64,
+        Value::List(items) => {
+            if !seen.insert(Rc::as_ptr(items) as usize) {
+                return 0;
+            }
+            let borrowed = items.borrow();
+            16 + 8 * borrowed.len() as u64
+                + borrowed.iter().map(|v| charged_size(v, seen)).sum::<u64>()
+        }
+        Value::Map(map) => {
+            if !seen.insert(Rc::as_ptr(map) as usize) {
+                return 0;
+            }
+            let borrowed = map.borrow();
+            16 + borrowed
+                .iter()
+                .map(|(k, v)| {
+                    let key_bytes: u64 = match k {
+                        MapKey::Bool(_) | MapKey::Int(_) => 16,
+                        MapKey::Str(s) => 16 + s.len() as u64,
+                    };
+                    key_bytes + charged_size(v, seen)
+                })
+                .sum::<u64>()
+        }
+        Value::Record(fields) => {
+            if !seen.insert(Rc::as_ptr(fields) as usize) {
+                return 0;
+            }
+            let borrowed = fields.borrow();
+            16 + borrowed
+                .iter()
+                .map(|(k, v)| k.len() as u64 + charged_size(v, seen))
+                .sum::<u64>()
+        }
+        Value::Option(None) => 16,
+        Value::Option(Some(inner)) => 16 + charged_size(inner, seen),
+        Value::Result(_, inner) => 16 + charged_size(inner, seen),
+        Value::Enum { payload, .. } => {
+            16 + payload.iter().map(|v| charged_size(v, seen)).sum::<u64>()
+        }
+    }
+}
+
 fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<bool, Control> {
     if depth > 512 {
         return Err(Control::Trap(Trap::new(
@@ -449,6 +504,7 @@ pub(crate) struct Interpreter<'a> {
     steps: u64,
     depth: usize,
     rng_state: u64,
+    alloc_bytes: u64,
     pub output: String,
 }
 
@@ -554,6 +610,7 @@ impl<'a> Interpreter<'a> {
             steps: 0,
             depth: 0,
             rng_state,
+            alloc_bytes: 0,
             output: String::new(),
         }
     }
@@ -586,6 +643,36 @@ impl<'a> Interpreter<'a> {
             .help("Run with a higher `--max-steps`, or restructure the loop so total work is bounded."));
         }
         Ok(())
+    }
+
+    /// Charge `bytes` against the cumulative allocation budget,
+    /// trapping E0704 past the policy limit. The budget counts
+    /// charged bytes over the whole run (strings and containers
+    /// at creation, builtin results, concat results), not live
+    /// bytes: it bounds allocation work and growth together, and
+    /// is deliberately conservative for shared/reused values.
+    /// Scalar temporaries are bounded by the step budget instead.
+    fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control> {
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+        if self.alloc_bytes > self.policy.max_alloc_bytes {
+            return Err(Control::Trap(
+                Trap::new(
+                    E0704,
+                    format!(
+                        "allocation budget exceeded ({} bytes charged, limit {})",
+                        self.alloc_bytes, self.policy.max_alloc_bytes
+                    ),
+                    span,
+                )
+                .help("Raise --max-memory or reduce string/container allocation."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_for(&mut self, value: &Value, span: Span) -> Result<(), Control> {
+        let bytes = charged_size(value, &mut HashSet::new());
+        self.charge(bytes, span)
     }
 
     fn require_effect(&self, effect: Effect, span: Span) -> Result<(), Trap> {
@@ -808,7 +895,10 @@ impl<'a> Interpreter<'a> {
             ExprKind::Int(v) => Ok(Value::Int(*v)),
             ExprKind::Float(v) => Ok(Value::Float(*v)),
             ExprKind::Bool(v) => Ok(Value::Bool(*v)),
-            ExprKind::Str(v) => Ok(Value::str(v.clone())),
+            ExprKind::Str(v) => {
+                self.charge(16 + v.len() as u64, expr.span)?;
+                Ok(Value::str(v.clone()))
+            }
             ExprKind::Nil => Ok(Value::Nil),
             ExprKind::Interp(parts) => {
                 let mut out = String::new();
@@ -821,7 +911,9 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                Ok(Value::str(out))
+                let value = Value::str(out);
+                self.charge_for(&value, expr.span)?;
+                Ok(value)
             }
             ExprKind::Path(path) => self.eval_path(path, expr.span),
             ExprKind::List(items) => {
@@ -829,6 +921,7 @@ impl<'a> Interpreter<'a> {
                 for item in items {
                     values.push(self.eval(item)?);
                 }
+                self.charge(16 + 8 * values.len() as u64, expr.span)?;
                 Ok(Value::list(values))
             }
             ExprKind::MapLit(entries) => {
@@ -839,6 +932,7 @@ impl<'a> Interpreter<'a> {
                     let value = self.eval(value_expr)?;
                     map.insert(key, value);
                 }
+                self.charge(16 + 32 * entries.len() as u64, expr.span)?;
                 Ok(Value::Map(Rc::new(RefCell::new(map))))
             }
             ExprKind::Field(base, field, field_span) => {
@@ -1044,12 +1138,16 @@ impl<'a> Interpreter<'a> {
                 (Value::Str(a), Value::Str(b)) => {
                     let mut combined = (**a).clone();
                     combined.push_str(b);
-                    Ok(Value::str(combined))
+                    let value = Value::str(combined);
+                    self.charge_for(&value, span)?;
+                    Ok(value)
                 }
                 (Value::List(a), Value::List(b)) => {
                     let mut combined = a.borrow().clone();
                     combined.extend(b.borrow().iter().cloned());
-                    Ok(Value::list(combined))
+                    let value = Value::list(combined);
+                    self.charge_for(&value, span)?;
+                    Ok(value)
                 }
                 _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
@@ -1445,7 +1543,21 @@ impl<'a> Interpreter<'a> {
 
     // --------------------------------------------------------------- builtins
 
+    /// Builtins charge their result under the allocation model
+    /// (fresh strings/containers count at their charged size;
+    /// `push` additionally charges its new slot). Results are
+    /// charged after execution: a trap here discards the run, so
+    /// the mutation-then-trap order is unobservable.
     fn eval_builtin(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> EvalResult {
+        let result = self.eval_builtin_inner(builtin, args, span)?;
+        self.charge_for(&result, span)?;
+        if builtin == Builtin::Push {
+            self.charge(8, span)?;
+        }
+        Ok(result)
+    }
+
+    fn eval_builtin_inner(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> EvalResult {
         let name = builtin.name();
         if let Some(effect) = builtin.effect() {
             self.require_effect(effect, span)?;
@@ -1980,5 +2092,23 @@ mod render_tests {
             Value::Option(Some(Box::new(Value::str("x")))).display(),
             "Option.Some(\"x\")"
         );
+    }
+}
+
+#[cfg(test)]
+mod alloc_tests {
+    use super::*;
+
+    #[test]
+    fn charged_size_counts_shared_containers_once() {
+        let shared = Value::list(vec![Value::Int(1)]);
+        // shared alone: 16 overhead + 8 slot + 16 (Int) = 40.
+        assert_eq!(charged_size(&shared, &mut HashSet::new()), 40);
+        // Outer charges its own 16 + 2 slots, then the shared list
+        // once; the second reference is already-seen and free.
+        let outer = Value::list(vec![shared.clone(), shared]);
+        assert_eq!(charged_size(&outer, &mut HashSet::new()), 72);
+        assert_eq!(charged_size(&Value::str("abcd"), &mut HashSet::new()), 20);
+        assert_eq!(charged_size(&Value::Nil, &mut HashSet::new()), 16);
     }
 }

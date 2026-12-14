@@ -663,6 +663,44 @@ fn nested_loop_tail_break_only_breaks_inner() {
 }
 
 #[test]
+fn allocation_budget_traps_string_doubling() {
+    let dir = TempDir::new("alloc-doubling");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut s = \"x\"\n let mut i = 0\n while i < 40 {\n  s = s + s\n  i = i + 1\n }\n print(str(len(s)))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "100000",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0704\""), "got: {text}");
+}
+
+#[test]
+fn allocation_budget_traps_range_materialization() {
+    let dir = TempDir::new("alloc-range");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { print(str(len(range(0, 1000000)))) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--json", "--max-memory=1000"],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0704\""), "got: {text}");
+}
+
+#[test]
 fn deep_equality_traps_e0607() {
     let dir = TempDir::new("deep-eq");
     let file = dir.write(

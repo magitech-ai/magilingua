@@ -29,8 +29,12 @@ ease. Nothing here is implied to exist today.
       including following in-root symlinks that land inside the root
       (documented residual risk in SECURITY.md). Counterfactual:
       removing `O_NOFOLLOW` fails all five symlink tests.
-- [ ] Memory accounting: allocation budget alongside the step budget so
-      `range`/concat bombs trap with a named code.
+- [x] Memory accounting: cumulative allocation budget alongside the
+      step budget (`--max-memory`, default 268,435,456 charged bytes;
+      strings/containers charged at creation, builtin results charged
+      at result size, `range`/concat bombs trap `E0704`). Charging is
+      cumulative and conservative (shared values re-charged per
+      result), documented in SECURITY.md guarantee 5.
 - [ ] Property tests: formatter idempotence over the example corpus;
       checker soundness spot-properties (no `Never` leaks into output).
 - [ ] Add independent recursion guards and fuzz probes for public AST
