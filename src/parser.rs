@@ -40,6 +40,10 @@ const MAX_DEPTH: usize = 100;
 /// its own bound independent of nesting depth.
 const MAX_CHAIN: usize = 512;
 
+/// Postfix operations build a nested AST directly, so use the same limit as
+/// recursive syntax nesting rather than the wider flat-operator allowance.
+const MAX_POSTFIX_CHAIN: usize = 100;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -651,10 +655,10 @@ impl Parser {
                 break;
             }
             chain += 1;
-            if chain > MAX_CHAIN {
+            if chain > MAX_POSTFIX_CHAIN {
                 self.error(
                     "E0208",
-                    "postfix chain too long (limit 512 operations); split it into steps",
+                    "postfix chain too long (limit 100 operations); split it into steps",
                     self.peek_span(),
                 );
                 return Err(());

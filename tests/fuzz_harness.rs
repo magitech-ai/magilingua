@@ -200,6 +200,8 @@ fn corpus_inputs() -> Vec<String> {
                 .collect::<Vec<_>>()
         );
     }
+    // The compact token-soup seed targets lexer errors; shipped examples and
+    // benchmarks provide the broader lexically valid parser/checker corpus.
     add_dir(&mut inputs, "fuzz/corpus", "magilingua");
     add_dir(&mut inputs, "examples", "magilingua");
     add_dir(&mut inputs, "bench", "magilingua");

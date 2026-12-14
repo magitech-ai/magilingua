@@ -14,8 +14,8 @@ ease. Nothing here is implied to exist today.
       corpus seeds fail closed; each fuzz test has a deadline, and the
       mutation campaign has a thirty-minute maximum. Found and fixed
       unbounded-recursion stack overflows (deep parens/unary/binary and
-      postfix chains/types/blocks/else-if/interpolation now produce
-      `E0208`/`E0102` diagnostics);
+      postfix chains (100-operation cap)/types/blocks/else-if/interpolation
+      now produce `E0208`/`E0102` diagnostics);
       counterfactual: removing the guards makes the harness abort.
       libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
       against the zero-dependency rule; revisit if a consumer named
@@ -25,6 +25,11 @@ ease. Nothing here is implied to exist today.
       `range`/concat bombs trap with a named code.
 - [ ] Property tests: formatter idempotence over the example corpus;
       checker soundness spot-properties (no `Never` leaks into output).
+- [ ] Add independent recursion guards and fuzz probes for public AST
+      consumers (`check::check`, formatter, runtime), including caller-built
+      ASTs. The load-pipeline fuzzing intentionally covers source input only;
+      lexer diagnostics stop that input before parsing/checking. Acceptor:
+      Magilingua maintainers; phase: v0.2 hardening.
 
 ## v0.3 — performance
 
