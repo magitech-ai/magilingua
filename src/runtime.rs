@@ -328,56 +328,143 @@ const MAX_RENDER_NODES: usize = 10_000;
 /// charged once, mirroring actual allocation); the model is
 /// cumulative across a run (see `Interpreter::charge`).
 fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
-    match value {
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => 16,
-        Value::Str(s) => 16 + s.len() as u64,
-        Value::List(items) => {
-            if !seen.insert(Rc::as_ptr(items) as usize) {
-                return 0;
+    // Iterative over owned clones (every container clone is an Rc
+    // bump, so pushing children is cheap): deep values (100k+)
+    // must not recurse here either — this runs on the charge path
+    // for ordinary operations.
+    let mut total: u64 = 0;
+    let mut stack: Vec<Value> = vec![value.clone()];
+    while let Some(v) = stack.pop() {
+        match &v {
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => total += 16,
+            Value::Str(s) => total += 16 + s.len() as u64,
+            Value::List(items) => {
+                if seen.insert(Rc::as_ptr(items) as usize) {
+                    let borrowed = items.borrow();
+                    total += 16 + 8 * borrowed.len() as u64;
+                    stack.extend(borrowed.iter().cloned());
+                }
             }
-            let borrowed = items.borrow();
-            16 + 8 * borrowed.len() as u64
-                + borrowed.iter().map(|v| charged_size(v, seen)).sum::<u64>()
+            Value::Map(map) => {
+                if seen.insert(Rc::as_ptr(map) as usize) {
+                    let borrowed = map.borrow();
+                    total += 16;
+                    for (k, val) in borrowed.iter() {
+                        total += match k {
+                            MapKey::Bool(_) | MapKey::Int(_) => 16,
+                            MapKey::Str(s) => 16 + s.len() as u64,
+                        };
+                        stack.push(val.clone());
+                    }
+                }
+            }
+            Value::Record(fields) => {
+                if seen.insert(Rc::as_ptr(fields) as usize) {
+                    let borrowed = fields.borrow();
+                    total += 16;
+                    for (k, val) in borrowed.iter() {
+                        total += k.len() as u64;
+                        stack.push(val.clone());
+                    }
+                }
+            }
+            Value::Option(None) => total += 16,
+            Value::Option(Some(inner)) => {
+                total += 16;
+                stack.push((**inner).clone());
+            }
+            Value::Result(_, inner) => {
+                total += 16;
+                stack.push((**inner).clone());
+            }
+            Value::Enum {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                total += 16 + enum_name.len() as u64 + variant.len() as u64;
+                if seen.insert(Rc::as_ptr(payload) as usize) {
+                    stack.extend(payload.iter().cloned());
+                }
+            }
         }
-        Value::Map(map) => {
-            if !seen.insert(Rc::as_ptr(map) as usize) {
-                return 0;
+    }
+    total
+}
+
+fn teardown_owned_values(roots: Vec<Value>) {
+    // Each popped value has its contents replaced with empty
+    // shells before it drops, so destructors never recurse: the
+    // worklist carries children explicitly and every shell drops
+    // shallow. Shared containers lose only our reference; cycles
+    // leak (bounded by the allocation budget) instead of looping.
+    let mut stack = roots;
+    while let Some(mut value) = stack.pop() {
+        match &mut value {
+            Value::List(rc) => {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(Vec::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
+                    stack.extend(cell.into_inner());
+                }
             }
-            let borrowed = map.borrow();
-            16 + borrowed
-                .iter()
-                .map(|(k, v)| {
-                    let key_bytes: u64 = match k {
-                        MapKey::Bool(_) | MapKey::Int(_) => 16,
-                        MapKey::Str(s) => 16 + s.len() as u64,
-                    };
-                    key_bytes + charged_size(v, seen)
-                })
-                .sum::<u64>()
+            Value::Map(rc) => {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(BTreeMap::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
+                    stack.extend(cell.into_inner().into_values());
+                }
+            }
+            Value::Record(rc) => {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(BTreeMap::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
+                    stack.extend(cell.into_inner().into_values());
+                }
+            }
+            Value::Enum { payload, .. } => {
+                let taken = std::mem::replace(payload, Rc::new(Vec::new()));
+                if let Ok(values) = Rc::try_unwrap(taken) {
+                    stack.extend(values);
+                }
+            }
+            Value::Option(Some(inner)) => {
+                stack.push(std::mem::replace(&mut **inner, Value::Nil));
+            }
+            Value::Result(_, inner) => {
+                stack.push(std::mem::replace(&mut **inner, Value::Nil));
+            }
+            _ => {}
         }
-        Value::Record(fields) => {
-            if !seen.insert(Rc::as_ptr(fields) as usize) {
-                return 0;
-            }
-            let borrowed = fields.borrow();
-            16 + borrowed
-                .iter()
-                .map(|(k, v)| k.len() as u64 + charged_size(v, seen))
-                .sum::<u64>()
-        }
-        Value::Option(None) => 16,
-        Value::Option(Some(inner)) => 16 + charged_size(inner, seen),
-        Value::Result(_, inner) => 16 + charged_size(inner, seen),
-        Value::Enum {
-            enum_name,
-            variant,
-            payload,
-        } => {
-            let mut total = 16 + enum_name.len() as u64 + variant.len() as u64;
-            if seen.insert(Rc::as_ptr(payload) as usize) {
-                total += payload.iter().map(|v| charged_size(v, seen)).sum::<u64>();
-            }
-            total
+        // `value` is now a shell (Nil fields / dummy containers):
+        // its Drop (below) takes the fast path or an empty shell.
+        drop(value);
+    }
+}
+
+/// Dropping a value never recurses, at any site: temporaries,
+/// frame pops, container replacements, interpreter shutdown.
+/// Scalars and strings drop plain; containers shell out their
+/// contents to the iterative teardown first. This is what makes
+/// the "no stack overflow from program values" property hold
+/// universally instead of at enumerated sites.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Fast path: scalars, strings (Rc drop is shallow), and
+        // empty shells left behind by teardown_owned_values (its
+        // dummy containers are all empty) drop plainly. Without
+        // the shell check, teardown would re-enter Drop per node
+        // through ever-fresh dummies — infinite regression.
+        let shell = match self {
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => true,
+            Value::List(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Map(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Record(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Enum { payload, .. } => payload.is_empty(),
+            Value::Option(None) => true,
+            Value::Option(Some(inner)) => matches!(&**inner, Value::Nil),
+            Value::Result(_, inner) => matches!(&**inner, Value::Nil),
+        };
+        if !shell {
+            let taken = std::mem::replace(self, Value::Nil);
+            teardown_owned_values(vec![taken]);
         }
     }
 }
@@ -545,39 +632,28 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
         };
     }
     let mut interp = Interpreter::new(program, checked, policy);
-    match interp.boot() {
-        Ok(()) => {}
-        Err(trap) => {
-            return RunResult {
-                output: interp.output,
-                value: None,
-                trap: Some(trap),
-            };
-        }
-    }
-    if !interp.functions.contains_key("main") {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(Trap {
+    let (value, trap) = match interp.boot() {
+        Err(trap) => (None, Some(trap)),
+        Ok(()) if !interp.functions.contains_key("main") => (
+            None,
+            Some(Trap {
                 code: E0308.to_string(),
                 message: "`main` is not defined".to_string(),
                 span: None,
                 help: Some("Add `fn main() { ... }` or use `magilingua test`.".to_string()),
             }),
-        };
-    }
-    match interp.call_function("main", Vec::new(), Span::point(0)) {
-        Ok(value) => RunResult {
-            output: interp.output,
-            value: Some(value),
-            trap: None,
+        ),
+        Ok(()) => match interp.call_function("main", Vec::new(), Span::point(0)) {
+            Ok(value) => (Some(value), None),
+            Err(control) => (None, Some(control_into_trap(control, Span::point(0)))),
         },
-        Err(control) => RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(control_into_trap(control, Span::point(0))),
-        },
+    };
+    let output = std::mem::take(&mut interp.output);
+    interp.teardown_values();
+    RunResult {
+        output,
+        value,
+        trap,
     }
 }
 
@@ -599,41 +675,44 @@ pub fn run_test(
         };
     }
     let mut interp = Interpreter::new(program, checked, policy);
-    if let Err(trap) = interp.boot() {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(trap),
-        };
-    }
-    let decl = program.items.iter().find_map(|item| match item {
-        Item::Test(t) if t.name == test_name => Some(t),
-        _ => None,
-    });
-    let Some(decl) = decl else {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(Trap {
-                code: E0301.to_string(),
-                message: format!("test `{test_name}` does not exist"),
-                span: None,
-                help: None,
-            }),
-        };
+    let (value, trap) = match interp.boot() {
+        Err(trap) => (None, Some(trap)),
+        Ok(()) => {
+            match program.items.iter().find_map(|item| match item {
+                Item::Test(t) if t.name == test_name => Some(t),
+                _ => None,
+            }) {
+                None => (
+                    None,
+                    Some(Trap {
+                        code: E0301.to_string(),
+                        message: format!("test `{test_name}` does not exist"),
+                        span: None,
+                        help: None,
+                    }),
+                ),
+                Some(decl) => {
+                    let old_frames = std::mem::replace(&mut interp.env, vec![BTreeMap::new()]);
+                    teardown_owned_values(
+                        old_frames
+                            .into_iter()
+                            .flat_map(|frame| frame.into_values())
+                            .collect(),
+                    );
+                    match interp.exec_block(&decl.body, true) {
+                        Ok(_) | Err(Control::Return(_)) => (Some(Value::Nil), None),
+                        Err(control) => (None, Some(control_into_trap(control, decl.body.span))),
+                    }
+                }
+            }
+        }
     };
-    interp.env = vec![BTreeMap::new()];
-    match interp.exec_block(&decl.body, true) {
-        Ok(_) | Err(Control::Return(_)) => RunResult {
-            output: interp.output,
-            value: Some(Value::Nil),
-            trap: None,
-        },
-        Err(control) => RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(control_into_trap(control, decl.body.span)),
-        },
+    let output = std::mem::take(&mut interp.output);
+    interp.teardown_values();
+    RunResult {
+        output,
+        value,
+        trap,
     }
 }
 
@@ -698,6 +777,18 @@ impl<'a> Interpreter<'a> {
     /// bytes: it bounds allocation work and growth together, and
     /// is deliberately conservative for shared/reused values.
     /// Scalar temporaries are bounded by the step budget instead.
+    /// Flatten-drop every value reachable from frames and globals
+    /// before the interpreter itself drops (see
+    /// `teardown_owned_values`). Output is taken by callers first.
+    fn teardown_values(&mut self) {
+        let mut roots: Vec<Value> = Vec::new();
+        for frame in self.env.drain(..) {
+            roots.extend(frame.into_values());
+        }
+        roots.extend(std::mem::take(&mut self.globals).into_values());
+        teardown_owned_values(roots);
+    }
+
     fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control> {
         self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
         if self.alloc_bytes > self.policy.max_alloc_bytes {
@@ -753,13 +844,23 @@ impl<'a> Interpreter<'a> {
         self.env.push(BTreeMap::new());
     }
 
+    /// Pop the top frame, flatten-dropping its bindings: a frame
+    /// can hold a uniquely-owned deep value whose recursive Drop
+    /// would overflow the stack here, mid-execution, long before
+    /// run_main's shutdown teardown could run.
     fn pop_scope(&mut self) {
-        self.env.pop();
+        if let Some(frame) = self.env.pop() {
+            teardown_owned_values(frame.into_values().collect());
+        }
     }
 
     fn bind(&mut self, name: &str, value: Value) {
-        if let Some(frame) = self.env.last_mut() {
-            frame.insert(name.to_string(), value);
+        let replaced = self
+            .env
+            .last_mut()
+            .map(|frame| frame.insert(name.to_string(), value));
+        if let Some(Some(old)) = replaced {
+            teardown_owned_values(vec![old]);
         }
     }
 
@@ -775,7 +876,10 @@ impl<'a> Interpreter<'a> {
     fn assign(&mut self, name: &str, value: Value) -> bool {
         for frame in self.env.iter_mut().rev() {
             if frame.contains_key(name) {
-                frame.insert(name.to_string(), value);
+                let replaced = frame.insert(name.to_string(), value);
+                if let Some(old) = replaced {
+                    teardown_owned_values(vec![old]);
+                }
                 return true;
             }
         }
@@ -854,7 +958,7 @@ impl<'a> Interpreter<'a> {
                 name, iter, body, ..
             } => {
                 let iterable = self.eval(iter)?;
-                let items = match iterable {
+                let items = match &iterable {
                     Value::List(items) => items.borrow().clone(),
                     other => {
                         return Err(Control::Trap(Trap::new(
@@ -898,7 +1002,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Index(base, index) => {
                 let base_value = self.eval(base)?;
                 let index_value = self.eval(index)?;
-                match base_value {
+                match &base_value {
                     Value::List(items) => {
                         let position = match index_value {
                             Value::Int(v) => v,
@@ -996,7 +1100,7 @@ impl<'a> Interpreter<'a> {
             }
             ExprKind::Field(base, field, field_span) => {
                 let base_value = self.eval(base)?;
-                match base_value {
+                match &base_value {
                     Value::Record(fields) => {
                         let guard = fields.borrow();
                         match guard.get(field) {
@@ -1018,7 +1122,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Index(base, index) => {
                 let base_value = self.eval(base)?;
                 let index_value = self.eval(index)?;
-                match base_value {
+                match &base_value {
                     Value::List(items) => {
                         let position = match index_value {
                             Value::Int(v) => v,
@@ -1131,11 +1235,11 @@ impl<'a> Interpreter<'a> {
             ExprKind::Block(block) => self.exec_block(block, true),
             ExprKind::Try(inner) => {
                 let value = self.eval(inner)?;
-                match value {
-                    Value::Result(true, payload) => Ok(*payload),
-                    Value::Result(false, _) => Err(Control::Return(value)),
-                    Value::Option(Some(payload)) => Ok(*payload),
-                    Value::Option(None) => Err(Control::Return(value)),
+                match &value {
+                    Value::Result(true, payload) => Ok((**payload).clone()),
+                    Value::Result(false, _) => Err(Control::Return(value.clone())),
+                    Value::Option(Some(payload)) => Ok((**payload).clone()),
+                    Value::Option(None) => Err(Control::Return(value.clone())),
                     _ => Err(Control::Trap(Trap::new(
                         E0606,
                         "`?` applied to a non-Result/Option value",
@@ -1281,7 +1385,7 @@ impl<'a> Interpreter<'a> {
                 };
                 if let Some(mut value) = self.lookup(root) {
                     for field in &path[1..] {
-                        value = match value {
+                        value = match &value {
                             Value::Record(fields) => {
                                 let guard = fields.borrow();
                                 match guard.get(field) {
@@ -1637,7 +1741,12 @@ impl<'a> Interpreter<'a> {
         for arg in args {
             values.push(self.eval(&arg.value)?);
         }
-        let arg = |index: usize| -> &Value { values.get(index).unwrap_or(&Value::Nil) };
+        // Sentinel slot: out-of-range args read as Nil without a
+        // temporary (static promotion no longer applies now that
+        // Value implements Drop).
+        values.push(Value::Nil);
+        let sentinel = values.len() - 1;
+        let arg = |index: usize| -> &Value { &values[index.min(sentinel)] };
         match builtin {
             Builtin::Print => {
                 let rendered = arg(0).display();
@@ -2205,5 +2314,28 @@ mod alloc_tests {
         assert_eq!(charged_size(&outer, &mut HashSet::new()), 72);
         assert_eq!(charged_size(&Value::str("abcd"), &mut HashSet::new()), 20);
         assert_eq!(charged_size(&Value::Nil, &mut HashSet::new()), 16);
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn teardown_deep_rc_chain_does_not_recurse() {
+        let mut deep = Value::Int(0);
+        for _ in 0..100_000 {
+            deep = Value::list(vec![deep]);
+        }
+        teardown_owned_values(vec![deep]);
+    }
+
+    #[test]
+    fn teardown_cyclic_value_terminates() {
+        let cyclic = Value::list(vec![Value::Int(1)]);
+        if let Value::List(items) = &cyclic {
+            items.borrow_mut().push(cyclic.clone());
+        }
+        teardown_owned_values(vec![cyclic]);
     }
 }

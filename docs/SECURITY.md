@@ -68,12 +68,15 @@ and protecting secrets the operator deliberately placed inside
   concatenation doubling, `range` materialization up to the step budget).
   Hosts running hostile code should also set memory limits (cgroups,
   `ulimit`) around the process.
-- **Deep-value teardown.** Rendering and equality over values are
-  depth-bounded (elision past 512, `E0607` trap), but dropping an
-  ultra-deep `Rc` chain at interpreter shutdown still recurses in
-  `Drop`; a program that builds a ~100k-deep value within its step
-  budget can abort the process during interpreter teardown,
-  losing buffered output. Tracked in ROADMAP (flattened teardown).
+- **Deep-value teardown (values flattened; ASTs caller-owned).**
+  `Value`'s `Drop` impl shells container contents out to an
+  iterative teardown worklist, so dropping a value at any site —
+  scope exit, binding replacement, temporary discard, shutdown —
+  cannot overflow the stack however deep the value built within
+  the step budget is.
+  Caller-built *program trees* rejected by depth validation are
+  still caller-owned: dropping a sufficiently deep rejected AST
+  recurses in `Drop` (documented in `ast::depth_excess_span`).
 - **Interpreter trust.** The Rust interpreter is part of the trusted
   computing base. It is ~2k lines in `src/runtime.rs`, depends only on
   `std`, and is exercised by end-to-end tests including a
