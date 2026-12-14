@@ -5,8 +5,9 @@
 //!
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
-//! since Magilingua values are shared), scalar-element lists
-//! and scalar maps (`Rc<RefCell<...>>` mirroring aliasing;
+//! since Magilingua values are shared), scalar-element lists,
+//! scalar maps, and scalar-field records
+//! (`Rc<RefCell<...>>`/generated structs mirroring aliasing;
 //! snapshot `for`), `Option` of scalars (from `pop`/`get`),
 //! user function calls, while/for-range loops, if/match on
 //! scalars, `print`/`str`/`len`/`type_of`/`float`/`int`/`push`/
@@ -59,6 +60,10 @@ enum STy {
     /// Shared ordered map (scalar keys/values), mirroring the
     /// tree walker's BTreeMap + MapKey (Bool < Int < Str).
     Map(Box<STy>, Box<STy>),
+    /// Record value: sorted scalar fields. Identity is the
+    /// field shape (tree records are structural); the generated
+    /// struct name derives from the shape (see record_name).
+    Record(Vec<(String, STy)>),
 }
 
 impl STy {
@@ -78,6 +83,7 @@ impl STy {
                 "std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<MgKey, {}>>>",
                 v.rust()
             ),
+            STy::Record(fields) => format!("std::rc::Rc<{}>", record_name(fields)),
         }
     }
     fn default_expr(&self) -> String {
@@ -96,6 +102,17 @@ impl STy {
                 "std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()))"
                     .to_string()
             }
+            STy::Record(fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(name, ty)| format!("f_{name}: {}", ty.default_expr()))
+                    .collect();
+                format!(
+                    "std::rc::Rc::new({} {{ {} }})",
+                    record_name(fields),
+                    parts.join(", ")
+                )
+            }
         }
     }
     /// Static label for `type_of` (lists are dynamic: only the
@@ -111,6 +128,7 @@ impl STy {
             STy::Option(_) => "Option",
             STy::List(_) => "List",
             STy::Map(_, _) => "Map",
+            STy::Record(_) => "Record",
         }
     }
 }
@@ -121,8 +139,27 @@ impl STy {
 fn needs_clone_read(ty: &STy) -> bool {
     matches!(
         ty,
-        STy::Str | STy::List(_) | STy::Option(_) | STy::Map(_, _)
+        STy::Str | STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_)
     )
+}
+
+/// Deterministic generated struct name for a record shape
+/// (FNV-1a over the canonical "field:Type;" rendering).
+fn record_name(fields: &[(String, STy)]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for (name, ty) in fields {
+        mix(name.as_bytes());
+        mix(b":");
+        mix(ty.rust().as_bytes());
+        mix(b";");
+    }
+    format!("MgRec{:x}", hash)
 }
 
 fn subset_ty(ty: &Type) -> Option<STy> {
@@ -150,6 +187,18 @@ fn subset_ty(ty: &Type) -> Option<STy> {
                 }
                 _ => None,
             }
+        }
+        Type::Record(fields) => {
+            let mut out: Vec<(String, STy)> = Vec::new();
+            for (name, fty) in fields {
+                match subset_ty(fty) {
+                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                        out.push((name.clone(), s));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(STy::Record(out))
         }
         Type::Option(inner) => match subset_ty(inner) {
             Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
@@ -196,7 +245,19 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             },
             _ => checked.aliases.get(name).and_then(subset_ty),
         },
-        TypeExpr::Record { .. } => None,
+        TypeExpr::Record { fields, .. } => {
+            let mut out: Vec<(String, STy)> = Vec::new();
+            for field in fields {
+                match typeexpr_to_sty(&field.ty, checked) {
+                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                        out.push((field.name.clone(), s));
+                    }
+                    _ => return None,
+                }
+            }
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(STy::Record(out))
+        }
     }
 }
 
@@ -216,6 +277,7 @@ fn str_helper(ty: &STy) -> Option<String> {
             (Some(kt), Some(vt)) => Some(format!("mgh_str_map_{kt}{vt}")),
             _ => None,
         },
+        STy::Record(fields) => Some(format!("mgh_str_record_{}", record_name(fields))),
         _ => None,
     }
 }
@@ -519,6 +581,7 @@ struct Gen<'a> {
     checked: &'a Checked,
     globals_ty: BTreeMap<String, STy>,
     globals_order: Vec<String>,
+    shapes: std::cell::RefCell<BTreeMap<String, Vec<(String, STy)>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -595,7 +658,22 @@ fn compile_to_rust(
         checked,
         globals_ty,
         globals_order,
+        shapes: std::cell::RefCell::new(BTreeMap::new()),
     };
+    // Pre-register record shapes from signatures/globals/aliases
+    // so struct definitions exist for every shape codegen meets.
+    for sig in checked.functions.values() {
+        for (_, pty, _) in &sig.params {
+            codegen.register_type(pty)?;
+        }
+        codegen.register_type(&sig.ret)?;
+    }
+    for ty in checked.globals.values() {
+        codegen.register_type(ty)?;
+    }
+    for ty in checked.aliases.values() {
+        codegen.register_type(ty)?;
+    }
     codegen.generate(program, policy, entry)
 }
 
@@ -828,6 +906,80 @@ fn map_helpers_text() -> String {
 }
 
 impl<'a> Gen<'a> {
+    /// Register a record shape for struct emission (idempotent;
+    /// hash-collision with a different shape is a hard error).
+    fn register(&self, sty: &STy) -> Result<(), Trap> {
+        if let STy::Record(fields) = sty {
+            let name = record_name(fields);
+            let mut shapes = self.shapes.borrow_mut();
+            match shapes.get(&name) {
+                Some(existing) if existing == fields => {}
+                Some(_) => {
+                    return Err(e0705(
+                        "native backend: record shape name collision".to_string(),
+                        Span::point(0),
+                    ));
+                }
+                None => {
+                    shapes.insert(name, fields.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn register_type(&self, ty: &Type) -> Result<(), Trap> {
+        match ty {
+            Type::Record(_) => match subset_ty(ty) {
+                Some(sty) => self.register(&sty),
+                None => Ok(()),
+            },
+            Type::List(elem) | Type::Option(elem) => self.register_type(elem),
+            Type::Map(k, v) => {
+                self.register_type(k)?;
+                self.register_type(v)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Generated struct definitions + display helpers for every
+    /// registered shape (emitted after all fn bodies are
+    /// generated, so late registrations are still included;
+    /// Rust item order is declaration-independent).
+    fn structs_text(&self) -> String {
+        let mut out = String::new();
+        for (name, fields) in self.shapes.borrow().iter() {
+            let field_decls: Vec<String> = fields
+                .iter()
+                .map(|(n, ty)| format!("    f_{n}: {},", ty.rust()))
+                .collect();
+            out.push_str(&format!(
+                "#[derive(PartialEq)]\nstruct {name} {{ {} }}\n",
+                field_decls.join(" ")
+            ));
+            out.push_str(&format!(
+                "fn mgh_str_record_{name}(v: &std::rc::Rc<{name}>) -> String {{\n"
+            ));
+            if fields.is_empty() {
+                out.push_str("    \"{  }\".to_string()\n}\n");
+            } else {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(n, ty)| match ty {
+                        STy::Str => format!("format!(\"{n}: \\\"{{}}\\\"\", v.f_{n})"),
+                        STy::Float => format!("format!(\"{n}: {{}}\", mgh_str_float(v.f_{n}))"),
+                        _ => format!("format!(\"{n}: {{}}\", v.f_{n})"),
+                    })
+                    .collect();
+                out.push_str("    format!(\"{{ {} }}\", [");
+                out.push_str(&parts.join(", "));
+                out.push_str("].join(\", \"))\n}\n");
+            }
+        }
+        out
+    }
+
     fn generate(&self, program: &Program, policy: &Policy, entry: &Entry) -> Result<String, Trap> {
         let mut out = String::new();
         out.push_str(PRELUDE_HEAD);
@@ -960,6 +1112,7 @@ impl<'a> Gen<'a> {
             }
         }
         out.push_str("}\n");
+        out.push_str(&self.structs_text());
         // main(): state init, run, protocol report.
         out.push_str("fn main() {\n");
         out.push_str("    let mut st = State {\n");
@@ -1307,6 +1460,9 @@ impl<'a> FnGen<'a> {
                 let saved_expect = self.expect.take();
                 if let Some(ann) = decl_ty {
                     self.expect = typeexpr_to_sty(ann, self.g.checked);
+                    if let Some(sty) = &self.expect {
+                        self.g.register(sty)?;
+                    }
                 }
                 let (e, ty) = self.gen_expr(value, operand_ctx)?;
                 self.expect = saved_expect;
@@ -1841,9 +1997,80 @@ impl<'a> FnGen<'a> {
                     elem,
                 ))
             }
+            ExprKind::Field(base, field, field_span) => {
+                let (b, bt) = self.gen_expr(base, operand_ctx)?;
+                let fields = match &bt {
+                    STy::Record(fields) => fields.clone(),
+                    _ => {
+                        return Err(
+                            self.unsupported("field access on a non-record value", expr.span)
+                        );
+                    }
+                };
+                let fty = fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        self.unsupported(
+                            &format!("accessing unknown record field `{field}`"),
+                            *field_span,
+                        )
+                    })?;
+                self.g.register(&bt)?;
+                let bt2 = self.fresh("b");
+                let vt = self.fresh("v");
+                Ok((
+                    format!("{{ let {bt2} = {b}; let {vt} = {bt2}.f_{field}.clone(); {vt} }}"),
+                    fty,
+                ))
+            }
             ExprKind::Path(path) => {
-                if path.len() != 1 {
-                    return Err(self.unsupported("dotted paths", expr.span));
+                if path.len() > 1 {
+                    // Record field chain rooted at a variable or
+                    // global (`p.x`, `g.x.y`): walk fields through
+                    // successive record temps.
+                    let root = &path[0];
+                    let (root_place, root_ty) = if let Some(ty) = self.lookup(root) {
+                        (format!("v_{root}"), ty)
+                    } else if let Some(ty) = self.g.globals_ty.get(root) {
+                        (format!("st.g_{root}"), ty.clone())
+                    } else {
+                        return Err(self.unsupported("dotted paths", expr.span));
+                    };
+                    let mut cur = if needs_clone_read(&root_ty) {
+                        format!("{root_place}.clone()")
+                    } else {
+                        root_place
+                    };
+                    let mut cur_ty = root_ty;
+                    for seg in &path[1..] {
+                        let fields = match &cur_ty {
+                            STy::Record(fields) => fields.clone(),
+                            _ => {
+                                return Err(self
+                                    .unsupported("field access on a non-record value", expr.span));
+                            }
+                        };
+                        self.g.register(&cur_ty)?;
+                        let fty = fields
+                            .iter()
+                            .find(|(n, _)| n == seg)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| {
+                                self.unsupported(
+                                    &format!("accessing unknown record field `{seg}`"),
+                                    expr.span,
+                                )
+                            })?;
+                        let bt = self.fresh("b");
+                        let vt = self.fresh("v");
+                        cur = format!(
+                            "{{ let {bt} = {cur}; let {vt} = {bt}.f_{seg}.clone(); {vt} }}"
+                        );
+                        cur_ty = fty;
+                    }
+                    return Ok((cur, cur_ty));
                 }
                 let name = &path[0];
                 if let Some(ty) = self.lookup(name) {
@@ -1949,7 +2176,8 @@ impl<'a> FnGen<'a> {
                                     // tree renders each part as it
                                     // evaluates); options are owned
                                     // temps, rendered at format time.
-                                    if matches!(ty, STy::List(_) | STy::Map(_, _)) {
+                                    if matches!(ty, STy::List(_) | STy::Map(_, _) | STy::Record(_))
+                                    {
                                         let helper = str_helper(&ty).ok_or_else(|| {
                                             self.unsupported(
                                                 "this type (native subset)",
@@ -2079,7 +2307,11 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
-                if matches!(lt, STy::List(_) | STy::Option(_) | STy::Map(_, _)) && lt == rt {
+                if matches!(
+                    lt,
+                    STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_)
+                ) && lt == rt
+                {
                     // Borrow-compare through the cells (Rc eq is
                     // pointer equality only).
                     let lt2 = self.fresh("l");
@@ -2094,9 +2326,25 @@ impl<'a> FnGen<'a> {
                                 "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2}.borrow() == *{rt2}.borrow()"
                             )
                         }
+                        STy::Record(fields) => {
+                            if fields.is_empty() {
+                                "true".to_string()
+                            } else {
+                                let conj: Vec<String> = fields
+                                    .iter()
+                                    .map(|(n, _)| format!("{lt2}.f_{n} == {rt2}.f_{n}"))
+                                    .collect();
+                                format!(
+                                    "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || ({})",
+                                    conj.join(" && ")
+                                )
+                            }
+                        }
                         _ => format!("{lt2} {sym} {rt2}"),
                     };
-                    let cmp = if matches!(&lt, STy::List(_) | STy::Map(_, _)) && op == BinOp::Ne {
+                    let cmp = if matches!(&lt, STy::List(_) | STy::Map(_, _) | STy::Record(_))
+                        && op == BinOp::Ne
+                    {
                         format!("!({cmp})")
                     } else {
                         cmp
@@ -2235,6 +2483,13 @@ impl<'a> FnGen<'a> {
         if let Some(builtin) = Builtin::lookup(name) {
             return self.gen_builtin_call(builtin, args, span, operand_ctx);
         }
+        // Record constructors (alias to a record type) after
+        // builtin/user-fn resolution, mirroring eval_call order.
+        if !self.g.checked.functions.contains_key(name)
+            && let Some(Type::Record(fields_map)) = self.g.checked.aliases.get(name)
+        {
+            return self.gen_record_ctor(name, fields_map, args, span, operand_ctx);
+        }
         let Some(sig) = self.g.checked.functions.get(name).cloned() else {
             return Err(self.unsupported(&format!("calling `{name}`"), span));
         };
@@ -2276,6 +2531,83 @@ impl<'a> FnGen<'a> {
             }
         ));
         Ok((out, ret))
+    }
+
+    fn gen_record_ctor(
+        &mut self,
+        alias: &str,
+        fields_map: &BTreeMap<String, Type>,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let mut fields: Vec<(String, STy)> = Vec::new();
+        for (fname, fty) in fields_map {
+            match subset_ty(fty) {
+                Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                    fields.push((fname.clone(), s));
+                }
+                _ => {
+                    return Err(self.unsupported(
+                        &format!("record field `{fname}` of `{alias}` outside the native subset"),
+                        span,
+                    ));
+                }
+            }
+        }
+        let sty = STy::Record(fields.clone());
+        self.g.register(&sty)?;
+        // Evaluate args in source order into per-field temps.
+        let mut by_field: BTreeMap<String, String> = BTreeMap::new();
+        let mut stmts = String::new();
+        for arg in args {
+            let Some(fname) = &arg.name else {
+                return Err(
+                    self.unsupported("record constructor without named arguments", arg.value.span)
+                );
+            };
+            let Some((_, fty)) = fields.iter().find(|(n, _)| n == fname) else {
+                return Err(self.unsupported(
+                    &format!("record constructor with unknown field `{fname}`"),
+                    arg.value.span,
+                ));
+            };
+            if by_field.contains_key(fname) {
+                return Err(self.unsupported(
+                    &format!("record constructor with duplicate field `{fname}`"),
+                    arg.value.span,
+                ));
+            }
+            self.expect = Some(fty.clone());
+            let guided = self.gen_expr(&arg.value, operand_ctx);
+            self.expect = None;
+            let (ae, aty) = guided?;
+            if aty != *fty && aty != STy::Never {
+                return Err(
+                    self.unsupported("record field value of a mismatched type", arg.value.span)
+                );
+            }
+            let tmp = self.fresh("f");
+            stmts.push_str(&format!("let {tmp} = {ae}; "));
+            by_field.insert(fname.clone(), tmp);
+        }
+        if by_field.len() != fields.len() {
+            return Err(self.unsupported("record constructor with missing fields", span));
+        }
+        let inits: Vec<String> = fields
+            .iter()
+            .map(|(fname, _)| format!("f_{fname}: {}", by_field[fname]))
+            .collect();
+        let (s, e) = (span.start, span.end);
+        Ok((
+            format!(
+                "{{ {stmts}mgh_charge(st, {}, {s}, {e})?; std::rc::Rc::new({} {{ {} }}) }}",
+                16 + 32 * fields.len() as u64,
+                record_name(&fields),
+                inits.join(", ")
+            ),
+            sty,
+        ))
     }
 
     fn gen_builtin_call(
@@ -2327,7 +2659,7 @@ impl<'a> FnGen<'a> {
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
                     STy::Str => format!("{at}.to_string()"),
-                    STy::List(_) | STy::Option(_) | STy::Map(_, _) => {
+                    STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_) => {
                         let helper = str_helper(&aty).ok_or_else(|| {
                             self.unsupported("this type (native subset)", args[0].value.span)
                         })?;
@@ -2384,6 +2716,7 @@ impl<'a> FnGen<'a> {
                             | STy::List(_)
                             | STy::Option(_)
                             | STy::Map(_, _)
+                            | STy::Record(_)
                     )
                 {
                     return Err(self.unsupported("`assert_eq` on these types", span));
@@ -2410,7 +2743,22 @@ impl<'a> FnGen<'a> {
                 // Lists compare with the tree walker's ptr_eq
                 // shortcut (NaN self-equality); other types use
                 // plain inequality on the temps.
-                let cond = if matches!(lt, STy::List(_) | STy::Map(_, _)) {
+                let cond = if let STy::Record(fields) = &lt {
+                    // Records compare fieldwise (Rc deref) with
+                    // the ptr_eq shortcut (NaN field self-eq).
+                    if fields.is_empty() {
+                        "false".to_string()
+                    } else {
+                        let conj: Vec<String> = fields
+                            .iter()
+                            .map(|(n, _)| format!("mg_a.f_{n} == mg_b.f_{n}"))
+                            .collect();
+                        format!(
+                            "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || ({}))",
+                            conj.join(" && ")
+                        )
+                    }
+                } else if matches!(lt, STy::List(_) | STy::Map(_, _)) {
                     "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a.borrow() == *mg_b.borrow())"
                         .to_string()
                 } else {
@@ -2772,6 +3120,7 @@ impl<'a> FnGen<'a> {
                 | STy::List(_)
                 | STy::Option(_)
                 | STy::Map(_, _)
+                | STy::Record(_)
         ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
