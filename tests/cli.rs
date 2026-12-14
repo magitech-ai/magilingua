@@ -1611,6 +1611,403 @@ fn vm_engine_test_depth_not_counted() {
 }
 
 #[test]
+fn import_basic_both_engines() {
+    let dir = TempDir::new("import-basic");
+    dir.write(
+        "lib.magilingua",
+        "fn helper() -> Int { 41 }\nlet bonus = 1\n",
+    );
+    let file = dir.write(
+        "main.magilingua",
+        "import \"lib.magilingua\"\nfn main() {\n print(str(helper() + bonus))\n}\n",
+    );
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "42\n", "{engine}");
+    }
+}
+
+#[test]
+fn import_nested_and_diamond_dedupes() {
+    // entry -> b -> d, entry -> c -> d: d is included once.
+    let dir = TempDir::new("import-diamond");
+    dir.write("d.magilingua", "fn base() -> Int { 40 }\n");
+    dir.write(
+        "b.magilingua",
+        "import \"d.magilingua\"\nfn from_b() -> Int { base() + 1 }\n",
+    );
+    dir.write(
+        "c.magilingua",
+        "import \"d.magilingua\"\nfn from_c() -> Int { base() + 2 }\n",
+    );
+    let file = dir.write(
+        "main.magilingua",
+        "import \"b.magilingua\"\nimport \"c.magilingua\"\nfn main() {\n print(str(from_b() + from_c()))\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "83\n");
+}
+
+#[test]
+fn import_cycle_errors() {
+    let dir = TempDir::new("import-cycle");
+    dir.write(
+        "b.magilingua",
+        "import \"a.magilingua\"\nfn x() -> Int { 1 }\n",
+    );
+    let file = dir.write(
+        "a.magilingua",
+        "import \"b.magilingua\"\nfn main() { print(\"a\") }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0317"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_missing_and_absolute_errors() {
+    let dir = TempDir::new("import-missing");
+    let missing = dir.write(
+        "main.magilingua",
+        "import \"nope.magilingua\"\nfn main() { print(\"x\") }\n",
+    );
+    let output = run(&["run", missing.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0318"),
+        "got: {}",
+        stdout(&output)
+    );
+
+    let absolute = dir.write(
+        "abs.magilingua",
+        "import \"/definitely/not/here.magilingua\"\nfn main() { print(\"x\") }\n",
+    );
+    let output = run(&["run", absolute.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0319"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_escape_rejected() {
+    // The entry file lives in sub/; ../outside.magilingua exists
+    // but is outside the entry directory tree.
+    let dir = TempDir::new("import-escape");
+    dir.write("outside.magilingua", "fn outside() -> Int { 1 }\n");
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    let file = dir.write(
+        "sub/main.magilingua",
+        "import \"../outside.magilingua\"\nfn main() { print(str(outside())) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0319"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_diagnostic_attributed_to_imported_file() {
+    let dir = TempDir::new("import-attribution");
+    dir.write("bad.magilingua", "fn broken() -> Int { \"not an int\" }\n");
+    let file = dir.write(
+        "main.magilingua",
+        "import \"bad.magilingua\"\nfn main() { print(str(broken())) }\n",
+    );
+    let human = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!human.status.success());
+    let human_out = stdout(&human);
+    assert!(human_out.contains("E0308"), "got: {human_out}");
+    assert!(
+        human_out.contains("bad.magilingua:1:20"),
+        "diagnostic must point into the imported file, got: {human_out}"
+    );
+
+    let json = run(&["run", file.to_str().unwrap(), "--json"], dir.path());
+    let json_out = stdout(&json);
+    assert!(json_out.contains("\"file\""), "got: {json_out}");
+    assert!(json_out.contains("bad.magilingua"), "got: {json_out}");
+    assert!(json_out.contains("\"line\":1"), "got: {json_out}");
+    assert!(json_out.contains("\"col\":20"), "got: {json_out}");
+}
+
+#[test]
+fn import_test_blocks_run() {
+    let dir = TempDir::new("import-tests");
+    dir.write(
+        "lib.magilingua",
+        "fn double(x: Int) -> Int { x * 2 }\ntest \"lib doubles\" {\n assert_eq(double(21), 42)\n}\n",
+    );
+    let file = dir.write(
+        "main.magilingua",
+        "import \"lib.magilingua\"\nfn main() { print(str(double(2))) }\n",
+    );
+    let output = run(&["test", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("lib doubles"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_duplicate_name_rejected() {
+    let dir = TempDir::new("import-duplicate");
+    dir.write("lib.magilingua", "fn helper() -> Int { 1 }\n");
+    let file = dir.write(
+        "main.magilingua",
+        "import \"lib.magilingua\"\nfn helper() -> Int { 2 }\nfn main() { print(str(helper())) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0204"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        !stdout(&output).contains("at byte"),
+        "duplicate help must not cite virtual byte offsets: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_splice_order_matters() {
+    // Items splice at the import position: a global defined by
+    // the import is visible only after it.
+    let dir = TempDir::new("import-order");
+    dir.write("base.magilingua", "let base = 40\n");
+    let after = dir.write(
+        "after.magilingua",
+        "import \"base.magilingua\"\nlet derived = base + 2\nfn main() { print(str(derived)) }\n",
+    );
+    let output = run(&["run", after.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "42\n");
+
+    let before = dir.write(
+        "before.magilingua",
+        "let derived = base + 2\nimport \"base.magilingua\"\nfn main() { print(str(derived)) }\n",
+    );
+    let output = run(&["run", before.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0301"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn fmt_formats_entry_file_only() {
+    // The formatter sees the entry file (imports intact), never
+    // the merged program.
+    let dir = TempDir::new("import-fmt");
+    dir.write("lib.magilingua", "fn helper() -> Int { 1 }\n");
+    let file = dir.write(
+        "main.magilingua",
+        "import \"lib.magilingua\"\nfn main() { print(str(helper())) }\n",
+    );
+    let output = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    let out = stdout(&output);
+    assert!(out.contains("import \"lib.magilingua\""), "got: {out}");
+    assert!(out.contains("fn main()"), "got: {out}");
+    assert!(
+        !out.contains("fn helper"),
+        "lib leaked into fmt output: {out}"
+    );
+}
+
+#[test]
+fn import_doc_comments_stay_in_their_file() {
+    // Doc attachment is per-file: the entry's doc comment after
+    // the import belongs to the entry fn, not the imported one.
+    let dir = TempDir::new("import-docs");
+    dir.write(
+        "lib.magilingua",
+        "## lib helper doc\nfn helper() -> Int { 41 }\n",
+    );
+    let file = dir.write(
+        "main.magilingua",
+        "import \"lib.magilingua\"\n## main doc here\nfn main() { print(str(helper())) }\n",
+    );
+    let output = run(&["describe", file.to_str().unwrap(), "--json"], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    let out = stdout(&output);
+    let helper_at = out.find("\"name\":\"helper\"").expect("helper in describe");
+    let lib_doc_at = out.find("lib helper doc").expect("lib doc present");
+    let main_at = out.find("\"name\":\"main\"").expect("main in describe");
+    let main_doc_at = out.find("main doc here").expect("main doc present");
+    assert!(
+        helper_at < lib_doc_at && lib_doc_at < main_at && main_at < main_doc_at,
+        "docs misattached: {out}"
+    );
+}
+
+#[test]
+fn import_newline_before_path() {
+    let dir = TempDir::new("import-newline");
+    dir.write("lib.magilingua", "fn helper() -> Int { 7 }\n");
+    let file = dir.write(
+        "main.magilingua",
+        "import\n    \"lib.magilingua\"\nfn main() { print(str(helper())) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "7\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn import_symlink_escape_rejected() {
+    // A symlink inside the entry tree pointing outside it must
+    // not smuggle outside code in.
+    let dir = TempDir::new("import-symlink-escape");
+    dir.write("outside.magilingua", "fn outside() -> Int { 1337 }\n");
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("outside.magilingua"),
+        dir.path().join("sub").join("link.magilingua"),
+    )
+    .unwrap();
+    let file = dir.write(
+        "sub/main.magilingua",
+        "import \"link.magilingua\"\nfn main() { print(str(outside())) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0319"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        !stdout(&output).contains("1337"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn import_symlink_inside_root_allowed() {
+    // Symlinks whose canonical target stays inside the entry
+    // tree resolve normally (and dedupe against the real path).
+    let dir = TempDir::new("import-symlink-inside");
+    dir.write("real.magilingua", "fn helper() -> Int { 9 }\n");
+    std::os::unix::fs::symlink(
+        dir.path().join("real.magilingua"),
+        dir.path().join("alias.magilingua"),
+    )
+    .unwrap();
+    let file = dir.write(
+        "main.magilingua",
+        "import \"alias.magilingua\"\nimport \"real.magilingua\"\nfn main() { print(str(helper())) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "9\n");
+}
+
+#[test]
+fn doc_on_non_fn_does_not_pollute_same_named_fn() {
+    // Docs surface only on functions; an alias/enum doc must
+    // not become a same-named fn's doc (either order).
+    let dir = TempDir::new("doc-collision");
+    dir.write(
+        "prog.magilingua",
+        concat!(
+            "## alias doc\n",
+            "type Thing = { x: Int }\n",
+            "fn Thing() -> Int { 1 }\n",
+            "fn main() {}\n",
+        ),
+    );
+    dir.write(
+        "prog2.magilingua",
+        concat!(
+            "## fn first doc\n",
+            "fn first() -> Int { 1 }\n",
+            "## enum doc\n",
+            "enum first { A }\n",
+            "fn main() {}\n",
+        ),
+    );
+    // Extract the doc field of the named function from describe
+    // JSON (functions are emitted in name order).
+    fn doc_of(out: &str, name: &str) -> String {
+        let at = out
+            .find(&format!("\"name\":\"{name}\""))
+            .expect("fn listed");
+        let doc_at = out[at..].find("\"doc\":").expect("doc field") + at;
+        let rest = &out[doc_at..];
+        let end = rest.find(',').expect("doc field end");
+        rest[..end].to_string()
+    }
+    for (prog, name, expected) in [
+        ("prog.magilingua", "Thing", "\"doc\":null"),
+        ("prog2.magilingua", "first", "\"doc\":\"fn first doc\""),
+    ] {
+        let path = dir.path().join(prog);
+        let output = run(&["describe", path.to_str().unwrap(), "--json"], dir.path());
+        assert!(output.status.success(), "got: {}", stdout(&output));
+        let out = stdout(&output);
+        assert_eq!(doc_of(&out, name), expected, "{prog}: {out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn import_fifo_rejected_without_hanging() {
+    let dir = TempDir::new("import-fifo");
+    let fifo = dir.path().join("pipe.magilingua");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo available");
+    assert!(status.success());
+    let file = dir.write(
+        "main.magilingua",
+        "import \"pipe.magilingua\"\nfn main() { print(\"x\") }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0318"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("not a regular file"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

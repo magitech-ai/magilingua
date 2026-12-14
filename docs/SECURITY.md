@@ -41,7 +41,20 @@ and protecting secrets the operator deliberately placed inside
    pointing back inside the root. Writes create parent directories
    only inside the root, anchored the same way. Other platforms keep
    a canonicalize-then-open check that still follows symlinks landing
-   inside the root (see Residual risks). Library hosts may substitute
+   inside the root (see Residual risks).
+   Loader-time `import "..."` directives are confined at load
+   time: paths resolve relative to the importing file and must
+   stay under the entry file's directory tree, checked both
+   lexically and on the canonical path (absolute paths, `..`
+   escapes, and symlinks landing outside the tree are E0319;
+   cycles are E0317). This is a canonicalize-then-read check by
+   trusted host-side loader code, not the dirfd-anchored
+   mechanism above: a hostile actor able to swap files inside
+   the entry tree between check and read races the loader, but
+   the loader only ever reads the program sources the host
+   pointed it at. Imports never widen a program's effect
+   surface beyond what the checker infers from the merged
+   program. Library hosts may substitute
    their own filesystem via `Policy::host_effects` (the host effects
    seam): the `fs` effect gate still fires before the host is
    consulted, and host errors surface as `Result.Err` values like

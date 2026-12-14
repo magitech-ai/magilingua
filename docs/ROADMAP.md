@@ -100,7 +100,18 @@ ease. Nothing here is implied to exist today.
 
 ## v0.4 — expressiveness, only with named consumers
 
-- [ ] Modules (`import` with the same effects discipline across files).
+- [x] Modules (first slice): top-level `import "path"` expanded by
+      the loader — items splice at the import position into one
+      merged program under the same checker/effects discipline;
+      imports resolve relative to the importing file, must stay
+      under the entry file's directory tree (E0319), may not cycle
+      (E0317), unreadable targets are E0318, diamonds included
+      once. Diagnostics are file-attributed (human render +
+      `file` field in JSON) via a segment map over the virtual
+      concatenated layout; spans in the merged program are
+      virtual offsets (`Loaded::locate` resolves them). The
+      formatter formats the entry file only. Namespaces/
+      qualification remain future work with a named consumer.
 - [ ] Closures *or* a documented rejection, decided by whichever a real
       agent workload needs first.
 - [x] Host effects seam (filesystem slice): library hosts supply

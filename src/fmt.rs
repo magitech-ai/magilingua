@@ -52,6 +52,7 @@ fn indent(level: usize) -> String {
 
 fn format_item(item: &Item) -> String {
     match item {
+        Item::Import { path, .. } => format!("import \"{}\"", escape_str(path)),
         Item::Fn(decl) => format_fn(decl),
         Item::Test(decl) => {
             let mut out = format!("test \"{}\"", escape_str(&decl.name));
