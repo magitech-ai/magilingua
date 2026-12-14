@@ -2248,8 +2248,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "type P = { x: Int }\nfn main() {\n let p = P(x: 1)\n print(str(p.x))\n}\n",
         ),
         (
-            "map",
-            "fn main() {\n let m = [\"a\": 1]\n print(str(len(m)))\n}\n",
+            "map-in-list",
+            "fn main() {\n let xs = [[\"a\": 1]]\n print(str(xs))\n}\n",
         ),
         (
             "try-result",
