@@ -4036,6 +4036,7 @@ impl<'a> FnGen<'a> {
                 | STy::Record(_)
                 | STy::Enum(_)
                 | STy::Result(_, _)
+                | STy::Nil
         ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
@@ -4222,11 +4223,15 @@ impl<'a> FnGen<'a> {
                 self.str_pat_guards.push(format!("{tmp} == {s:?}"));
                 Ok(tmp)
             }
+            Pattern::Nil(_) => {
+                if scrut_ty != STy::Nil {
+                    return Err(
+                        self.unsupported("Nil pattern on a non-Nil scrutinee", pattern.span())
+                    );
+                }
+                Ok("()".to_string())
+            }
             Pattern::Wild(_) => Ok("_".to_string()),
-            other => Err(self.unsupported(
-                &format!("the pattern `{}`", pattern_kind(other)),
-                other.span(),
-            )),
         }
     }
 }
@@ -4243,15 +4248,5 @@ fn unify_ty(a: STy, b: STy) -> Option<STy> {
             }
         }
         _ => None,
-    }
-}
-
-fn pattern_kind(pattern: &Pattern) -> &'static str {
-    match pattern {
-        Pattern::Float(..) => "float pattern",
-        Pattern::Str(..) => "string pattern",
-        Pattern::Nil(_) => "nil pattern",
-        Pattern::Variant { .. } => "variant pattern",
-        _ => "pattern",
     }
 }

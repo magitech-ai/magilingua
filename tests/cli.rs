@@ -4028,6 +4028,35 @@ fn native_engine_str_pattern_match() {
 }
 
 #[test]
+fn native_engine_nil_pattern() {
+    // `nil` patterns on Nil scrutinees (the last unsupported
+    // pattern form): exhaustiveness is discharged by the
+    // checker (E0306 without a covering arm), charges match.
+    let dir = TempDir::new("native-nil-pattern");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn nothing() { }\n",
+            "fn main() {\n",
+            " match nothing() {\n",
+            "  nil => print(\"was-nil\"),\n",
+            " }\n",
+            " let u = print(\"side\")\n",
+            " match u {\n",
+            "  nil => print(\"nil-var\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "was-nil\nside\nnil-var\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
