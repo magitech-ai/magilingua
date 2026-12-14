@@ -414,7 +414,11 @@ impl<'a> Checker<'a> {
                     text.push_str(comment.text.trim());
                 }
             }
-            if !text.is_empty() {
+            // Only functions surface docs (describe consumes
+            // docs[field] for FnDecl sigs only); inserting for
+            // same-named non-fn items would let an enum/alias/
+            // test doc pollute a same-named fn's doc and hash.
+            if !text.is_empty() && matches!(item, Item::Fn(_)) {
                 self.docs.insert(item.name().to_string(), text);
             }
             prev_end_by_segment.insert(seg_idx, item.span().end);

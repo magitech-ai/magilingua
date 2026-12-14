@@ -311,6 +311,17 @@ pub fn load(name: &str, text: &str) -> Loaded {
                 self.failed = true;
                 return;
             }
+            if !canonical.is_file() {
+                // FIFOs/devices would block the loader's read
+                // forever; imports are regular source files.
+                self.diagnostics.push(Diagnostic::error(
+                    E0318,
+                    format!("imported file `{raw_path}` is not a regular file"),
+                    span,
+                ));
+                self.failed = true;
+                return;
+            }
             if ancestors.contains(&canonical) {
                 self.diagnostics.push(Diagnostic::error(
                     E0317,

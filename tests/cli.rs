@@ -1933,6 +1933,81 @@ fn import_symlink_inside_root_allowed() {
 }
 
 #[test]
+fn doc_on_non_fn_does_not_pollute_same_named_fn() {
+    // Docs surface only on functions; an alias/enum doc must
+    // not become a same-named fn's doc (either order).
+    let dir = TempDir::new("doc-collision");
+    dir.write(
+        "prog.magilingua",
+        concat!(
+            "## alias doc\n",
+            "type Thing = { x: Int }\n",
+            "fn Thing() -> Int { 1 }\n",
+            "fn main() {}\n",
+        ),
+    );
+    dir.write(
+        "prog2.magilingua",
+        concat!(
+            "## fn first doc\n",
+            "fn first() -> Int { 1 }\n",
+            "## enum doc\n",
+            "enum first { A }\n",
+            "fn main() {}\n",
+        ),
+    );
+    // Extract the doc field of the named function from describe
+    // JSON (functions are emitted in name order).
+    fn doc_of(out: &str, name: &str) -> String {
+        let at = out
+            .find(&format!("\"name\":\"{name}\""))
+            .expect("fn listed");
+        let doc_at = out[at..].find("\"doc\":").expect("doc field") + at;
+        let rest = &out[doc_at..];
+        let end = rest.find(',').expect("doc field end");
+        rest[..end].to_string()
+    }
+    for (prog, name, expected) in [
+        ("prog.magilingua", "Thing", "\"doc\":null"),
+        ("prog2.magilingua", "first", "\"doc\":\"fn first doc\""),
+    ] {
+        let path = dir.path().join(prog);
+        let output = run(&["describe", path.to_str().unwrap(), "--json"], dir.path());
+        assert!(output.status.success(), "got: {}", stdout(&output));
+        let out = stdout(&output);
+        assert_eq!(doc_of(&out, name), expected, "{prog}: {out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn import_fifo_rejected_without_hanging() {
+    let dir = TempDir::new("import-fifo");
+    let fifo = dir.path().join("pipe.magilingua");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo available");
+    assert!(status.success());
+    let file = dir.write(
+        "main.magilingua",
+        "import \"pipe.magilingua\"\nfn main() { print(\"x\") }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0318"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("not a regular file"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
