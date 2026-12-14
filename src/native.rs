@@ -2842,6 +2842,14 @@ impl<'a> FnGen<'a> {
                         },
                     }
                 }
+                // An outer Map expect unifies into the value
+                // type (Eq-regen guidance), mirroring ListLit.
+                if let Some(STy::Map(_, ev)) = &self.expect {
+                    vt_unified = match vt_unified {
+                        Some(u) => unify_ty(u, (**ev).clone()),
+                        None => Some((**ev).clone()),
+                    };
+                }
                 let map_tmp = self.fresh("map");
                 let mut kt_opt: Option<STy> = None;
                 let mut chunks: Vec<String> = Vec::new();
@@ -2959,12 +2967,21 @@ impl<'a> FnGen<'a> {
                 // consensus — the placeholder is only sound
                 // where the element type is unobservable
                 // downstream, as before.
-                let guided: Option<STy> = match &elem_ty {
-                    Some(t) if *t != STy::Never => Some(t.clone()),
-                    _ => match &self.expect {
-                        Some(STy::List(elem)) => Some((**elem).clone()),
-                        _ => None,
-                    },
+                // Fold evidence unifies with an outer List
+                // expect when present (e.g. Eq-regenerated
+                // `[Ok(1)]` against `List<Result<Int, Str>>`),
+                // so item regenerations line up in Rust types.
+                let expect_elem: Option<STy> = match &self.expect {
+                    Some(STy::List(elem)) => Some((**elem).clone()),
+                    _ => None,
+                };
+                let guided: Option<STy> = match (&elem_ty, &expect_elem) {
+                    (Some(t), Some(e)) if *t != STy::Never => {
+                        Some(unify_ty(t.clone(), e.clone()).unwrap_or_else(|| t.clone()))
+                    }
+                    (Some(t), _) if *t != STy::Never => Some(t.clone()),
+                    (_, Some(e)) => Some(e.clone()),
+                    _ => None,
                 };
                 if let Some(et) = &guided {
                     if *et == STy::Never {
@@ -4762,13 +4779,37 @@ impl<'a> FnGen<'a> {
             } else {
                 self.gen_expr(&arm.body, body_ctx)
             };
-            let (body_s, body_ty) = match body {
+            let (mut body_s, mut body_ty) = match body {
                 Ok(v) => v,
                 Err(trap) => {
                     self.scopes.pop();
                     return Err(trap);
                 }
             };
+            // Bodies whose inferred type differs from the
+            // evidence type (e.g. `[Ok(1)]` beside `[Err("x")]`)
+            // regenerate guided by it so arm Rust types line
+            // up (codegen only; the discarded generation emits
+            // nothing).
+            if let Some(ev) = &match_evidence
+                && body_ty != *ev
+                && body_ty != STy::Never
+            {
+                let saved = self.expect.replace(ev.clone());
+                let regen = self.gen_expr(&arm.body, body_ctx);
+                self.expect = saved;
+                match regen {
+                    Ok((s2, t2)) if t2 == *ev || t2 == STy::Never => {
+                        body_s = s2;
+                        body_ty = t2;
+                    }
+                    Ok(_) => {}
+                    Err(trap) => {
+                        self.scopes.pop();
+                        return Err(trap);
+                    }
+                }
+            }
             self.scopes.pop();
             result_ty = Some(match result_ty {
                 None => body_ty,
@@ -4980,6 +5021,7 @@ fn unify_ty(a: STy, b: STy) -> Option<STy> {
                 _ => None,
             }
         }
+        (STy::List(a), STy::List(b)) => unify_ty(*a, *b).map(|u| STy::List(Box::new(u))),
         _ => None,
     }
 }

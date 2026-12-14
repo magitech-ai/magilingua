@@ -4542,6 +4542,13 @@ fn native_engine_result_in_containers() {
             " print(str(a == b))\n",
             " print(str([Ok([nan])] == [Ok([nan])]))\n",
             " assert_eq(a, b)\n",
+            " print(str([Ok(1)] == [Err(\"x\")]))\n",
+            " print(str([Ok(1)] == [Ok(1)]))\n",
+            " let sel = match true {\n",
+            "  true => [Ok(1)],\n",
+            "  false => [Err(\"x\")],\n",
+            " }\n",
+            " print(str(sel))\n",
             " print(\"ok\")\n",
             "}\n",
         ),
@@ -4553,7 +4560,7 @@ fn native_engine_result_in_containers() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "[Result.Ok(1), Result.Err(\"x\")]\nList<Result>\nOption.Some(Result.Err(\"x\"))\n[\"a\": Result.Ok(1), \"b\": Result.Err(\"x\")]\nResult.Ok(Result.Ok([1]))\ntrue\nfalse\nok\n"
+        "[Result.Ok(1), Result.Err(\"x\")]\nList<Result>\nOption.Some(Result.Err(\"x\"))\n[\"a\": Result.Ok(1), \"b\": Result.Err(\"x\")]\nResult.Ok(Result.Ok([1]))\ntrue\nfalse\nfalse\ntrue\n[Result.Ok(1)]\nok\n"
     );
 }
 
