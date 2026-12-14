@@ -74,7 +74,7 @@ and protecting secrets the operator deliberately placed inside
    The native backend (`--engine native`) compiles the *checked*
    program to a Rust binary via the host `rustc` and executes it
    as a subprocess. Only the documented subset compiles
-   (Int/Bool/Nil/Str, loops, calls, print/str/len/type_of/assert,
+   (Int/Bool/Nil/Str/Float, loops, calls, print/str/len/type_of/float/int/assert,
    interpolation, contracts);
    anything else fails closed with E0705 before any code is
    generated. Generated code bakes in the same budgets and gates

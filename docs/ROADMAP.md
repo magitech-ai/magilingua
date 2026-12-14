@@ -150,6 +150,11 @@ ease. Nothing here is implied to exist today.
       concatenation, equality/ordering, `len` (chars),
       `type_of`, and interpolation, with byte-exact charge
       parity (clone-on-read for owned generated strings).
+      Float slice (2026-12-14): `Float` bindings/params/returns,
+      arithmetic/comparisons (NaN ordering traps E0611),
+      `float()`/`int()` conversions, format_float-exact
+      rendering in `str()`/interp/`assert_eq`, float match
+      patterns.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
