@@ -2983,6 +2983,83 @@ fn native_engine_map_charge_boundary_and_missing_key() {
 }
 
 #[test]
+fn native_engine_map_literal_mg_map_strings() {
+    // String contents resembling the map-temp placeholder must
+    // survive codegen verbatim (no text substitution over
+    // generated chunks).
+    let dir = TempDir::new("native-map-mgmap");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let m = [\"mg_map_x\": \"mg_map_hello\"]\n print(str(m))\n print(str(get(m, \"mg_map_x\")))\n}\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[\"mg_map_x\": \"mg_map_hello\"]\nOption.Some(\"mg_map_hello\")\n"
+    );
+}
+
+#[test]
+fn native_engine_map_float_key_fail_closed() {
+    // Float keys are outside the native subset: clean E0705,
+    // never a host panic.
+    let dir = TempDir::new("native-map-floatkey");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let m: Map<Float, Int> = [:]\n print(str(get(m, 1.5)))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0705"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_map_diverging_value_interp() {
+    // A map whose values all diverge must not panic codegen
+    // (value type falls back to expect/placeholder).
+    let dir = TempDir::new("native-map-diverge");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn f() -> Int {\n let m: Map<Str, Int> = [\"k\": { return 7 }]\n print(f\"{m}\")\n 0\n}\nfn main() { print(str(f())) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "7\n");
+}
+
+#[test]
+fn native_engine_join_empty_list() {
+    let dir = TempDir::new("native-join-empty");
+    let file = dir.write("prog.magilingua", "fn main() { print(join([], \"-\")) }\n");
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

@@ -139,9 +139,13 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             _ => None,
         },
         Type::Map(k, v) => {
-            let scalar = |t: &STy| matches!(t, STy::Int | STy::Float | STy::Bool | STy::Str);
+            // Keys: Int/Bool/Str only (Float keys trap E0312 in
+            // the engines via map_key; the subset excludes them
+            // rather than admitting a key codegen cannot wrap).
+            let key_ok = |t: &STy| matches!(t, STy::Int | STy::Bool | STy::Str);
+            let val_ok = |t: &STy| matches!(t, STy::Int | STy::Float | STy::Bool | STy::Str);
             match (subset_ty(k), subset_ty(v)) {
-                (Some(kk), Some(vv)) if scalar(&kk) && scalar(&vv) => {
+                (Some(kk), Some(vv)) if key_ok(&kk) && val_ok(&vv) => {
                     Some(STy::Map(Box::new(kk), Box::new(vv)))
                 }
                 _ => None,
@@ -178,7 +182,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 let vv = typeexpr_to_sty(&args[1], checked);
                 match (kk, vv) {
                     (
-                        Some(k @ (STy::Int | STy::Float | STy::Bool | STy::Str)),
+                        Some(k @ (STy::Int | STy::Bool | STy::Str)),
                         Some(v @ (STy::Int | STy::Float | STy::Bool | STy::Str)),
                     ) => Some(STy::Map(Box::new(k), Box::new(v))),
                     _ => None,
@@ -1663,6 +1667,7 @@ impl<'a> FnGen<'a> {
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
             ExprKind::MapLit(entries) => {
+                let map_tmp = self.fresh("map");
                 let mut kt_opt: Option<STy> = None;
                 let mut vt_opt: Option<STy> = None;
                 let mut chunks: Vec<String> = Vec::new();
@@ -1690,10 +1695,11 @@ impl<'a> FnGen<'a> {
                     let key_charge = Self::key_charge_expr(&kty, &ktmp);
                     let key_wrap = Self::key_wrap(&kty, &ktmp);
                     let (ve, vty) = self.gen_expr(v_expr, operand_ctx)?;
-                    match &vt_opt {
-                        None => vt_opt = Some(vty.clone()),
-                        Some(prev) if *prev == vty || vty == STy::Never => {}
-                        Some(_) => {
+                    match (&vt_opt, &vty) {
+                        (_, STy::Never) => {}
+                        (None, v) => vt_opt = Some(v.clone()),
+                        (Some(prev), v) if *prev == *v => {}
+                        (Some(_), _) => {
                             return Err(
                                 self.unsupported("map literal with mixed value types", v_expr.span)
                             );
@@ -1710,7 +1716,7 @@ impl<'a> FnGen<'a> {
                     }
                     let vtmp = self.fresh("v");
                     chunks.push(format!(
-                        "let {ktmp} = {ke}; mgh_charge(st, {key_charge}, {}, {})?; let mg_key = {key_wrap}; let {vtmp} = {ve}; mg_map_.insert(mg_key, {vtmp}); ",
+                        "let {ktmp} = {ke}; mgh_charge(st, {key_charge}, {}, {})?; let mg_key = {key_wrap}; let {vtmp} = {ve}; {map_tmp}.insert(mg_key, {vtmp}); ",
                         k_expr.span.start, k_expr.span.end
                     ));
                 }
@@ -1721,13 +1727,12 @@ impl<'a> FnGen<'a> {
                         _ => (STy::Int, STy::Int),
                     },
                 };
-                let map_tmp = self.fresh("map");
                 let mut stmts = format!(
                     "let mut {map_tmp}: std::collections::BTreeMap<MgKey, {}> = std::collections::BTreeMap::new(); ",
                     vt.rust()
                 );
                 for chunk in &chunks {
-                    stmts.push_str(&chunk.replace("mg_map_", &map_tmp));
+                    stmts.push_str(chunk);
                 }
                 Ok((
                     format!(
@@ -1945,7 +1950,12 @@ impl<'a> FnGen<'a> {
                                     // evaluates); options are owned
                                     // temps, rendered at format time.
                                     if matches!(ty, STy::List(_) | STy::Map(_, _)) {
-                                        let helper = str_helper(&ty).expect("list helper");
+                                        let helper = str_helper(&ty).ok_or_else(|| {
+                                            self.unsupported(
+                                                "this type (native subset)",
+                                                inner.span,
+                                            )
+                                        })?;
                                         let rtmp = self.fresh("p");
                                         stmts.push_str(&format!("let {rtmp} = {helper}(&{tmp}); "));
                                         temps.push(rtmp);
@@ -2703,7 +2713,13 @@ impl<'a> FnGen<'a> {
                 if args.len() != 2 {
                     return Err(self.unsupported("`join` with this arity", span));
                 }
-                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let saved_expect = self.expect.clone();
+                if Self::is_empty_coll(&args[0].value) {
+                    self.expect = Some(STy::List(Box::new(STy::Str)));
+                }
+                let guided = self.gen_expr(&args[0].value, operand_ctx);
+                self.expect = saved_expect;
+                let (le, lt) = guided?;
                 let elem = match &lt {
                     STy::List(elem) => (**elem).clone(),
                     _ => return Err(self.unsupported("`join` on a non-List", args[0].value.span)),
