@@ -2886,6 +2886,103 @@ fn native_engine_empty_list_contexts() {
 }
 
 #[test]
+fn native_engine_map_basics_and_wordcount() {
+    // Maps (get/has/set/keys/display/type_of) plus the shipped
+    // wordcount example end-to-end under the native backend.
+    let dir = TempDir::new("native-map-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut m = [\"b\": 2, \"a\": 1]\n",
+            " set(m, \"c\", 3)\n",
+            " print(str(m))\n",
+            " print(str(get(m, \"a\")))\n",
+            " print(str(has(m, \"c\")))\n",
+            " print(str(keys(m)))\n",
+            " print(type_of(m))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[\"a\": 1, \"b\": 2, \"c\": 3]\nOption.Some(1)\ntrue\n[\"a\", \"b\", \"c\"]\nMap\n"
+    );
+
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordcount.magilingua");
+    let output = run(
+        &["run", example.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "top: the\ndistinct: 7\n");
+}
+
+#[test]
+fn native_engine_map_charge_boundary_and_missing_key() {
+    // print(str(["a": 1])) charges 146 in total on both engines
+    // (key charge per entry, literal total, str/print/results).
+    let dir = TempDir::new("native-map-charge");
+    let file = dir.write("prog.magilingua", "fn main() { print(str([\"a\": 1])) }\n");
+    for (budget, ok) in [("145", false), ("146", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("146 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+
+    let file = dir.write(
+        "missing.magilingua",
+        "fn main() {\n let m = [\"a\": 1]\n print(str(m[\"z\"]))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0604"), "got: {out}");
+    assert!(out.contains("map has no key \\\"z\\\""), "got: {out}");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

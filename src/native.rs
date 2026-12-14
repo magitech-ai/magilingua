@@ -6,11 +6,13 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), scalar-element lists
-//! (`Rc<RefCell<Vec<_>>>` mirroring aliasing; snapshot `for`),
-//! `Option` of scalars (from `pop`), user function calls,
-//! while/for-range loops, if/match on scalars, `print`/`str`/
-//! `len`/`type_of`/`float`/`int`/`push`/`pop`/`range`/`assert`/
-//! `assert_eq` builtins, string interpolation, and contracts.
+//! and scalar maps (`Rc<RefCell<...>>` mirroring aliasing;
+//! snapshot `for`), `Option` of scalars (from `pop`/`get`),
+//! user function calls, while/for-range loops, if/match on
+//! scalars, `print`/`str`/`len`/`type_of`/`float`/`int`/`push`/
+//! `pop`/`range`/`get`/`has`/`set`/`keys`/`split`/`join`/
+//! `assert`/`assert_eq` builtins, string interpolation, and
+//! contracts.
 //! Float
 //! rendering is a byte-exact port of the runtime's
 //! `format_float`; NaN ordering traps E0611 like the tree
@@ -28,8 +30,8 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0606, E0611, E0701,
-    E0702, E0704, E0705,
+    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0606, E0611,
+    E0701, E0702, E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
@@ -54,6 +56,9 @@ enum STy {
     /// `Option` of a scalar (arises from `pop`); matched with
     /// `Some`/`None` patterns in the subset.
     Option(Box<STy>),
+    /// Shared ordered map (scalar keys/values), mirroring the
+    /// tree walker's BTreeMap + MapKey (Bool < Int < Str).
+    Map(Box<STy>, Box<STy>),
 }
 
 impl STy {
@@ -69,6 +74,10 @@ impl STy {
                 format!("std::rc::Rc<std::cell::RefCell<Vec<{}>>>", elem.rust())
             }
             STy::Option(inner) => format!("Option<{}>", inner.rust()),
+            STy::Map(_, v) => format!(
+                "std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<MgKey, {}>>>",
+                v.rust()
+            ),
         }
     }
     fn default_expr(&self) -> String {
@@ -83,6 +92,10 @@ impl STy {
                 elem.rust()
             ),
             STy::Option(_) => "None".to_string(),
+            STy::Map(_, _) => {
+                "std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()))"
+                    .to_string()
+            }
         }
     }
     /// Static label for `type_of` (lists are dynamic: only the
@@ -97,6 +110,7 @@ impl STy {
             STy::Never => "Never",
             STy::Option(_) => "Option",
             STy::List(_) => "List",
+            STy::Map(_, _) => "Map",
         }
     }
 }
@@ -105,7 +119,10 @@ impl STy {
 /// cloned on read (Magilingua reads share; generated reads of
 /// locals would otherwise move out of the binding).
 fn needs_clone_read(ty: &STy) -> bool {
-    matches!(ty, STy::Str | STy::List(_) | STy::Option(_))
+    matches!(
+        ty,
+        STy::Str | STy::List(_) | STy::Option(_) | STy::Map(_, _)
+    )
 }
 
 fn subset_ty(ty: &Type) -> Option<STy> {
@@ -121,6 +138,15 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             }
             _ => None,
         },
+        Type::Map(k, v) => {
+            let scalar = |t: &STy| matches!(t, STy::Int | STy::Float | STy::Bool | STy::Str);
+            match (subset_ty(k), subset_ty(v)) {
+                (Some(kk), Some(vv)) if scalar(&kk) && scalar(&vv) => {
+                    Some(STy::Map(Box::new(kk), Box::new(vv)))
+                }
+                _ => None,
+            }
+        }
         Type::Option(inner) => match subset_ty(inner) {
             Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
                 Some(STy::Option(Box::new(e)))
@@ -147,6 +173,17 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 }
                 _ => None,
             },
+            "Map" if args.len() == 2 => {
+                let kk = typeexpr_to_sty(&args[0], checked);
+                let vv = typeexpr_to_sty(&args[1], checked);
+                match (kk, vv) {
+                    (
+                        Some(k @ (STy::Int | STy::Float | STy::Bool | STy::Str)),
+                        Some(v @ (STy::Int | STy::Float | STy::Bool | STy::Str)),
+                    ) => Some(STy::Map(Box::new(k), Box::new(v))),
+                    _ => None,
+                }
+            }
             "Option" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
                 Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
                     Some(STy::Option(Box::new(e)))
@@ -171,6 +208,10 @@ fn str_helper(ty: &STy) -> Option<String> {
     match ty {
         STy::List(elem) => tag(elem).map(|t| format!("mgh_str_list_{t}")),
         STy::Option(inner) => tag(inner).map(|t| format!("mgh_str_option_{t}")),
+        STy::Map(k, v) => match (tag(k), tag(v)) {
+            (Some(kt), Some(vt)) => Some(format!("mgh_str_map_{kt}{vt}")),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -575,6 +616,15 @@ struct State {
 "#;
 
 const PRELUDE_TAIL: &str = r#"}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MgKey { B(bool), I(i64), S(String) }
+fn mgh_key_render(k: &MgKey) -> String {
+    match k {
+        MgKey::B(b) => b.to_string(),
+        MgKey::I(v) => v.to_string(),
+        MgKey::S(s) => format!("\"{s}\""),
+    }
+}
 fn mgh_tick(st: &mut State, start: usize, end: usize) -> R<()> {
     st.steps += 1;
     if st.steps > st.max_steps {
@@ -712,6 +762,15 @@ fn mgh_str_option_str(v: &Option<String>) -> String {
 fn mgh_str_option_float(v: &Option<f64>) -> String {
     match v { Some(e) => format!("Option.Some({})", mgh_str_float(*e)), None => "Option.None".to_string() }
 }
+fn mgh_key_as_int(k: &MgKey) -> i64 {
+    match k { MgKey::I(v) => *v, _ => unreachable!("homogeneous map keys") }
+}
+fn mgh_key_as_bool(k: &MgKey) -> bool {
+    match k { MgKey::B(v) => *v, _ => unreachable!("homogeneous map keys") }
+}
+fn mgh_key_as_str(k: &MgKey) -> String {
+    match k { MgKey::S(v) => v.clone(), _ => unreachable!("homogeneous map keys") }
+}
 fn mgh_str_int(v: i64) -> String { v.to_string() }
 fn mgh_str_bool(v: bool) -> String { v.to_string() }
 fn mgh_escape_field(s: &str) -> String {
@@ -732,6 +791,38 @@ fn mgh_emit_trap(t: &MgTrap) {
 }
 "#;
 
+/// The twelve `mgh_str_map_<k><v>` display helpers (bodies vary
+/// only by value rendering; keys render via `mgh_key_render`).
+/// Empty maps render `[]`, matching the tree walker's render.
+fn map_helpers_text() -> String {
+    let mut out = String::new();
+    let ktypes = ["int", "bool", "str", "float"];
+    let vtypes: [(&str, &str, &str); 4] = [
+        ("int", "i64", "val"),
+        ("bool", "bool", "val"),
+        ("str", "String", r#"format!("\"{val}\"")"#),
+        ("float", "f64", "mgh_str_float(*val)"),
+    ];
+    for kt in ktypes {
+        for (vt, vty, render) in &vtypes {
+            let template = r#"fn mgh_str_map_@KT@@VT@(v: &std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<MgKey, @VTY@>>>) -> String {
+    let b = v.borrow();
+    if b.is_empty() { return "[]".to_string(); }
+    format!("[{}]", b.iter().map(|(k, val)| format!("{}: {}", mgh_key_render(k), @RENDER@)).collect::<Vec<_>>().join(", "))
+}
+"#;
+            out.push_str(
+                &template
+                    .replace("@KT@", kt)
+                    .replace("@VTY@", vty)
+                    .replace("@VT@", vt)
+                    .replace("@RENDER@", render),
+            );
+        }
+    }
+    out
+}
+
 impl<'a> Gen<'a> {
     fn generate(&self, program: &Program, policy: &Policy, entry: &Entry) -> Result<String, Trap> {
         let mut out = String::new();
@@ -750,6 +841,7 @@ impl<'a> Gen<'a> {
             .replace("__MG_E0611__", &format!("\"{E0611}\""))
             .replace("__MG_E0601__", &format!("\"{E0601}\""));
         out.push_str(&prelude_tail);
+        out.push_str(&map_helpers_text());
         // User functions.
         for item in &program.items {
             if let Item::Fn(decl) = item {
@@ -1244,6 +1336,26 @@ impl<'a> FnGen<'a> {
                 let (e, ty) = guided?;
                 if let ExprKind::Index(base, index) = &target.kind {
                     let (be, bt) = self.gen_expr(base, operand_ctx)?;
+                    if let STy::Map(kty, vty) = &bt {
+                        if ty != **vty && ty != STy::Never {
+                            return Err(self.unsupported("assignment of a mismatched type", *span));
+                        }
+                        let (ie, ity) = self.gen_expr(index, operand_ctx)?;
+                        if ity != **kty {
+                            return Err(
+                                self.unsupported("map index of mismatched type", index.span)
+                            );
+                        }
+                        let vt = self.fresh("v");
+                        let bt2 = self.fresh("b");
+                        let it2 = self.fresh("i");
+                        let charge = Self::key_charge_expr(kty, &it2);
+                        let wrap = Self::key_wrap(kty, &it2);
+                        return Ok(format!(
+                            "{{ let {vt} = {e}; let {bt2} = {be}; let {it2} = {ie}; mgh_charge(st, {charge}, {}, {})?; {bt2}.borrow_mut().insert({wrap}, {vt}); }}",
+                            index.span.start, index.span.end
+                        ));
+                    }
                     let elem = match &bt {
                         STy::List(elem) => (**elem).clone(),
                         _ => {
@@ -1293,8 +1405,8 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Expr(expr) => {
                 let saved_expect = self.expect.clone();
-                if Self::is_empty_list(expr) {
-                    self.expect = Some(STy::List(Box::new(STy::Int)));
+                if let Some(ph) = Self::empty_placeholder(expr) {
+                    self.expect = Some(ph);
                 }
                 let guided = self.gen_expr(expr, ctx);
                 self.expect = saved_expect;
@@ -1550,6 +1662,83 @@ impl<'a> FnGen<'a> {
                 STy::Str,
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
+            ExprKind::MapLit(entries) => {
+                let mut kt_opt: Option<STy> = None;
+                let mut vt_opt: Option<STy> = None;
+                let mut chunks: Vec<String> = Vec::new();
+                for (k_expr, v_expr) in entries {
+                    let (ke, kty) = self.gen_expr(k_expr, operand_ctx)?;
+                    match &kty {
+                        STy::Int | STy::Bool | STy::Str => {}
+                        _ => {
+                            return Err(self.unsupported(
+                                "map literal with a non-scalar key type",
+                                k_expr.span,
+                            ));
+                        }
+                    }
+                    match &kt_opt {
+                        None => kt_opt = Some(kty.clone()),
+                        Some(prev) if *prev == kty => {}
+                        Some(_) => {
+                            return Err(
+                                self.unsupported("map literal with mixed key types", k_expr.span)
+                            );
+                        }
+                    }
+                    let ktmp = self.fresh("k");
+                    let key_charge = Self::key_charge_expr(&kty, &ktmp);
+                    let key_wrap = Self::key_wrap(&kty, &ktmp);
+                    let (ve, vty) = self.gen_expr(v_expr, operand_ctx)?;
+                    match &vt_opt {
+                        None => vt_opt = Some(vty.clone()),
+                        Some(prev) if *prev == vty || vty == STy::Never => {}
+                        Some(_) => {
+                            return Err(
+                                self.unsupported("map literal with mixed value types", v_expr.span)
+                            );
+                        }
+                    }
+                    if !matches!(
+                        vty,
+                        STy::Int | STy::Bool | STy::Str | STy::Float | STy::Never
+                    ) {
+                        return Err(self.unsupported(
+                            "map literal with a non-scalar value type (native subset)",
+                            v_expr.span,
+                        ));
+                    }
+                    let vtmp = self.fresh("v");
+                    chunks.push(format!(
+                        "let {ktmp} = {ke}; mgh_charge(st, {key_charge}, {}, {})?; let mg_key = {key_wrap}; let {vtmp} = {ve}; mg_map_.insert(mg_key, {vtmp}); ",
+                        k_expr.span.start, k_expr.span.end
+                    ));
+                }
+                let (kt, vt) = match (kt_opt, vt_opt) {
+                    (Some(k), Some(v)) => (k, v),
+                    _ => match &self.expect {
+                        Some(STy::Map(k, v)) => ((**k).clone(), (**v).clone()),
+                        _ => (STy::Int, STy::Int),
+                    },
+                };
+                let map_tmp = self.fresh("map");
+                let mut stmts = format!(
+                    "let mut {map_tmp}: std::collections::BTreeMap<MgKey, {}> = std::collections::BTreeMap::new(); ",
+                    vt.rust()
+                );
+                for chunk in &chunks {
+                    stmts.push_str(&chunk.replace("mg_map_", &map_tmp));
+                }
+                Ok((
+                    format!(
+                        "{{ {stmts}mgh_charge(st, {}, {}, {})?; std::rc::Rc::new(std::cell::RefCell::new({map_tmp})) }}",
+                        16 + 32 * entries.len() as u64,
+                        expr.span.start,
+                        expr.span.end
+                    ),
+                    STy::Map(Box::new(kt), Box::new(vt)),
+                ))
+            }
             ExprKind::List(items) => {
                 let mut temps: Vec<String> = Vec::new();
                 let mut elem_ty: Option<STy> = None;
@@ -1607,6 +1796,25 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Index(base, index) => {
                 let (b, bt) = self.gen_expr(base, operand_ctx)?;
+                if let STy::Map(kty, vty) = &bt {
+                    let (ie, ity) = self.gen_expr(index, operand_ctx)?;
+                    if ity != **kty {
+                        return Err(self.unsupported("map index of mismatched type", index.span));
+                    }
+                    let bt2 = self.fresh("b");
+                    let it2 = self.fresh("i");
+                    let ktmp = self.fresh("k");
+                    let ot = self.fresh("o");
+                    let charge = Self::key_charge_expr(kty, &it2);
+                    let wrap = Self::key_wrap(kty, &it2);
+                    return Ok((
+                        format!(
+                            "{{ let {bt2} = {b}; let {it2} = {ie}; mgh_charge(st, {charge}, {}, {})?; let {ktmp} = {wrap}; let {ot} = {bt2}.borrow().get(&{ktmp}).cloned(); match {ot} {{ Some({ot}) => {ot}, None => return Err(MgTrap::coded({E0604:?}, format!(\"map has no key {{}}\", mgh_key_render(&{ktmp})), {}, {}, Some(\"Use `get(map, key)` when a missing key is expected.\".to_string()))) }} }}",
+                            index.span.start, index.span.end, expr.span.start, expr.span.end
+                        ),
+                        (**vty).clone(),
+                    ));
+                }
                 let elem = match &bt {
                     STy::List(elem) => (**elem).clone(),
                     _ => {
@@ -1706,8 +1914,8 @@ impl<'a> FnGen<'a> {
                         }
                         StrPart::Expr(inner) => {
                             let saved_expect = self.expect.clone();
-                            if Self::is_empty_list(inner) {
-                                self.expect = Some(STy::List(Box::new(STy::Int)));
+                            if let Some(ph) = Self::empty_placeholder(inner) {
+                                self.expect = Some(ph);
                             }
                             let guided = self.gen_expr(inner, operand_ctx);
                             self.expect = saved_expect;
@@ -1736,7 +1944,7 @@ impl<'a> FnGen<'a> {
                                     // tree renders each part as it
                                     // evaluates); options are owned
                                     // temps, rendered at format time.
-                                    if matches!(ty, STy::List(_)) {
+                                    if matches!(ty, STy::List(_) | STy::Map(_, _)) {
                                         let helper = str_helper(&ty).expect("list helper");
                                         let rtmp = self.fresh("p");
                                         stmts.push_str(&format!("let {rtmp} = {helper}(&{tmp}); "));
@@ -1791,8 +1999,34 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    fn is_empty_list(expr: &Expr) -> bool {
-        matches!(&expr.kind, ExprKind::List(items) if items.is_empty())
+    fn empty_placeholder(expr: &Expr) -> Option<STy> {
+        match &expr.kind {
+            ExprKind::List(items) if items.is_empty() => Some(STy::List(Box::new(STy::Int))),
+            ExprKind::MapLit(entries) if entries.is_empty() => {
+                Some(STy::Map(Box::new(STy::Int), Box::new(STy::Int)))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_empty_coll(expr: &Expr) -> bool {
+        Self::empty_placeholder(expr).is_some()
+    }
+
+    fn key_wrap(kty: &STy, temp: &str) -> String {
+        match kty {
+            STy::Int => format!("MgKey::I({temp})"),
+            STy::Bool => format!("MgKey::B({temp})"),
+            STy::Str => format!("MgKey::S({temp})"),
+            _ => unreachable!("scalar key types only"),
+        }
+    }
+
+    fn key_charge_expr(kty: &STy, temp: &str) -> String {
+        match kty {
+            STy::Str => format!("16 + {temp}.len() as u64"),
+            _ => "16".to_string(),
+        }
     }
 
     fn gen_binary(
@@ -1806,14 +2040,14 @@ impl<'a> FnGen<'a> {
         // Empty-list operands borrow the other side's type as
         // their element hint (compile-time gen order only; the
         // emitted temps still evaluate left-to-right).
-        let (l, lt, r, rt) = if Self::is_empty_list(lhs) && !Self::is_empty_list(rhs) {
+        let (l, lt, r, rt) = if Self::is_empty_coll(lhs) && !Self::is_empty_coll(rhs) {
             let (r0, rt0) = self.gen_expr(rhs, operand_ctx)?;
             let saved = self.expect.replace(rt0.clone());
             let lhs_gen = self.gen_expr(lhs, operand_ctx);
             self.expect = saved;
             let (l0, lt0) = lhs_gen?;
             (l0, lt0, r0, rt0)
-        } else if Self::is_empty_list(rhs) {
+        } else if Self::is_empty_coll(rhs) {
             let (l0, lt0) = self.gen_expr(lhs, operand_ctx)?;
             let saved = self.expect.replace(lt0.clone());
             let rhs_gen = self.gen_expr(rhs, operand_ctx);
@@ -1835,7 +2069,7 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
-                if matches!(lt, STy::List(_) | STy::Option(_)) && lt == rt {
+                if matches!(lt, STy::List(_) | STy::Option(_) | STy::Map(_, _)) && lt == rt {
                     // Borrow-compare through the cells (Rc eq is
                     // pointer equality only).
                     let lt2 = self.fresh("l");
@@ -1845,14 +2079,14 @@ impl<'a> FnGen<'a> {
                         // Tree values_equal short-circuits ptr_eq
                         // lists (a NaN-containing list equals
                         // itself); mirror before element compare.
-                        STy::List(_) => {
+                        STy::List(_) | STy::Map(_, _) => {
                             format!(
                                 "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2}.borrow() == *{rt2}.borrow()"
                             )
                         }
                         _ => format!("{lt2} {sym} {rt2}"),
                     };
-                    let cmp = if matches!(&lt, STy::List(_)) && op == BinOp::Ne {
+                    let cmp = if matches!(&lt, STy::List(_) | STy::Map(_, _)) && op == BinOp::Ne {
                         format!("!({cmp})")
                     } else {
                         cmp
@@ -2083,7 +2317,7 @@ impl<'a> FnGen<'a> {
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
                     STy::Str => format!("{at}.to_string()"),
-                    STy::List(_) | STy::Option(_) => {
+                    STy::List(_) | STy::Option(_) | STy::Map(_, _) => {
                         let helper = str_helper(&aty).ok_or_else(|| {
                             self.unsupported("this type (native subset)", args[0].value.span)
                         })?;
@@ -2113,8 +2347,8 @@ impl<'a> FnGen<'a> {
                 if args.len() != 2 {
                     return Err(self.unsupported("`assert_eq` with this arity", span));
                 }
-                let (le, lt, re, rt) = if Self::is_empty_list(&args[0].value)
-                    && !Self::is_empty_list(&args[1].value)
+                let (le, lt, re, rt) = if Self::is_empty_coll(&args[0].value)
+                    && !Self::is_empty_coll(&args[1].value)
                 {
                     let (re0, rt0) = self.gen_expr(&args[1].value, operand_ctx)?;
                     let saved = self.expect.replace(rt0.clone());
@@ -2139,6 +2373,7 @@ impl<'a> FnGen<'a> {
                             | STy::Float
                             | STy::List(_)
                             | STy::Option(_)
+                            | STy::Map(_, _)
                     )
                 {
                     return Err(self.unsupported("`assert_eq` on these types", span));
@@ -2165,7 +2400,7 @@ impl<'a> FnGen<'a> {
                 // Lists compare with the tree walker's ptr_eq
                 // shortcut (NaN self-equality); other types use
                 // plain inequality on the temps.
-                let cond = if matches!(lt, STy::List(_)) {
+                let cond = if matches!(lt, STy::List(_) | STy::Map(_, _)) {
                     "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a.borrow() == *mg_b.borrow())"
                         .to_string()
                 } else {
@@ -2180,8 +2415,10 @@ impl<'a> FnGen<'a> {
             }
             Builtin::Len => {
                 let saved_expect = self.expect.clone();
-                if args.len() == 1 && Self::is_empty_list(&args[0].value) {
-                    self.expect = Some(STy::List(Box::new(STy::Int)));
+                if args.len() == 1
+                    && let Some(ph) = Self::empty_placeholder(&args[0].value)
+                {
+                    self.expect = Some(ph);
                 }
                 let guided = one_arg(self);
                 self.expect = saved_expect;
@@ -2190,7 +2427,9 @@ impl<'a> FnGen<'a> {
                 let lt2 = self.fresh("l");
                 let len_expr = match &aty {
                     STy::Str => format!("{at}.chars().count() as i64"),
-                    STy::List(_) => format!("{{ let {lt2} = {at}.borrow().len(); {lt2} as i64 }}"),
+                    STy::List(_) | STy::Map(_, _) => {
+                        format!("{{ let {lt2} = {at}.borrow().len(); {lt2} as i64 }}")
+                    }
                     _ => {
                         return Err(self.unsupported(
                             "`len` of a non-Str/non-List (native subset)",
@@ -2323,6 +2562,174 @@ impl<'a> FnGen<'a> {
                     STy::List(Box::new(STy::Int)),
                 ))
             }
+            Builtin::Get => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`get` with this arity", span));
+                }
+                let (me, mt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (kty, vty) = match &mt {
+                    STy::Map(k, v) => ((**k).clone(), (**v).clone()),
+                    _ => return Err(self.unsupported("`get` on a non-Map", args[0].value.span)),
+                };
+                let (ke, kty2) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if kty2 != kty {
+                    return Err(
+                        self.unsupported("`get` with a mismatched key type", args[1].value.span)
+                    );
+                }
+                let mt2 = self.fresh("m");
+                let kt2 = self.fresh("k");
+                let ot = self.fresh("o");
+                let charge = Self::key_charge_expr(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2);
+                let size_expr = match &vty {
+                    STy::Str => "16 + mg_v.len() as u64".to_string(),
+                    _ => "16".to_string(),
+                };
+                Ok((
+                    format!(
+                        "{{ let {mt2} = {me}; let {kt2} = {ke}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; let {ot} = {mt2}.borrow().get(&mg_key).cloned(); match {ot} {{ Some(mg_v) => {{ mgh_charge(st, 16 + ({size_expr}), {s}, {e})?; Some(mg_v) }} None => {{ mgh_charge(st, 16, {s}, {e})?; None }} }} }}",
+                        args[1].value.span.start, args[1].value.span.end
+                    ),
+                    STy::Option(Box::new(vty)),
+                ))
+            }
+            Builtin::Has => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`has` with this arity", span));
+                }
+                let (me, mt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let kty = match &mt {
+                    STy::Map(k, _) => (**k).clone(),
+                    _ => return Err(self.unsupported("`has` on a non-Map", args[0].value.span)),
+                };
+                let (ke, kty2) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if kty2 != kty {
+                    return Err(
+                        self.unsupported("`has` with a mismatched key type", args[1].value.span)
+                    );
+                }
+                let mt2 = self.fresh("m");
+                let kt2 = self.fresh("k");
+                let rt2 = self.fresh("r");
+                let charge = Self::key_charge_expr(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2);
+                Ok((
+                    format!(
+                        "{{ let {mt2} = {me}; let {kt2} = {ke}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; let {rt2} = {mt2}.borrow().contains_key(&mg_key); mgh_charge(st, 16, {s}, {e})?; {rt2} }}",
+                        args[1].value.span.start, args[1].value.span.end
+                    ),
+                    STy::Bool,
+                ))
+            }
+            Builtin::Set => {
+                if args.len() != 3 {
+                    return Err(self.unsupported("`set` with this arity", span));
+                }
+                let (me, mt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (kty, vty) = match &mt {
+                    STy::Map(k, v) => ((**k).clone(), (**v).clone()),
+                    _ => return Err(self.unsupported("`set` on a non-Map", args[0].value.span)),
+                };
+                let (ke, kty2) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if kty2 != kty {
+                    return Err(
+                        self.unsupported("`set` with a mismatched key type", args[1].value.span)
+                    );
+                }
+                let (ve, vty2) = self.gen_expr(&args[2].value, operand_ctx)?;
+                if vty2 != vty && vty2 != STy::Never {
+                    return Err(
+                        self.unsupported("`set` with a mismatched value type", args[2].value.span)
+                    );
+                }
+                let mt2 = self.fresh("m");
+                let kt2 = self.fresh("k");
+                let vt2 = self.fresh("v");
+                let charge = Self::key_charge_expr(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2);
+                Ok((
+                    format!(
+                        "{{ let {mt2} = {me}; let {kt2} = {ke}; let {vt2} = {ve}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; {mt2}.borrow_mut().insert(mg_key, {vt2}); mgh_charge(st, 16, {s}, {e})?; () }}",
+                        args[1].value.span.start, args[1].value.span.end
+                    ),
+                    STy::Nil,
+                ))
+            }
+            Builtin::Keys => {
+                let (ae, aty) = one_arg(self)?;
+                let kty = match &aty {
+                    STy::Map(k, _) => (**k).clone(),
+                    _ => return Err(self.unsupported("`keys` on a non-Map", args[0].value.span)),
+                };
+                let at = self.fresh("a");
+                let ks = self.fresh("ks");
+                let charge = Self::elem_charge_expr(&kty, &format!("{ks}.iter()"));
+                let unwrap = match &kty {
+                    STy::Int => "mgh_key_as_int",
+                    STy::Bool => "mgh_key_as_bool",
+                    STy::Str => "mgh_key_as_str",
+                    _ => unreachable!("scalar keys only"),
+                };
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {ks}: Vec<{}> = {at}.borrow().keys().map(|k| {unwrap}(k)).collect(); mgh_charge(st, 16 + 8 * {ks}.len() as u64 + ({charge}), {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({ks})) }}",
+                        kty.rust()
+                    ),
+                    STy::List(Box::new(kty)),
+                ))
+            }
+            Builtin::Split => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`split` with this arity", span));
+                }
+                let (te, tty) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (se, sty2) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if tty != STy::Str || sty2 != STy::Str {
+                    return Err(self.unsupported("`split` on non-Str arguments", span));
+                }
+                let tt = self.fresh("t");
+                let st2 = self.fresh("s");
+                let pt = self.fresh("p");
+                let charge = Self::elem_charge_expr(&STy::Str, &format!("{pt}.iter()"));
+                Ok((
+                    format!(
+                        "{{ let {tt} = {te}; let {st2} = {se}; let {pt}: Vec<String> = if {st2}.is_empty() {{ {tt}.chars().map(|c| c.to_string()).collect() }} else {{ {tt}.split(&{st2}).map(|s| s.to_string()).collect() }}; mgh_charge(st, 16 + 8 * {pt}.len() as u64 + ({charge}), {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({pt})) }}"
+                    ),
+                    STy::List(Box::new(STy::Str)),
+                ))
+            }
+            Builtin::Join => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`join` with this arity", span));
+                }
+                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let elem = match &lt {
+                    STy::List(elem) => (**elem).clone(),
+                    _ => return Err(self.unsupported("`join` on a non-List", args[0].value.span)),
+                };
+                if elem != STy::Str {
+                    return Err(self.unsupported(
+                        "`join` of a non-Str list (native subset)",
+                        args[0].value.span,
+                    ));
+                }
+                let (se, sty2) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if sty2 != STy::Str {
+                    return Err(
+                        self.unsupported("`join` with a non-Str separator", args[1].value.span)
+                    );
+                }
+                let lt2 = self.fresh("l");
+                let st2 = self.fresh("s");
+                let jt = self.fresh("j");
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {le}; let {st2} = {se}; let {jt} = {lt2}.borrow().join(&{st2}); mgh_charge(st, 16 + {jt}.len() as u64, {s}, {e})?; {jt} }}"
+                    ),
+                    STy::Str,
+                ))
+            }
             other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
         }
     }
@@ -2342,7 +2749,13 @@ impl<'a> FnGen<'a> {
         let (se, sty) = self.gen_expr(scrutinee, operand_ctx)?;
         if !matches!(
             sty,
-            STy::Int | STy::Bool | STy::Str | STy::Float | STy::List(_) | STy::Option(_)
+            STy::Int
+                | STy::Bool
+                | STy::Str
+                | STy::Float
+                | STy::List(_)
+                | STy::Option(_)
+                | STy::Map(_, _)
         ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
