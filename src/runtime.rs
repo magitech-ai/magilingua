@@ -36,6 +36,11 @@ pub enum Engine {
     #[default]
     Tree,
     Vm,
+    /// AOT native backend: compiles the checked program (bounded
+    /// subset) to a self-contained Rust binary via `rustc` and
+    /// runs it as a subprocess. Programs outside the subset
+    /// fail closed with E0705.
+    Native,
 }
 
 /// Host-provided filesystem services: the host effects seam.
@@ -665,6 +670,9 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
     if policy.engine == Engine::Vm {
         return crate::vm::run_main_vm(program, checked, policy);
     }
+    if policy.engine == Engine::Native {
+        return crate::native::run_main_native(program, checked, policy);
+    }
     if let Some(span) = depth_excess_span(program) {
         return RunResult {
             output: String::new(),
@@ -710,6 +718,9 @@ pub fn run_test(
 ) -> RunResult {
     if policy.engine == Engine::Vm {
         return crate::vm::run_test_vm(program, checked, policy, test_name);
+    }
+    if policy.engine == Engine::Native {
+        return crate::native::run_test_native(program, checked, policy, test_name);
     }
     if let Some(span) = depth_excess_span(program) {
         return RunResult {

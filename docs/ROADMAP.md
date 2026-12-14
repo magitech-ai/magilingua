@@ -138,6 +138,26 @@ ease. Nothing here is implied to exist today.
       (determinism); extending the seam is per-effect with a
       named consumer.
 
+## v0.5 — native backend
+
+- [x] Native backend, bounded subset: `--engine native` transpiles
+      the checked program to a self-contained Rust binary (via
+      `rustc`, subprocess; the library stays zero-dependency),
+      covering Int/Bool/Nil, user calls, while/for-range loops,
+      if/match on scalars, `print`/`str`/`assert`/`assert_eq`,
+      and contracts. Everything else fails closed with E0705.
+      Budgets are baked into the generated code (checked
+      arithmetic, step ticks per op/call/loop-head, call-depth
+      counter, io gate); trap codes/messages/spans match the
+      tree walker (step-trap points are the documented
+      divergence class, as for the VM). Bench (2026-12-14):
+      compiled-binary execution is ~0.003 s (sum) / ~0.004 s
+      (fib) vs VM 0.22 s / 0.08 s; one-shot totals include
+      ~0.18 s of rustc time. Differential probes vs tree/VM
+      plus `native_engine_*` tests; expansion to floats/strings/
+      containers waits for named consumers (each needs its
+      runtime value model in generated code).
+
 ## Standing rules
 
 - First-class principles govern all work (see `docs/DESIGN.md`):
