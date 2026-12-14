@@ -177,7 +177,23 @@ ease. Nothing here is implied to exist today.
       `type_of` = "Record"). Records are immutable in the
       language (no field assignment), so the struct
       representation is observationally exact. List/Map/
-      nested-record fields and enums remain E0705.
+      nested-record fields remain E0705.
+      Enum/Result slice (2026-12-14): enums with scalar payloads
+      as generated enums behind `Rc` (`Shape.Circle(3)` display,
+      `type_of` = enum name, ctor charges `16+len(ns)+len(var)
+      +8*argc`, equality with the payload-`ptr_eq` shortcut so
+      NaN payloads self-equal), `Result`/`Option` constructors
+      (bare and qualified spellings, charge 16) with scalar or
+      `Never` payload sides, `Ok`/`Err`/`Some`/`None` match
+      patterns, and `?` propagation — body `?` escapes become
+      the function's return value with its `ensures` still
+      running; contract `?` escapes bypass the contract's
+      function and are consumed at the first caller boundary.
+      A contract escape that would be consumed by a caller
+      returning a different type (the tree walker type-puns it)
+      fails closed E0705 statically, as does one reaching
+      `main`'s `ensures`. Non-scalar enum payloads and
+      non-scalar `Result` sides remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
