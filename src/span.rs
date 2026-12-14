@@ -97,3 +97,30 @@ impl Source {
         (line, col, text, caret)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_col_counts_chars_not_bytes() {
+        let src = Source::new("t", "ab\ncd\néf\ngh");
+        // Byte offsets: a0 b1 \n2 c3 d4 \n5 é6..8 f8 \n9 g10
+        assert_eq!(src.line_col(0), (1, 1));
+        assert_eq!(src.line_col(3), (2, 1));
+        assert_eq!(src.line_col(6), (3, 1));
+        assert_eq!(src.line_col(8), (3, 2));
+        assert_eq!(src.line_col(10), (4, 1));
+    }
+
+    #[test]
+    fn line_text_and_snippet() {
+        let src = Source::new("t", "ab\ncd\néf");
+        assert_eq!(src.line_text(2), "cd");
+        assert_eq!(src.line_text(3), "éf");
+        let (line, col, text, caret) = src.snippet(Span::new(3, 5));
+        assert_eq!((line, col), (2, 1));
+        assert_eq!(text, "cd");
+        assert_eq!(caret, "^~");
+    }
+}

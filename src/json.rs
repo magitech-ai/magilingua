@@ -35,7 +35,7 @@ impl Json {
         )
     }
 
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut out = String::new();
         self.write(&mut out);
         out
@@ -109,4 +109,46 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_nesting_and_scalars() {
+        assert_eq!(Json::Null.render(), "null");
+        assert_eq!(Json::Bool(true).render(), "true");
+        assert_eq!(Json::int(-42).render(), "-42");
+        assert_eq!(
+            Json::obj(vec![
+                ("a", Json::arr(vec![Json::int(1), Json::str("x")])),
+                ("b", Json::Null),
+            ])
+            .render(),
+            "{\"a\":[1,\"x\"],\"b\":null}"
+        );
+    }
+
+    #[test]
+    fn render_escapes_strings() {
+        assert_eq!(
+            Json::str("a\"b\\c\nd\u{1f}").render(),
+            "\"a\\\"b\\\\c\\nd\\u001f\""
+        );
+    }
+
+    #[test]
+    fn render_floats_gain_trailing_point_zero() {
+        assert_eq!(Json::Float(1.0).render(), "1.0");
+        assert_eq!(Json::Float(2.5).render(), "2.5");
+        assert_eq!(Json::Float(f64::INFINITY).render(), "null");
+    }
+
+    #[test]
+    fn fnv1a64_known_vectors() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"magilingua"), 0x91fc_82e0_2e3b_dbd);
+    }
 }

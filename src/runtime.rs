@@ -377,11 +377,11 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
     }
 }
 
-pub fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
+fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
     values_equal_at(a, b, 0, span)
 }
 
-pub fn format_float(v: f64) -> String {
+pub(crate) fn format_float(v: f64) -> String {
     if !v.is_finite() {
         return "0.0".to_string();
     }
@@ -395,7 +395,7 @@ pub fn format_float(v: f64) -> String {
 type EvalResult = Result<Value, Control>;
 type StmtResult = Result<(), Control>;
 
-pub struct Interpreter<'a> {
+pub(crate) struct Interpreter<'a> {
     program: &'a Program,
     checked: &'a Checked,
     policy: Policy,
@@ -492,7 +492,7 @@ pub fn run_test(
 }
 
 impl<'a> Interpreter<'a> {
-    pub fn new(program: &'a Program, checked: &'a Checked, policy: Policy) -> Self {
+    pub(crate) fn new(program: &'a Program, checked: &'a Checked, policy: Policy) -> Self {
         let mut functions = BTreeMap::new();
         for item in &program.items {
             if let Item::Fn(decl) = item {
@@ -1775,4 +1775,103 @@ fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
         format!("`{name}` cannot be applied to a {}", value.type_name()),
         span,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eq(a: &Value, b: &Value) -> bool {
+        values_equal(a, b, Span::point(0)).expect("shallow equality must not trap")
+    }
+
+    #[test]
+    fn format_float_cases() {
+        assert_eq!(format_float(1.0), "1.0");
+        assert_eq!(format_float(0.0), "0.0");
+        assert_eq!(format_float(-2.5), "-2.5");
+        assert_eq!(format_float(f64::INFINITY), "0.0");
+        assert_eq!(format_float(f64::NAN), "0.0");
+        assert_eq!(format_float(1e17), "100000000000000000");
+    }
+
+    #[test]
+    fn values_equal_scalars_and_containers() {
+        assert!(eq(&Value::Int(3), &Value::Int(3)));
+        assert!(!eq(&Value::Int(3), &Value::Int(4)));
+        assert!(!eq(&Value::Int(3), &Value::str("3")));
+        assert!(eq(&Value::Nil, &Value::Nil));
+        let lhs = Value::list(vec![Value::Int(1), Value::str("a")]);
+        let rhs = Value::list(vec![Value::Int(1), Value::str("a")]);
+        assert!(eq(&lhs, &rhs));
+        let shorter = Value::list(vec![Value::Int(1)]);
+        assert!(!eq(&lhs, &shorter));
+        let map_a = Value::Map(Rc::new(RefCell::new(BTreeMap::from([
+            (MapKey::Str("a".to_string()), Value::Int(1)),
+            (MapKey::Int(2), Value::Bool(true)),
+        ]))));
+        let map_b = Value::Map(Rc::new(RefCell::new(BTreeMap::from([
+            (MapKey::Int(2), Value::Bool(true)),
+            (MapKey::Str("a".to_string()), Value::Int(1)),
+        ]))));
+        assert!(eq(&map_a, &map_b));
+        let rec_a = Value::Record(Rc::new(RefCell::new(BTreeMap::from([(
+            "x".to_string(),
+            Value::Int(1),
+        )]))));
+        let rec_b = Value::Record(Rc::new(RefCell::new(BTreeMap::from([(
+            "x".to_string(),
+            Value::Int(2),
+        )]))));
+        assert!(!eq(&rec_a, &rec_b));
+        assert!(eq(
+            &Value::Option(Some(Box::new(Value::Int(1)))),
+            &Value::Option(Some(Box::new(Value::Int(1))))
+        ));
+        assert!(!eq(
+            &Value::Option(Some(Box::new(Value::Int(1)))),
+            &Value::Option(None)
+        ));
+        assert!(eq(
+            &Value::Result(false, Box::new(Value::str("e"))),
+            &Value::Result(false, Box::new(Value::str("e")))
+        ));
+        assert!(!eq(
+            &Value::Result(true, Box::new(Value::Int(1))),
+            &Value::Result(false, Box::new(Value::Int(1)))
+        ));
+        let enum_a = Value::Enum {
+            enum_name: "T".to_string(),
+            variant: "Node".to_string(),
+            payload: vec![Value::Int(1)],
+        };
+        let enum_b = Value::Enum {
+            enum_name: "T".to_string(),
+            variant: "Leaf".to_string(),
+            payload: vec![Value::Int(1)],
+        };
+        assert!(!eq(&enum_a, &enum_b));
+    }
+
+    #[test]
+    fn values_equal_shared_list_is_true_without_recursion() {
+        let shared = Value::list(vec![Value::Int(1)]);
+        let a = Value::list(vec![shared.clone()]);
+        let b = Value::list(vec![shared]);
+        assert!(eq(&a, &b));
+    }
+
+    #[test]
+    fn values_equal_depth_overflow_traps_e0607() {
+        let mut a = Value::Int(0);
+        let mut b = Value::Int(0);
+        for _ in 0..600 {
+            a = Value::list(vec![a]);
+            b = Value::list(vec![b]);
+        }
+        match values_equal(&a, &b, Span::point(0)) {
+            Err(Control::Trap(trap)) => assert_eq!(trap.code, crate::diag::E0607),
+            other => panic!("expected E0607 trap, got {other:?}"),
+        }
+    }
 }
