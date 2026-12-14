@@ -696,7 +696,7 @@ impl<'a> Interpreter<'a> {
 
     fn assign_place(&mut self, target: &Expr, value: Value) -> StmtResult {
         match &target.kind {
-            ExprKind::Path(path) if path.len() == 1 => {
+            ExprKind::Path(path) if matches!(classify_path(path), PathClass::Single(_)) => {
                 if self.assign(&path[0], value) {
                     Ok(())
                 } else {
@@ -1056,66 +1056,73 @@ impl<'a> Interpreter<'a> {
         if path.is_empty() {
             return Ok(Value::Nil);
         }
-        if path.len() == 1 {
-            let name = &path[0];
-            if let Some(value) = self.lookup(name) {
-                return Ok(value);
+        match classify_path(path) {
+            PathClass::Single(name) => {
+                if let Some(value) = self.lookup(name) {
+                    return Ok(value);
+                }
+                if BuiltinCtor::from_single(name) == Some(BuiltinCtor::None) {
+                    return Ok(Value::Option(None));
+                }
+                Err(Control::Trap(Trap::new(
+                    E0606,
+                    format!("unknown name `{name}` at runtime"),
+                    span,
+                )))
             }
-            if name.as_str() == "None" {
-                return Ok(Value::Option(None));
-            }
-            return Err(Control::Trap(Trap::new(
-                E0606,
-                format!("unknown name `{name}` at runtime"),
-                span,
-            )));
-        }
-        // Dotted: variable field chain first, then enum/Option namespaces.
-        if let Some(mut value) = self.lookup(&path[0]) {
-            for field in &path[1..] {
-                value = match value {
-                    Value::Record(fields) => {
-                        let guard = fields.borrow();
-                        match guard.get(field) {
-                            Some(inner) => inner.clone(),
-                            None => {
+            class => {
+                // Dotted: variable field chain first, then namespaces.
+                let root: &str = match class {
+                    PathClass::Pair(namespace, _) => namespace,
+                    PathClass::Chain(segments) => &segments[0],
+                    PathClass::Single(_) => unreachable!("handled above"),
+                };
+                if let Some(mut value) = self.lookup(root) {
+                    for field in &path[1..] {
+                        value = match value {
+                            Value::Record(fields) => {
+                                let guard = fields.borrow();
+                                match guard.get(field) {
+                                    Some(inner) => inner.clone(),
+                                    None => {
+                                        return Err(Control::Trap(Trap::new(
+                                            E0606,
+                                            format!("record has no field `{field}`"),
+                                            span,
+                                        )));
+                                    }
+                                }
+                            }
+                            other => {
                                 return Err(Control::Trap(Trap::new(
                                     E0606,
-                                    format!("record has no field `{field}`"),
+                                    format!("type `{}` has no field `{field}`", other.type_name()),
                                     span,
                                 )));
                             }
-                        }
+                        };
                     }
-                    other => {
-                        return Err(Control::Trap(Trap::new(
-                            E0606,
-                            format!("type `{}` has no field `{field}`", other.type_name()),
-                            span,
-                        )));
+                    return Ok(value);
+                }
+                if let PathClass::Pair(namespace, member) = class {
+                    if BuiltinCtor::from_qualified(namespace, member) == Some(BuiltinCtor::None) {
+                        return Ok(Value::Option(None));
                     }
-                };
-            }
-            return Ok(value);
-        }
-        if path.len() == 2 {
-            match path[0].as_str() {
-                "Option" if path[1] == "None" => return Ok(Value::Option(None)),
-                _ => {}
-            }
-            if self.checked.enums.contains_key(&path[0]) {
-                return Ok(Value::Enum {
-                    enum_name: path[0].clone(),
-                    variant: path[1].clone(),
-                    payload: Vec::new(),
-                });
+                    if self.checked.enums.contains_key(namespace) {
+                        return Ok(Value::Enum {
+                            enum_name: namespace.to_string(),
+                            variant: member.to_string(),
+                            payload: Vec::new(),
+                        });
+                    }
+                }
+                Err(Control::Trap(Trap::new(
+                    E0606,
+                    format!("unknown path `{}` at runtime", path.join(".")),
+                    span,
+                )))
             }
         }
-        Err(Control::Trap(Trap::new(
-            E0606,
-            format!("unknown path `{}` at runtime", path.join(".")),
-            span,
-        )))
     }
 
     fn eval_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> EvalResult {
@@ -1126,7 +1133,7 @@ impl<'a> Interpreter<'a> {
                 callee.span,
             )));
         };
-        if path.len() == 1 {
+        if matches!(classify_path(path), PathClass::Single(_)) {
             let name = path[0].clone();
             if let Some(builtin) = Builtin::lookup(&name) {
                 return self.eval_builtin(builtin, args, span);
@@ -1138,16 +1145,16 @@ impl<'a> Interpreter<'a> {
                 }
                 return self.call_function(&name, values, span);
             }
-            match name.as_str() {
-                "Some" => {
+            match BuiltinCtor::from_single(&name) {
+                Some(BuiltinCtor::Some) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Option(Some(Box::new(value))));
                 }
-                "Ok" => {
+                Some(BuiltinCtor::Ok) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Result(true, Box::new(value)));
                 }
-                "Err" => {
+                Some(BuiltinCtor::Err) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Result(false, Box::new(value)));
                 }
@@ -1175,31 +1182,31 @@ impl<'a> Interpreter<'a> {
                 span,
             )));
         }
-        if path.len() == 2 {
-            match (path[0].as_str(), path[1].as_str()) {
-                ("Option", "None") => return Ok(Value::Option(None)),
-                ("Option", "Some") => {
+        if let PathClass::Pair(namespace, member) = classify_path(path) {
+            match BuiltinCtor::from_qualified(namespace, member) {
+                Some(BuiltinCtor::None) => return Ok(Value::Option(None)),
+                Some(BuiltinCtor::Some) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Option(Some(Box::new(value))));
                 }
-                ("Result", "Ok") => {
+                Some(BuiltinCtor::Ok) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Result(true, Box::new(value)));
                 }
-                ("Result", "Err") => {
+                Some(BuiltinCtor::Err) => {
                     let value = self.eval_single(args, span)?;
                     return Ok(Value::Result(false, Box::new(value)));
                 }
-                _ => {}
+                None => {}
             }
-            if self.checked.enums.contains_key(&path[0]) {
+            if self.checked.enums.contains_key(namespace) {
                 let mut payload = Vec::with_capacity(args.len());
                 for arg in args {
                     payload.push(self.eval(&arg.value)?);
                 }
                 return Ok(Value::Enum {
-                    enum_name: path[0].clone(),
-                    variant: path[1].clone(),
+                    enum_name: namespace.to_string(),
+                    variant: member.to_string(),
                     payload,
                 });
             }
@@ -1334,14 +1341,22 @@ impl<'a> Interpreter<'a> {
             Pattern::Variant { path, args, .. } => {
                 let last = path.last().map(String::as_str).unwrap_or("");
                 match value {
-                    Value::Option(Some(inner)) if last == "Some" => {
+                    Value::Option(Some(inner))
+                        if BuiltinCtor::from_single(last) == Some(BuiltinCtor::Some) =>
+                    {
                         args.len() == 1 && self.match_pattern(&args[0], inner)
                     }
-                    Value::Option(None) => last == "None" && args.is_empty(),
-                    Value::Result(true, inner) if last == "Ok" => {
+                    Value::Option(None) => {
+                        BuiltinCtor::from_single(last) == Some(BuiltinCtor::None) && args.is_empty()
+                    }
+                    Value::Result(true, inner)
+                        if BuiltinCtor::from_single(last) == Some(BuiltinCtor::Ok) =>
+                    {
                         args.len() == 1 && self.match_pattern(&args[0], inner)
                     }
-                    Value::Result(false, inner) if last == "Err" => {
+                    Value::Result(false, inner)
+                        if BuiltinCtor::from_single(last) == Some(BuiltinCtor::Err) =>
+                    {
                         args.len() == 1 && self.match_pattern(&args[0], inner)
                     }
                     Value::Enum {

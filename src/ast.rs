@@ -197,6 +197,84 @@ pub enum ExprKind {
     Try(Box<Expr>),
 }
 
+/// Syntactic shape of a dotted path (`x`, `p.x`, `Shape.Circle`,
+/// `Option.Some`). Whether the first segment roots a variable, an
+/// enum namespace, or a built-in namespace depends on the resolver
+/// (checker scopes vs runtime frames); this classification is the
+/// shared, environment-free half of path dispatch, so checker and
+/// runtime stop re-deriving segment counts and constructor names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathClass<'a> {
+    /// One segment: `x`, `Some`, `None`.
+    Single(&'a str),
+    /// Exactly two segments: candidate namespace + member.
+    Pair(&'a str, &'a str),
+    /// Three or more segments: a variable field chain, or an
+    /// invalid nested-namespace path (resolvers decide; both treat
+    /// it as a chain rooted at the first segment).
+    Chain(&'a [String]),
+}
+
+pub fn classify_path(path: &[String]) -> PathClass<'_> {
+    match path.len() {
+        1 => PathClass::Single(path[0].as_str()),
+        2 => PathClass::Pair(path[0].as_str(), path[1].as_str()),
+        _ => PathClass::Chain(path),
+    }
+}
+
+/// The built-in constructors, named once: single-segment (`Some`,
+/// `Ok`, ...) and qualified (`Option.Some`, `Result.Ok`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinCtor {
+    Some,
+    None,
+    Ok,
+    Err,
+}
+
+impl BuiltinCtor {
+    pub fn from_single(name: &str) -> Option<Self> {
+        Some(match name {
+            "Some" => Self::Some,
+            "None" => Self::None,
+            "Ok" => Self::Ok,
+            "Err" => Self::Err,
+            _ => return None,
+        })
+    }
+
+    pub fn from_qualified(namespace: &str, member: &str) -> Option<Self> {
+        Some(match (namespace, member) {
+            ("Option", "Some") => Self::Some,
+            ("Option", "None") => Self::None,
+            ("Result", "Ok") => Self::Ok,
+            ("Result", "Err") => Self::Err,
+            _ => return None,
+        })
+    }
+
+    /// The single-segment spelling (`Some`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Some => "Some",
+            Self::None => "None",
+            Self::Ok => "Ok",
+            Self::Err => "Err",
+        }
+    }
+
+    /// The qualified spelling (`Option.Some`).
+    pub fn qualified_name(self) -> &'static str {
+        match self {
+            Self::Some => "Option.Some",
+            Self::None => "Option.None",
+            Self::Ok => "Result.Ok",
+            Self::Err => "Result.Err",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum StrPart {
     Text(String),
@@ -322,4 +400,45 @@ pub struct FieldType {
     pub name_span: Span,
     pub ty: TypeExpr,
     pub span: Span,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn classify_path_shapes() {
+        assert_eq!(classify_path(&owned(&["x"])), PathClass::Single("x"));
+        assert_eq!(
+            classify_path(&owned(&["Shape", "Circle"])),
+            PathClass::Pair("Shape", "Circle")
+        );
+        let deep = owned(&["p", "x", "y"]);
+        assert_eq!(classify_path(&deep), PathClass::Chain(&deep));
+    }
+
+    #[test]
+    fn builtin_ctor_spellings() {
+        assert_eq!(BuiltinCtor::from_single("Some"), Some(BuiltinCtor::Some));
+        assert_eq!(BuiltinCtor::from_single("None"), Some(BuiltinCtor::None));
+        assert_eq!(BuiltinCtor::from_single("Ok"), Some(BuiltinCtor::Ok));
+        assert_eq!(BuiltinCtor::from_single("Err"), Some(BuiltinCtor::Err));
+        assert_eq!(BuiltinCtor::from_single("Some2"), None);
+        assert_eq!(
+            BuiltinCtor::from_qualified("Option", "Some"),
+            Some(BuiltinCtor::Some)
+        );
+        assert_eq!(
+            BuiltinCtor::from_qualified("Result", "Err"),
+            Some(BuiltinCtor::Err)
+        );
+        assert_eq!(BuiltinCtor::from_qualified("Option", "Ok"), None);
+        assert_eq!(BuiltinCtor::from_qualified("Shape", "Circle"), None);
+        assert_eq!(BuiltinCtor::Some.qualified_name(), "Option.Some");
+        assert_eq!(BuiltinCtor::Err.name(), "Err");
+    }
 }
