@@ -402,47 +402,6 @@ pub struct FieldType {
     pub span: Span,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn owned(segments: &[&str]) -> Vec<String> {
-        segments.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn classify_path_shapes() {
-        assert_eq!(classify_path(&owned(&["x"])), PathClass::Single("x"));
-        assert_eq!(
-            classify_path(&owned(&["Shape", "Circle"])),
-            PathClass::Pair("Shape", "Circle")
-        );
-        let deep = owned(&["p", "x", "y"]);
-        assert_eq!(classify_path(&deep), PathClass::Chain(&deep));
-    }
-
-    #[test]
-    fn builtin_ctor_spellings() {
-        assert_eq!(BuiltinCtor::from_single("Some"), Some(BuiltinCtor::Some));
-        assert_eq!(BuiltinCtor::from_single("None"), Some(BuiltinCtor::None));
-        assert_eq!(BuiltinCtor::from_single("Ok"), Some(BuiltinCtor::Ok));
-        assert_eq!(BuiltinCtor::from_single("Err"), Some(BuiltinCtor::Err));
-        assert_eq!(BuiltinCtor::from_single("Some2"), None);
-        assert_eq!(
-            BuiltinCtor::from_qualified("Option", "Some"),
-            Some(BuiltinCtor::Some)
-        );
-        assert_eq!(
-            BuiltinCtor::from_qualified("Result", "Err"),
-            Some(BuiltinCtor::Err)
-        );
-        assert_eq!(BuiltinCtor::from_qualified("Option", "Ok"), None);
-        assert_eq!(BuiltinCtor::from_qualified("Shape", "Circle"), None);
-        assert_eq!(BuiltinCtor::Some.qualified_name(), "Option.Some");
-        assert_eq!(BuiltinCtor::Err.name(), "Err");
-    }
-}
-
 /// Maximum tree depth accepted from a caller-built AST at the
 /// checker, formatter, and runtime entry points. Parser-produced
 /// programs are already bounded far tighter (parser depth 100,
@@ -635,4 +594,45 @@ pub fn depth_excess_span(program: &Program) -> Option<Span> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn classify_path_shapes() {
+        assert_eq!(classify_path(&owned(&["x"])), PathClass::Single("x"));
+        assert_eq!(
+            classify_path(&owned(&["Shape", "Circle"])),
+            PathClass::Pair("Shape", "Circle")
+        );
+        let deep = owned(&["p", "x", "y"]);
+        assert_eq!(classify_path(&deep), PathClass::Chain(&deep));
+    }
+
+    #[test]
+    fn builtin_ctor_spellings() {
+        assert_eq!(BuiltinCtor::from_single("Some"), Some(BuiltinCtor::Some));
+        assert_eq!(BuiltinCtor::from_single("None"), Some(BuiltinCtor::None));
+        assert_eq!(BuiltinCtor::from_single("Ok"), Some(BuiltinCtor::Ok));
+        assert_eq!(BuiltinCtor::from_single("Err"), Some(BuiltinCtor::Err));
+        assert_eq!(BuiltinCtor::from_single("Some2"), None);
+        assert_eq!(
+            BuiltinCtor::from_qualified("Option", "Some"),
+            Some(BuiltinCtor::Some)
+        );
+        assert_eq!(
+            BuiltinCtor::from_qualified("Result", "Err"),
+            Some(BuiltinCtor::Err)
+        );
+        assert_eq!(BuiltinCtor::from_qualified("Option", "Ok"), None);
+        assert_eq!(BuiltinCtor::from_qualified("Shape", "Circle"), None);
+        assert_eq!(BuiltinCtor::Some.qualified_name(), "Option.Some");
+        assert_eq!(BuiltinCtor::Err.name(), "Err");
+    }
 }
