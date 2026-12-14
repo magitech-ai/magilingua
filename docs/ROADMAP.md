@@ -280,10 +280,15 @@ ease. Nothing here is implied to exist today.
       over admitted types terminating.
       Widening slice (2026-12-14): variable-carried
       Never-sided values widen by generated conversion
-      functions at Eq/`assert_eq`/`if`/match/list/map literal
-      sites (identity-preserving for unchanged subtrees, so
+      functions at read-only Eq/`assert_eq` sites and at
+      value-escaping sites (`if`/match/list/map literals)
+      only when the conversion rebuilds no List/Map Rc
+      (Result/Option-level differences with preserved
+      payloads); List/Map-level widening at escaping sites
+      severs aliasing and fails closed E0705 instead.
+      Identity-preserving for unchanged subtrees, so
       shared-payload equalities keep their `ptr_eq`
-      shortcuts). Ununifiable mixes still fail closed E0705.
+      shortcuts. Ununifiable mixes still fail closed E0705.
       Recursive enum types (self- or mutually-recursive
       payloads) fail closed E0705 at the registry gate:
       codegen recursion over payload types would not

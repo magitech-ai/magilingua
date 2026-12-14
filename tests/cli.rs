@@ -4565,10 +4565,13 @@ fn native_engine_result_in_containers() {
 fn native_engine_never_sided_var_widening() {
     // Guidance cannot retype a variable carrying a Never-sided
     // literal type ([Ok(1)] binds Result<Int, Never>): mixing
-    // it with concrete-sided counterparts at Eq/assert_eq/
-    // match/if sites widen by generated conversion functions
-    // (identity-preserving for unchanged subtrees), matching
-    // tree outcomes exactly.
+    // it with concrete-sided counterparts widens by generated
+    // conversion functions at read-only sites (Eq/assert_eq,
+    // matching tree outcomes exactly). At value-escaping sites
+    // (match/if results), widening is only sound when no
+    // List/Map Rc is rebuilt — Result/Option payload widening
+    // preserves aliasing and runs; List-level widening severs
+    // Rc identity and fails closed E0705 instead of copying.
     let dir = TempDir::new("native-never-var");
     for (tag, src, ok, expected) in [
         (
@@ -4586,14 +4589,20 @@ fn native_engine_never_sided_var_widening() {
         (
             "match",
             "fn f(s: Str) -> List<Result<Int, Str>> {\n let a = [Ok(1)]\n match s { \"x\" => a, _ => [Err(\"e\")] }\n}\nfn main() { print(str(f(\"x\"))) }\n",
-            true,
-            "[Result.Ok(1)]\n",
+            false,
+            "E0705",
         ),
         (
             "if",
             "fn main() {\n let a = [Ok(1)]\n let m = if true { a } else { [Err(\"e\")] }\n print(str(m))\n}\n",
+            false,
+            "E0705",
+        ),
+        (
+            "result-payload-aliasing",
+            "fn main() {\n let a = Ok([1])\n let mut r = match \"x\" { \"x\" => a, _ => Err(\"e\") }\n match r {\n  Result.Ok(xs) => { let mut ys = xs\n   push(ys, 99) },\n  Result.Err(_) => print(\"err\"),\n }\n print(str(a))\n print(str(r))\n}\n",
             true,
-            "[Result.Ok(1)]\n",
+            "Result.Ok([1, 99])",
         ),
         (
             "shared-nan-through-widening",

@@ -265,6 +265,34 @@ fn enum_refs(ty: &STy, out: &mut Vec<String>) {
     }
 }
 
+/// Whether widening `from` -> `to` preserves `Rc` identity
+/// of every shared container in the value. Conversions
+/// rebuild `List`/`Map` nodes whose type changed, severing
+/// aliasing — sound only at read-only sites (Eq/assert_eq).
+/// Result/Option/Record/Enum wrappers rebuild freely: their
+/// payloads keep Rc identity when their own conversions
+/// preserve it. Escaping sites (if/match/literal assembly)
+/// require this predicate.
+fn widen_preserves_rc(from: &STy, to: &STy) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (STy::List(_), STy::List(_)) | (STy::Map(_, _), STy::Map(_, _)) => false,
+        (STy::Option(a), STy::Option(b)) => widen_preserves_rc(a, b),
+        (STy::Result(oa, ea), STy::Result(ob, eb)) => {
+            widen_preserves_rc(oa, ob) && widen_preserves_rc(ea, eb)
+        }
+        (STy::Record(fa), STy::Record(fb)) => fa
+            .iter()
+            .zip(fb.iter())
+            .all(|((_, ta), (_, tb))| widen_preserves_rc(ta, tb)),
+        (STy::Enum(_), STy::Enum(_)) => true,
+        (STy::Never, _) => true,
+        _ => false,
+    }
+}
+
 fn widen_name(from: &STy, to: &STy) -> String {
     let ft = helper_tag(from);
     format!("mgh_widen_{}_{}__to__{}", ft.len(), ft, helper_tag(to))
@@ -3238,6 +3266,7 @@ impl<'a> FnGen<'a> {
                             u,
                             v_expr.span,
                             "map literal with mixed value types",
+                            true,
                         )?
                     } else {
                         ve0
@@ -3367,6 +3396,7 @@ impl<'a> FnGen<'a> {
                                         et,
                                         item.span,
                                         "list literal with mixed element types",
+                                        true,
                                     )?
                                 } else {
                                     e0
@@ -3691,6 +3721,7 @@ impl<'a> FnGen<'a> {
                             ev,
                             expr.span,
                             "`if` branches of different types",
+                            true,
                         )?;
                     }
                     if else_block.is_some() && else_ty != *ev && else_ty != STy::Never {
@@ -3700,6 +3731,7 @@ impl<'a> FnGen<'a> {
                             ev,
                             expr.span,
                             "`if` branches of different types",
+                            true,
                         )?;
                     }
                 }
@@ -3974,10 +4006,22 @@ impl<'a> FnGen<'a> {
                     // operands (variables carrying Never-sided
                     // types): widen them by conversion when
                     // possible, else fail closed cleanly.
-                    let l2 =
-                        self.widen_or_err(&l2v, &lt2, &u, span, "comparison of these types")?;
-                    let r2 =
-                        self.widen_or_err(&r2v, &rt2, &u, span, "comparison of these types")?;
+                    let l2 = self.widen_or_err(
+                        &l2v,
+                        &lt2,
+                        &u,
+                        span,
+                        "comparison of these types",
+                        false,
+                    )?;
+                    let r2 = self.widen_or_err(
+                        &r2v,
+                        &rt2,
+                        &u,
+                        span,
+                        "comparison of these types",
+                        false,
+                    )?;
                     (l2, u.clone(), r2, u)
                 }
                 None => (l, lt, r, rt),
@@ -4596,6 +4640,7 @@ impl<'a> FnGen<'a> {
                                 &u,
                                 span,
                                 "`assert_eq` on these types",
+                                false,
                             )?;
                             let re2 = self.widen_or_err(
                                 &re2v,
@@ -4603,6 +4648,7 @@ impl<'a> FnGen<'a> {
                                 &u,
                                 span,
                                 "`assert_eq` on these types",
+                                false,
                             )?;
                             (le2, u.clone(), re2, u)
                         }
@@ -5016,6 +5062,8 @@ impl<'a> FnGen<'a> {
     /// Wrap `expr` (typed `from`) with a Never-widening
     /// conversion to `to` when `from` unifies to `to`;
     /// identity when already equal/Never; else fail closed.
+    /// `preserve_rc` restricts to conversions that rebuild no
+    /// List/Map Rc (required at value-escaping sites).
     fn widen_or_err(
         &self,
         expr: &str,
@@ -5023,9 +5071,13 @@ impl<'a> FnGen<'a> {
         to: &STy,
         span: Span,
         msg: &str,
+        preserve_rc: bool,
     ) -> Result<String, Trap> {
         if from == to || *from == STy::Never {
             return Ok(expr.to_string());
+        }
+        if preserve_rc && !widen_preserves_rc(from, to) {
+            return Err(self.unsupported(msg, span));
         }
         match unify_ty(from.clone(), to.clone()) {
             Some(u) if u == *to => Ok(format!(
@@ -5236,6 +5288,7 @@ impl<'a> FnGen<'a> {
                             ev,
                             arm.span,
                             "match arms of different types",
+                            true,
                         ) {
                             Ok(w) => {
                                 body_s = w;
