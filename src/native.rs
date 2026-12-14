@@ -5,11 +5,15 @@
 //!
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
-//! since Magilingua values are shared), scalar-element lists,
+//! since Magilingua values are shared), lists of
+//! scalars/scalar-lists/records/enums/options (on-demand
+//! display and recursive charged-size helpers mirror the
+//! tree walker's `charged_size` incl. `Rc`-identity dedup),
 //! scalar maps, records with scalar/container fields,
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
-//! payload sharing), and scalar/`Never`-sided `Result`/`Option`
+//! payload sharing), and scalar/`Never`-sided `Result` plus
+//! container `Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
 //! aliasing; snapshot `for`), user function calls,
 //! while/for-range loops, if/match on scalars (including
@@ -204,6 +208,46 @@ fn needs_clone_read(ty: &STy) -> bool {
     )
 }
 
+/// Recursive tag naming generated helper functions for a
+/// subset type (`list_list_int`, `option_rec<hash>`, …).
+/// Injective by construction: each container constructor
+/// prefixes its components' tags.
+fn helper_tag(ty: &STy) -> String {
+    match ty {
+        STy::Int => "int".to_string(),
+        STy::Bool => "bool".to_string(),
+        STy::Str => "str".to_string(),
+        STy::Float => "float".to_string(),
+        STy::Nil => "nil".to_string(),
+        STy::Never => "never".to_string(),
+        STy::List(e) => format!("list_{}", helper_tag(e)),
+        STy::Option(i) => format!("option_{}", helper_tag(i)),
+        STy::Map(k, v) => format!("map_{}{}", helper_tag(k), helper_tag(v)),
+        STy::Record(f) => format!("rec_{}", record_name(f)),
+        STy::Enum(n) => format!("enum_{n}"),
+        STy::Result(o, e) => format!("result_{}{}", helper_tag(o), helper_tag(e)),
+    }
+}
+
+/// Element/inner types admitted inside `List`/`Option`:
+/// scalars, scalar lists/options, records, enums. (Deeper
+/// nesting and maps/results inside containers arrive in
+/// later slices.)
+fn size_fn_name(ty: &STy) -> String {
+    format!("mgh_size_{}", helper_tag(ty))
+}
+
+fn nested_elem_ok(ty: &STy) -> bool {
+    match ty {
+        STy::Int | STy::Float | STy::Bool | STy::Str => true,
+        STy::List(inner) | STy::Option(inner) => {
+            matches!(**inner, STy::Int | STy::Float | STy::Bool | STy::Str)
+        }
+        STy::Record(_) | STy::Enum(_) => true,
+        _ => false,
+    }
+}
+
 /// Deterministic generated struct name for a record shape
 /// (FNV-1a over the canonical "field:Type;" rendering).
 fn record_name(fields: &[(String, STy)]) -> String {
@@ -239,9 +283,7 @@ fn subset_ty(ty: &Type) -> Option<STy> {
         Type::Nil => Some(STy::Nil),
         Type::Str => Some(STy::Str),
         Type::List(elem) => match subset_ty(elem) {
-            Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                Some(STy::List(Box::new(e)))
-            }
+            Some(e) if nested_elem_ok(&e) => Some(STy::List(Box::new(e))),
             _ => None,
         },
         Type::Map(k, v) => {
@@ -285,9 +327,7 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             Some(STy::Record(out))
         }
         Type::Option(inner) => match subset_ty(inner) {
-            Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                Some(STy::Option(Box::new(e)))
-            }
+            Some(e) if nested_elem_ok(&e) => Some(STy::Option(Box::new(e))),
             _ => None,
         },
         _ => None,
@@ -305,9 +345,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             "Str" => Some(STy::Str),
             "Nil" => Some(STy::Nil),
             "List" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
-                Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                    Some(STy::List(Box::new(e)))
-                }
+                Some(e) if nested_elem_ok(&e) => Some(STy::List(Box::new(e))),
                 _ => None,
             },
             "Result" if args.len() == 2 => {
@@ -333,9 +371,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 }
             }
             "Option" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
-                Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                    Some(STy::Option(Box::new(e)))
-                }
+                Some(e) if nested_elem_ok(&e) => Some(STy::Option(Box::new(e))),
                 _ => None,
             },
             _ if args.is_empty() && checked.enums.contains_key(name) => {
@@ -351,42 +387,6 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Some(STy::Record(out))
         }
-    }
-}
-
-/// Generated display helper name for List/Option subset types.
-fn str_helper(ty: &STy) -> Option<String> {
-    let tag = |t: &STy| match t {
-        STy::Int => Some("int"),
-        STy::Bool => Some("bool"),
-        STy::Str => Some("str"),
-        STy::Float => Some("float"),
-        _ => None,
-    };
-    match ty {
-        STy::List(elem) => tag(elem).map(|t| format!("mgh_str_list_{t}")),
-        STy::Option(inner) => tag(inner).map(|t| format!("mgh_str_option_{t}")),
-        STy::Map(k, v) => match (tag(k), tag(v)) {
-            (Some(kt), Some(vt)) => Some(format!("mgh_str_map_{kt}{vt}")),
-            _ => None,
-        },
-        STy::Record(fields) => Some(format!("mgh_str_record_{}", record_name(fields))),
-        STy::Enum(name) => Some(format!("mgh_str_enum_{name}")),
-        STy::Result(ok, err) => {
-            let rtag = |t: &STy| match t {
-                STy::Int => Some("int"),
-                STy::Bool => Some("bool"),
-                STy::Str => Some("str"),
-                STy::Float => Some("float"),
-                STy::Never => Some("never"),
-                _ => None,
-            };
-            match (rtag(ok), rtag(err)) {
-                (Some(ot), Some(et)) => Some(format!("mgh_str_result_{ot}{et}")),
-                _ => None,
-            }
-        }
-        _ => None,
     }
 }
 
@@ -708,6 +708,12 @@ struct Gen<'a> {
     globals_order: Vec<String>,
     shapes: std::cell::RefCell<BTreeMap<String, Vec<(String, STy)>>>,
     enums: BTreeMap<String, Vec<(String, Vec<STy>)>>,
+    /// On-demand display helpers for List/Option of
+    /// non-scalar elements (fn name -> the List/Option type).
+    display_helpers: std::cell::RefCell<BTreeMap<String, STy>>,
+    /// On-demand recursive charged-size functions
+    /// (fn name -> the container type).
+    size_helpers: std::cell::RefCell<BTreeMap<String, STy>>,
 }
 
 #[derive(Clone, Copy)]
@@ -818,6 +824,8 @@ fn compile_to_rust(
         globals_order,
         shapes: std::cell::RefCell::new(BTreeMap::new()),
         enums,
+        display_helpers: std::cell::RefCell::new(BTreeMap::new()),
+        size_helpers: std::cell::RefCell::new(BTreeMap::new()),
     };
     // Pre-register record shapes from signatures/globals/aliases
     // so struct definitions exist for every shape codegen meets.
@@ -1105,6 +1113,312 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
+    /// Display helper name for a type, registering an
+    /// on-demand helper for List/Option of non-scalar
+    /// elements (scalar-element helpers live in the prelude).
+    fn str_helper_for(&self, ty: &STy) -> Option<String> {
+        fn stag(t: &STy) -> Option<&'static str> {
+            match t {
+                STy::Int => Some("int"),
+                STy::Bool => Some("bool"),
+                STy::Str => Some("str"),
+                STy::Float => Some("float"),
+                _ => None,
+            }
+        }
+        match ty {
+            STy::List(elem) => match stag(elem) {
+                Some(s) => Some(format!("mgh_str_list_{s}")),
+                None => Some(self.need_display_helper(ty)),
+            },
+            STy::Option(inner) => match stag(inner) {
+                Some(s) => Some(format!("mgh_str_option_{s}")),
+                None => Some(self.need_display_helper(ty)),
+            },
+            STy::Map(k, v) => match (stag(k), stag(v)) {
+                (Some(kt), Some(vt)) => Some(format!("mgh_str_map_{kt}{vt}")),
+                _ => None,
+            },
+            STy::Record(fields) => Some(format!("mgh_str_record_{}", record_name(fields))),
+            STy::Enum(name) => Some(format!("mgh_str_enum_{name}")),
+            STy::Result(ok, err) => {
+                let rtag = |t: &STy| match t {
+                    STy::Int => Some("int"),
+                    STy::Bool => Some("bool"),
+                    STy::Str => Some("str"),
+                    STy::Float => Some("float"),
+                    STy::Never => Some("never"),
+                    _ => None,
+                };
+                match (rtag(ok), rtag(err)) {
+                    (Some(ot), Some(et)) => Some(format!("mgh_str_result_{ot}{et}")),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn need_display_helper(&self, ty: &STy) -> String {
+        let name = format!("mgh_str_{}", helper_tag(ty));
+        // Only List/Option of non-scalar elements need an
+        // on-demand helper; scalar-element lists/options use
+        // the prelude helpers (same names), and other types'
+        // helpers live elsewhere (records/enums/maps).
+        let on_demand = match ty {
+            STy::List(e) | STy::Option(e) => {
+                !matches!(**e, STy::Int | STy::Bool | STy::Str | STy::Float)
+            }
+            _ => false,
+        };
+        if !on_demand {
+            return name;
+        }
+        self.display_helpers
+            .borrow_mut()
+            .insert(name.clone(), ty.clone());
+        // Register nested List/Option element helpers too.
+        if let STy::List(e) | STy::Option(e) = ty {
+            self.need_display_helper(e);
+        }
+        name
+    }
+
+    /// Render expression for a value reference `place` of
+    /// type `ty` (display semantics, mirroring the prelude
+    /// scalar helpers).
+    fn display_render(&self, ty: &STy, place: &str) -> String {
+        match ty {
+            STy::Str => {
+                let mut s = String::from("format!(");
+                s.push('"');
+                s.push('\\');
+                s.push('"');
+                s.push_str("{}");
+                s.push('\\');
+                s.push('"');
+                s.push('"');
+                s.push_str(", ");
+                s.push_str(place);
+                s.push(')');
+                s
+            }
+            STy::Float => format!("mgh_str_float(*{place})"),
+            STy::Int | STy::Bool => format!("{place}.to_string()"),
+            STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
+            _ => {
+                let helper = self.str_helper_for(ty).expect("displayable type");
+                format!("{helper}({place})")
+            }
+        }
+    }
+
+    fn helpers_text(&self) -> String {
+        let snapshot: Vec<(String, STy)> = self
+            .display_helpers
+            .borrow()
+            .iter()
+            .map(|(n, t)| (n.clone(), t.clone()))
+            .collect();
+        let mut out = String::new();
+        for (name, ty) in &snapshot {
+            match ty {
+                STy::List(elem) => {
+                    let render = self.display_render(elem, "e");
+                    out.push_str(&format!("fn {name}(v: &{}) -> String {{\n", ty.rust()));
+                    out.push_str("    format!(\"[%s]\", v.borrow().iter().map(|e| ");
+                    out.push_str(&render);
+                    out.push_str(").collect::<Vec<_>>().join(\", \"))\n}\n");
+                }
+                STy::Option(inner) => {
+                    let render = self.display_render(inner, "x");
+                    out.push_str(&format!("fn {name}(v: &{}) -> String {{\n", ty.rust()));
+                    out.push_str("    match v { Some(x) => format!(\"Option.Some({})\", ");
+                    out.push_str(&render);
+                    out.push_str("), None => \"Option.None\".to_string() }\n}\n");
+                }
+                _ => unreachable!("only List/Option registered"),
+            }
+        }
+        out.replace("%s", "{}")
+    }
+
+    /// Register a recursive charged-size function for a
+    /// container type (and, transitively, its components).
+    /// Mirrors the tree walker's `charged_size`: containers
+    /// count once per top-level charge by `Rc` identity
+    /// (the `mg_seen` set threaded through the recursion).
+    fn need_size(&self, ty: &STy) {
+        match ty {
+            STy::List(e) | STy::Option(e) => {
+                self.size_helpers
+                    .borrow_mut()
+                    .insert(size_fn_name(ty), ty.clone());
+                self.need_size(e);
+            }
+            STy::Map(k, v) => {
+                self.size_helpers
+                    .borrow_mut()
+                    .insert(size_fn_name(ty), ty.clone());
+                self.need_size(k);
+                self.need_size(v);
+            }
+            STy::Record(fields) => {
+                self.size_helpers
+                    .borrow_mut()
+                    .insert(size_fn_name(ty), ty.clone());
+                for (_, fty) in fields {
+                    self.need_size(fty);
+                }
+            }
+            STy::Enum(_) => {
+                self.size_helpers
+                    .borrow_mut()
+                    .insert(size_fn_name(ty), ty.clone());
+            }
+            STy::Result(ok, err) => {
+                self.size_helpers
+                    .borrow_mut()
+                    .insert(size_fn_name(ty), ty.clone());
+                self.need_size(ok);
+                self.need_size(err);
+            }
+            _ => {}
+        }
+    }
+
+    /// Charge expression for a fresh top-level value at
+    /// `place` (a variable): scalar formulas inline, containers
+    /// via the recursive size function with a fresh seen set
+    /// (tree `charge_for` parity).
+    fn size_call(&self, ty: &STy, place: &str) -> String {
+        match ty {
+            STy::Str => format!("16 + {place}.len() as u64"),
+            STy::Int | STy::Bool | STy::Float | STy::Nil | STy::Never => "16".to_string(),
+            _ => {
+                self.need_size(ty);
+                format!(
+                    "{{ let mut mg_seen: std::collections::HashSet<usize> = std::collections::HashSet::new(); {}(&{place}, &mut mg_seen) }}",
+                    size_fn_name(ty)
+                )
+            }
+        }
+    }
+
+    /// Size expression inside a generated size function:
+    /// `place` is an expr of type `&Ty`; `mg_seen` is in scope.
+    fn size_of_expr(&self, ty: &STy, place: &str) -> String {
+        match ty {
+            STy::Str => format!("16 + {place}.len() as u64"),
+            STy::Int | STy::Bool | STy::Float | STy::Nil | STy::Never => "16".to_string(),
+            _ => {
+                self.need_size(ty);
+                format!("{}({place}, mg_seen)", size_fn_name(ty))
+            }
+        }
+    }
+
+    fn sizes_text(&self) -> String {
+        let snapshot: Vec<(String, STy)> = self
+            .size_helpers
+            .borrow()
+            .iter()
+            .map(|(n, t)| (n.clone(), t.clone()))
+            .collect();
+        let mut out = String::new();
+        for (name, ty) in &snapshot {
+            out.push_str(&format!(
+                "fn {name}(v: &{}, mg_seen: &mut std::collections::HashSet<usize>) -> u64 {{\n",
+                ty.rust()
+            ));
+            match ty {
+                STy::List(elem) => {
+                    let esize = self.size_of_expr(elem, "e");
+                    out.push_str(
+                        "    if !mg_seen.insert(std::rc::Rc::as_ptr(v) as usize) { return 0; }\n",
+                    );
+                    out.push_str("    let mg_b = v.borrow();\n");
+                    out.push_str(&format!(
+                        "    16 + 8 * mg_b.len() as u64 + mg_b.iter().map(|e| {esize}).sum::<u64>()\n"
+                    ));
+                }
+                STy::Map(_, v) => {
+                    let vsize = self.size_of_expr(v, "mg_v");
+                    out.push_str(
+                        "    if !mg_seen.insert(std::rc::Rc::as_ptr(v) as usize) { return 0; }\n",
+                    );
+                    out.push_str("    let mg_b = v.borrow();\n");
+                    out.push_str(&format!(
+                        "    16 + mg_b.iter().map(|(mg_k, mg_v)| (match mg_k {{ MgKey::Str(s) => 16 + s.len() as u64, _ => 16 }}) + {vsize}).sum::<u64>()\n"
+                    ));
+                }
+                STy::Record(fields) => {
+                    out.push_str(
+                        "    if !mg_seen.insert(std::rc::Rc::as_ptr(v) as usize) { return 0; }\n",
+                    );
+                    if fields.is_empty() {
+                        out.push_str("    16\n");
+                    } else {
+                        let terms: Vec<String> = fields
+                            .iter()
+                            .map(|(n, fty)| {
+                                format!(
+                                    "{}.len() as u64 + {}",
+                                    n,
+                                    self.size_of_expr(fty, &format!("&v.f_{n}"))
+                                )
+                            })
+                            .collect();
+                        out.push_str(&format!("    16 + {}\n", terms.join(" + ")));
+                    }
+                }
+                STy::Enum(ename) => {
+                    let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                    out.push_str("    match &**v {\n");
+                    for (vname, payload) in &variants {
+                        let rv = enum_variant_rust(vname);
+                        let mut expr = format!("16 + {} + {}", ename.len(), vname.len());
+                        for (i, pty) in payload.iter().enumerate() {
+                            let psz = self.size_of_expr(pty, &format!("p{i}"));
+                            expr.push_str(" + ");
+                            expr.push_str(&psz);
+                        }
+                        if payload.is_empty() {
+                            out.push_str(&format!("        MgEnum_{ename}::{rv} => {expr},\n"));
+                        } else {
+                            let binds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("p{i}")).collect();
+                            out.push_str(&format!(
+                                "        MgEnum_{ename}::{rv}({}) => {expr},\n",
+                                binds.join(", ")
+                            ));
+                        }
+                    }
+                    if variants.is_empty() {
+                        out.push_str("        _ => unreachable!(),\n");
+                    }
+                    out.push_str("    }\n");
+                }
+                STy::Option(inner) => {
+                    let isize = self.size_of_expr(inner, "x");
+                    out.push_str(&format!(
+                        "    16 + match v {{ Some(x) => {isize}, None => 0 }}\n"
+                    ));
+                }
+                STy::Result(ok, err) => {
+                    let osize = self.size_of_expr(ok, "x");
+                    let esize = self.size_of_expr(err, "e");
+                    out.push_str(&format!(
+                        "    16 + match v {{ Ok(x) => {osize}, Err(e) => {esize} }}\n"
+                    ));
+                }
+                _ => unreachable!("only containers registered"),
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
     fn register_type(&self, ty: &Type) -> Result<(), Trap> {
         match ty {
             Type::Record(_) => match subset_ty(ty) {
@@ -1149,7 +1463,7 @@ impl<'a> Gen<'a> {
                         // () has no Display and no helper; tree
                         // renders Nil fields as `nil`.
                         STy::Nil => format!("\"{n}: nil\".to_string()"),
-                        _ => match str_helper(ty) {
+                        _ => match self.str_helper_for(ty) {
                             Some(helper) => {
                                 format!("format!(\"{n}: {{}}\", {helper}(&v.f_{n}))")
                             }
@@ -1643,6 +1957,8 @@ impl<'a> Gen<'a> {
         out.push_str("}\n");
         out.push_str(&self.structs_text());
         out.push_str(&self.enums_text());
+        out.push_str(&self.helpers_text());
+        out.push_str(&self.sizes_text());
         // main(): state init, run, protocol report.
         out.push_str("fn main() {\n");
         out.push_str("    let mut st = State {\n");
@@ -2478,43 +2794,99 @@ impl<'a> FnGen<'a> {
                 ))
             }
             ExprKind::List(items) => {
-                let mut temps: Vec<String> = Vec::new();
+                // Two-phase generation (codegen order only;
+                // emitted temps stay in source order): non-empty
+                // items first for element-type evidence, then
+                // empty items guided by it — so `[["a"], []]`
+                // typechecks its empty inner list as List<Str>.
+                let mut results: Vec<Option<(String, STy)>> =
+                    (0..items.len()).map(|_| None).collect();
+                for (idx, item) in items.iter().enumerate() {
+                    if !Self::is_empty_coll(item) {
+                        results[idx] = Some(self.gen_expr(item, operand_ctx)?);
+                    }
+                }
                 let mut elem_ty: Option<STy> = None;
-                let mut stmts = String::new();
-                for item in items {
-                    let (e, ty) = self.gen_expr(item, operand_ctx)?;
-                    match &elem_ty {
-                        None => elem_ty = Some(ty),
-                        Some(prev) if *prev == ty || ty == STy::Never => {}
-                        Some(_) => {
-                            return Err(self
-                                .unsupported("list literal with mixed element types", item.span));
+                for (idx, res) in results.iter().enumerate() {
+                    if let Some((_, ty)) = res {
+                        match &elem_ty {
+                            None => elem_ty = Some(ty.clone()),
+                            Some(prev) => match unify_ty(prev.clone(), ty.clone()) {
+                                Some(u) => elem_ty = Some(u),
+                                None => {
+                                    return Err(self.unsupported(
+                                        "list literal with mixed element types",
+                                        items[idx].span,
+                                    ));
+                                }
+                            },
                         }
                     }
-                    let tmp = self.fresh("e");
-                    stmts.push_str(&format!("let {tmp} = {e}; "));
-                    temps.push(tmp);
                 }
                 // No element evidence: borrow the expect hint if
                 // any, else an Int placeholder (only sound where
                 // the element type is unobservable — len/type_of/
                 // display of empty, eq of empties; real uses are
                 // still type-checked against it downstream).
-                let elem_ty = match elem_ty {
+                let elem_ty = match &elem_ty {
                     Some(STy::Never) | None => match &self.expect {
                         Some(STy::List(elem)) => (**elem).clone(),
                         _ => STy::Int,
                     },
-                    Some(ty) => ty,
+                    Some(ty) => ty.clone(),
                 };
                 if elem_ty == STy::Never {
                     return Err(self.unsupported("list literal with diverging elements", expr.span));
                 }
-                if !matches!(elem_ty, STy::Int | STy::Float | STy::Bool | STy::Str) {
+                if !nested_elem_ok(&elem_ty) {
                     return Err(self.unsupported(
                         "list literal with non-scalar elements (native subset)",
                         expr.span,
                     ));
+                }
+                let mut temps: Vec<String> = Vec::new();
+                let mut stmts = String::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let (e, ty) = match &results[idx] {
+                        // Items whose inferred type differs from
+                        // the unified element type (e.g. `None`
+                        // beside `Some(1)`) regenerate guided by
+                        // it so ctor annotations line up.
+                        Some(r) if r.1 == elem_ty || r.1 == STy::Never => r.clone(),
+                        Some(_) => {
+                            let saved = self.expect.replace(elem_ty.clone());
+                            let guided = self.gen_expr(item, operand_ctx);
+                            self.expect = saved;
+                            let (e, ty) = guided?;
+                            if ty != elem_ty && ty != STy::Never {
+                                return Err(self.unsupported(
+                                    "list literal with mixed element types",
+                                    item.span,
+                                ));
+                            }
+                            (e, ty)
+                        }
+                        None => {
+                            // The item's own type is elem_ty;
+                            // empty-list items read their element
+                            // hint from expect = List<elem>.
+                            let saved = self.expect.replace(elem_ty.clone());
+                            let guided = self.gen_expr(item, operand_ctx);
+                            self.expect = saved;
+                            let (e, ty) = guided?;
+                            if ty != elem_ty {
+                                return Err(self.unsupported(
+                                    "list literal with mixed element types",
+                                    item.span,
+                                ));
+                            }
+                            (e, ty)
+                        }
+                    };
+                    let _ = ty;
+                    let tmp = self.fresh("e");
+                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                    temps.push(tmp);
                 }
                 let vec_ty = elem_ty.rust();
                 let vec_expr = if temps.is_empty() {
@@ -2798,12 +3170,13 @@ impl<'a> FnGen<'a> {
                                     // temps, rendered at format time.
                                     if matches!(ty, STy::List(_) | STy::Map(_, _) | STy::Record(_))
                                     {
-                                        let helper = str_helper(&ty).ok_or_else(|| {
-                                            self.unsupported(
-                                                "this type (native subset)",
-                                                inner.span,
-                                            )
-                                        })?;
+                                        let helper =
+                                            self.g.str_helper_for(&ty).ok_or_else(|| {
+                                                self.unsupported(
+                                                    "this type (native subset)",
+                                                    inner.span,
+                                                )
+                                            })?;
                                         let rtmp = self.fresh("p");
                                         stmts.push_str(&format!("let {rtmp} = {helper}(&{tmp}); "));
                                         temps.push(rtmp);
@@ -2814,7 +3187,7 @@ impl<'a> FnGen<'a> {
                                         temps.push(format!(
                                             "match {tmp} {{ Some(_) => unreachable!(), None => \"Option.None\" }}"
                                         ));
-                                    } else if let Some(helper) = str_helper(&ty) {
+                                    } else if let Some(helper) = self.g.str_helper_for(&ty) {
                                         temps.push(format!("{helper}(&{tmp})"));
                                     } else {
                                         temps.push(tmp);
@@ -3048,7 +3421,8 @@ impl<'a> FnGen<'a> {
                         // Tree values_equal short-circuits ptr_eq
                         // lists (a NaN-containing list equals
                         // itself); mirror before element compare.
-                        STy::List(_) | STy::Map(_, _) => {
+                        STy::List(_) => value_eq_expr(&lt, &lt2, &rt2),
+                        STy::Map(_, _) => {
                             format!(
                                 "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2}.borrow() == *{rt2}.borrow()"
                             )
@@ -3130,10 +3504,11 @@ impl<'a> FnGen<'a> {
                 let lt2 = self.fresh("l");
                 let rt2 = self.fresh("r");
                 let mt = self.fresh("s");
-                let charge = Self::elem_charge_expr(&elem, &format!("{mt}.iter()"));
+                let rc = self.fresh("rc");
+                let charge = self.g.size_call(&lt, &rc);
                 Ok((
                     format!(
-                        "{{ let {lt2} = {l}; let {rt2} = {r}; let mut {mt} = {lt2}.borrow().clone(); {mt}.extend({rt2}.borrow().iter().cloned()); mgh_charge(st, 16 + 8 * {mt}.len() as u64 + ({charge}), {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({mt})) }}"
+                        "{{ let {lt2} = {l}; let {rt2} = {r}; let mut {mt} = {lt2}.borrow().clone(); {mt}.extend({rt2}.borrow().iter().cloned()); let {rc} = std::rc::Rc::new(std::cell::RefCell::new({mt})); mgh_charge(st, {charge}, {s}, {e})?; {rc} }}"
                     ),
                     STy::List(Box::new(elem)),
                 ))
@@ -3548,7 +3923,7 @@ impl<'a> FnGen<'a> {
                     | STy::Record(_)
                     | STy::Enum(_)
                     | STy::Result(_, _) => {
-                        let helper = str_helper(&aty).ok_or_else(|| {
+                        let helper = self.g.str_helper_for(&aty).ok_or_else(|| {
                             self.unsupported("this type (native subset)", args[0].value.span)
                         })?;
                         format!("{helper}(&{at})")
@@ -3661,7 +4036,7 @@ impl<'a> FnGen<'a> {
                         "mgh_str_float(mg_a)".to_string(),
                         "mgh_str_float(mg_b)".to_string(),
                     )
-                } else if let Some(helper) = str_helper(&lt) {
+                } else if let Some(helper) = self.g.str_helper_for(&lt) {
                     (format!("{helper}(&mg_a)"), format!("{helper}(&mg_b)"))
                 } else {
                     ("mg_a".to_string(), "mg_b".to_string())
@@ -3682,7 +4057,9 @@ impl<'a> FnGen<'a> {
                             fields_eq_expr(fields, "mg_a", "mg_b")
                         )
                     }
-                } else if matches!(lt, STy::List(_) | STy::Map(_, _)) {
+                } else if matches!(lt, STy::List(_)) {
+                    format!("!({})", value_eq_expr(&lt, "mg_a", "mg_b"))
+                } else if matches!(lt, STy::Map(_, _)) {
                     "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a.borrow() == *mg_b.borrow())"
                         .to_string()
                 } else {
@@ -3728,18 +4105,7 @@ impl<'a> FnGen<'a> {
                 let (ae, aty) = one_arg(self)?;
                 let at = self.fresh("a");
                 let lt = self.fresh("s");
-                // Labels are static except lists (dynamic on
-                // emptiness, mirroring value_type_label).
-                let label_expr = match &aty {
-                    STy::Enum(name) => format!("{name:?}.to_string()"),
-                    STy::List(elem) => {
-                        let elabel = elem.label();
-                        format!(
-                            "if {at}.borrow().is_empty() {{ \"List\".to_string() }} else {{ format!(\"List<{elabel}>\") }}"
-                        )
-                    }
-                    other => format!("{:?}.to_string()", other.label()),
-                };
+                let label_expr = self.type_label_expr(&aty, &at);
                 Ok((
                     format!(
                         "{{ let {at} = {ae}; let {lt} = {label_expr}; mgh_charge(st, 16 + {lt}.len() as u64, {s}, {e})?; {lt} }}"
@@ -3811,10 +4177,7 @@ impl<'a> FnGen<'a> {
                 };
                 let at = self.fresh("a");
                 let vt = self.fresh("v");
-                let size_expr = match &elem {
-                    STy::Str => format!("16 + {vt}.len() as u64"),
-                    _ => "16".to_string(),
-                };
+                let size_expr = self.g.size_call(&elem, &vt);
                 let ot = self.fresh("o");
                 Ok((
                     format!(
@@ -3865,10 +4228,7 @@ impl<'a> FnGen<'a> {
                 let ot = self.fresh("o");
                 let charge = Self::key_charge_expr(&kty, &kt2);
                 let wrap = Self::key_wrap(&kty, &kt2);
-                let size_expr = match &vty {
-                    STy::Str => "16 + mg_v.len() as u64".to_string(),
-                    _ => "16".to_string(),
-                };
+                let size_expr = self.g.size_call(&vty, "mg_v");
                 Ok((
                     format!(
                         "{{ let {mt2} = {me}; let {kt2} = {ke}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; let {ot} = {mt2}.borrow().get(&mg_key).cloned(); match {ot} {{ Some(mg_v) => {{ mgh_charge(st, 16 + ({size_expr}), {s}, {e})?; Some(mg_v) }} None => {{ mgh_charge(st, 16, {s}, {e})?; None }} }} }}",
@@ -4020,6 +4380,24 @@ impl<'a> FnGen<'a> {
                 ))
             }
             other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
+        }
+    }
+
+    /// Rust expression computing the `type_of` label for a
+    /// value at `place`, mirroring `value_type_label`
+    /// (lists recurse on the first element).
+    fn type_label_expr(&mut self, ty: &STy, place: &str) -> String {
+        match ty {
+            STy::List(elem) => {
+                let p = self.fresh("p");
+                let e = self.fresh("e");
+                let inner = self.type_label_expr(elem, &e);
+                format!(
+                    "{{ let {p} = {place}; if {p}.borrow().is_empty() {{ \"List\".to_string() }} else {{ let {e} = {p}.borrow()[0].clone(); format!(\"List<{{}}>\", {inner}) }} }}"
+                )
+            }
+            STy::Enum(name) => format!("{name:?}.to_string()"),
+            other => format!("{:?}.to_string()", other.label()),
         }
     }
 
@@ -4256,9 +4634,20 @@ impl<'a> FnGen<'a> {
 /// plain `==` on an `Rc` field would be pointer equality.
 fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
     match ty {
-        STy::List(_) | STy::Map(_, _) => {
+        // Lists compare elementwise (zip) after the ptr_eq
+        // shortcut: derived Vec equality would miss the
+        // shortcut for shared NaN-containing elements.
+        STy::List(elem) => format!(
+            "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|(mg_x, mg_y)| {}))",
+            value_eq_expr(elem, "mg_x", "mg_y")
+        ),
+        STy::Map(_, _) => {
             format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a}.borrow() == *{b}.borrow()")
         }
+        STy::Option(inner) => format!(
+            "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
+            value_eq_expr(inner, "mg_x", "mg_y")
+        ),
         STy::Enum(_) => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
         STy::Record(fields) => {
             if fields.is_empty() {
