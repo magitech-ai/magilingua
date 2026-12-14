@@ -900,6 +900,27 @@ fn nested_write_creates_directories_inside_root() {
 }
 
 #[test]
+fn float_literal_survives_formatting() {
+    // Integral floats >= 1e16 must format back as Float literals,
+    // not bore integer literals (regression: Display dropped the
+    // '.'/exponent, so fmt changed the program's types).
+    let dir = TempDir::new("float-fmt");
+    let file = dir.write("prog.magilingua", "fn main() { print(str(1e16)) }\n");
+    let formatted_out = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(formatted_out.status.success());
+    let formatted = stdout(&formatted_out);
+    assert!(formatted.contains(".0"), "got: {formatted}");
+    let reformatted = dir.write("prog2.magilingua", &formatted);
+    let run_out = run(&["run", reformatted.to_str().unwrap()], dir.path());
+    assert!(
+        run_out.status.success(),
+        "formatted program must still typecheck/run, got: {}",
+        stdout(&run_out)
+    );
+    assert!(stdout(&run_out).contains(".0"), "got: {}", stdout(&run_out));
+}
+
+#[test]
 fn deep_enum_print_is_bounded() {
     // Rendering a 600-deep value must elide past the depth bound
     // (512, mirroring E0607) instead of recursing unbounded — the
