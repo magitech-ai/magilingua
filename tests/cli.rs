@@ -2240,8 +2240,8 @@ fn native_engine_ineligible_programs_fail_closed() {
     let dir = TempDir::new("native-ineligible");
     for (tag, src) in [
         (
-            "list",
-            "fn main() {\n let xs = [1, 2]\n print(str(len(xs)))\n}\n",
+            "nested-list",
+            "fn main() {\n let xs = [[1]]\n print(str(xs))\n}\n",
         ),
         (
             "record",
@@ -2670,6 +2670,120 @@ fn native_engine_float_conversions_and_match() {
     let out = stdout(&output);
     assert!(out.contains("E0601"), "got: {out}");
     assert!(out.contains("outside the Int range"), "got: {out}");
+}
+
+#[test]
+fn native_engine_list_basics_and_aliasing() {
+    // Reference semantics: aliasing shares the list (Rc cell),
+    // exactly like the tree walker.
+    let dir = TempDir::new("native-list-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut xs = [1, 2, 3]\n",
+            " let mut a = xs\n",
+            " push(a, 4)\n",
+            " print(str(xs))\n",
+            " print(str(pop(xs)))\n",
+            " print(str(xs[0] + xs[1]))\n",
+            " print(str([9] + xs))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[1, 2, 3, 4]\nOption.Some(4)\n3\n[9, 1, 2, 3]\n"
+    );
+}
+
+#[test]
+fn native_engine_list_for_snapshot_and_range() {
+    let dir = TempDir::new("native-list-for");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut xs = [1, 2, 3]\n",
+            " for x in xs {\n",
+            "  push(xs, 99)\n",
+            "  print(str(x))\n",
+            " }\n",
+            " print(str(len(xs)))\n",
+            " print(str(range(2, 5)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "1\n2\n3\n6\n[2, 3, 4]\n");
+}
+
+#[test]
+fn native_engine_list_charge_boundary() {
+    // Literal 40 + str() result 25 + print 25 + result 16 = 106.
+    let dir = TempDir::new("native-list-charge");
+    let file = dir.write("prog.magilingua", "fn main() { print(str([1, 2, 3])) }\n");
+    for (budget, ok) in [("105", false), ("106", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_pop_option_match() {
+    let dir = TempDir::new("native-pop-match");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut xs = [5]\n",
+            " let r = match pop(xs) {\n",
+            "  Option.Some(v) => v + 1,\n",
+            "  Option.None => 0,\n",
+            " }\n",
+            " print(str(r))\n",
+            " print(str(pop(xs)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "6\nOption.None\n");
 }
 
 #[test]
