@@ -976,43 +976,48 @@ impl<'a> FnCompiler<'a> {
         fail_jumps: &mut Vec<usize>,
     ) -> CompileResult<()> {
         let last = path.last().map(String::as_str).unwrap_or("");
+        // Builtin-ctor dispatch only when the pattern arity is
+        // the builtin's (Some/Ok/Err: 1, None: 0). A ctor-named
+        // enum variant with different arity (e.g. `E.Some(a, b)`)
+        // falls through to the enum path below, where
+        // Option/Result values simply fail the variant tag —
+        // mirroring the tree matcher, which dispatches on value
+        // shape first.
         if let Some(ctor) = BuiltinCtor::from_single(last) {
-            match ctor {
-                BuiltinCtor::Some | BuiltinCtor::Ok | BuiltinCtor::Err => {
-                    if args.len() != 1 {
-                        return Err("pattern arity mismatch".to_string());
+            let builtin_arity = matches!(ctor, BuiltinCtor::None) == args.is_empty()
+                && (matches!(ctor, BuiltinCtor::None) || args.len() == 1);
+            if builtin_arity {
+                match ctor {
+                    BuiltinCtor::Some | BuiltinCtor::Ok | BuiltinCtor::Err => {
+                        self.emit(Op::Dup, span);
+                        self.emit(
+                            Op::TagTestOrVariant {
+                                ctor,
+                                variant: Rc::from(last),
+                            },
+                            span,
+                        );
+                        let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
+                        fail_jumps.push(jf);
+                        self.emit(Op::Pop, span);
+                        self.emit(Op::UnwrapEither, span);
+                        return self.gen_pattern_test(&args[0], fail_jumps);
                     }
-                    self.emit(Op::Dup, span);
-                    self.emit(
-                        Op::TagTestOrVariant {
-                            ctor,
-                            variant: Rc::from(last),
-                        },
-                        span,
-                    );
-                    let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
-                    fail_jumps.push(jf);
-                    self.emit(Op::Pop, span);
-                    self.emit(Op::UnwrapEither, span);
-                    return self.gen_pattern_test(&args[0], fail_jumps);
-                }
-                BuiltinCtor::None => {
-                    if !args.is_empty() {
-                        return Err("pattern arity mismatch".to_string());
+                    BuiltinCtor::None => {
+                        self.emit(Op::Dup, span);
+                        self.emit(
+                            Op::TagTestOrVariant {
+                                ctor: BuiltinCtor::None,
+                                variant: Rc::from(last),
+                            },
+                            span,
+                        );
+                        let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
+                        fail_jumps.push(jf);
+                        self.emit(Op::Pop, span);
+                        self.emit(Op::Pop, span);
+                        return Ok(());
                     }
-                    self.emit(Op::Dup, span);
-                    self.emit(
-                        Op::TagTestOrVariant {
-                            ctor: BuiltinCtor::None,
-                            variant: Rc::from(last),
-                        },
-                        span,
-                    );
-                    let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
-                    fail_jumps.push(jf);
-                    self.emit(Op::Pop, span);
-                    self.emit(Op::Pop, span);
-                    return Ok(());
                 }
             }
         }

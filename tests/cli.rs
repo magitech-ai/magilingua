@@ -1492,6 +1492,53 @@ fn vm_engine_enum_variants_named_like_ctors() {
 }
 
 #[test]
+fn vm_engine_ctor_named_variant_arities() {
+    // Ctor-named enum variants whose payload arity differs from
+    // the builtin ctor arity (Some/Ok with 2 payloads, Ok with
+    // none) dispatch on value shape like the tree matcher; the
+    // pattern must not poison compilation of the whole program.
+    let dir = TempDir::new("vm-ctor-arities");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum E { Some(Int, Int), Ok, Err(Int), Other }\n",
+            "fn f(e: E) -> Str {\n",
+            "    match e {\n",
+            "        E.Some(a, b) => f\"pair {a + b}\",\n",
+            "        E.Ok => \"ok-zero\",\n",
+            "        E.Err(n) => f\"err {n}\",\n",
+            "        E.Other => \"other\",\n",
+            "    }\n",
+            "}\n",
+            "fn dead() -> Int {\n",
+            "    match E.Some(1, 2) {\n",
+            "        E.Some(a, b) => a + b,\n",
+            "        _ => 0,\n",
+            "    }\n",
+            "}\n",
+            "fn main() {\n",
+            "    print(f(E.Some(3, 4)))\n",
+            "    print(f(E.Ok))\n",
+            "    print(f(E.Err(5)))\n",
+            "    print(f(E.Other))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(
+            stdout(&output),
+            "pair 7\nok-zero\nerr 5\nother\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
 fn vm_engine_unit_variant_path_is_uncharged() {
     // `let s = Shape.Dot` (path form) charges nothing in the tree
     // walker; the VM must match byte-for-byte in JSON at tiny
