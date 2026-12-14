@@ -2248,8 +2248,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "type P = { xs: List<List<List<Int>>> }\nfn main() {\n let p = P(xs: [[[1]]])\n print(str(p))\n}\n",
         ),
         (
-            "list-of-results",
-            "fn main() {\n let xs = [Ok(1)]\n print(str(xs))\n}\n",
+            "list-of-deep-results",
+            "fn main() {\n let xs = [Ok([[1]])]\n print(str(xs))\n}\n",
         ),
         (
             "map-list-key-sig",
@@ -2264,8 +2264,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn f() -> Result<List<List<Int>>, Str> { Ok([[1]]) }\nfn main() { print(str(f())) }\n",
         ),
         (
-            "option-result-sig",
-            "fn f() -> Option<Result<Int, Str>> { Some(Ok(1)) }\nfn main() { print(str(f())) }\n",
+            "option-deep-result-sig",
+            "fn f() -> Option<Result<List<List<Int>>, Str>> { Some(Ok([[1]])) }\nfn main() { print(str(f())) }\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
@@ -4513,6 +4513,47 @@ fn native_engine_result_container_sides() {
     assert_eq!(
         stdout(&output),
         "Result.Ok([1, 2])\nResult.Err([\"a\"])\nResult.Ok({ x: 3 })\nResult.Ok([1])\nResult.Err(\"no\")\nerr neg\ntrue\nfalse\n{ r: Result.Ok([1]) }\nok\n"
+    );
+}
+
+#[test]
+fn native_engine_result_in_containers() {
+    // Result values as list elements, map values, record
+    // fields, and nested Result sides — display/size/equality
+    // all recurse through the Result arm.
+    let dir = TempDir::new("native-result-contents");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn f() -> Result<Result<List<Int>, Str>, Str> { Ok(Ok([1])) }\n",
+            "fn main() {\n",
+            " let xs = [Ok(1), Err(\"x\")]\n",
+            " print(str(xs))\n",
+            " print(type_of(xs))\n",
+            " let mut ys = [Ok([1, 2]), Err(\"x\")]\n",
+            " print(str(pop(ys)))\n",
+            " let m = [\"a\": Ok(1), \"b\": Err(\"x\")]\n",
+            " print(str(m))\n",
+            " print(str(f()))\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = Ok([nan])\n",
+            " let a = [shared]\n",
+            " let b = [shared]\n",
+            " print(str(a == b))\n",
+            " print(str([Ok([nan])] == [Ok([nan])]))\n",
+            " assert_eq(a, b)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[Result.Ok(1), Result.Err(\"x\")]\nList<Result>\nOption.Some(Result.Err(\"x\"))\n[\"a\": Result.Ok(1), \"b\": Result.Err(\"x\")]\nResult.Ok(Result.Ok([1]))\ntrue\nfalse\nok\n"
     );
 }
 

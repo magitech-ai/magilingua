@@ -15,7 +15,7 @@
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
 //! payload sharing), and `Result` with scalar/container/
-//! `Never` sides plus container `Option`
+//! `Never`/nested sides plus container `Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
 //! aliasing; snapshot `for`), user function calls,
 //! while/for-range loops, if/match on scalars (including
@@ -265,6 +265,12 @@ fn nested_elem_ok(ty: &STy) -> bool {
         // themselves nested_elem_ok types).
         STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
         STy::Record(_) | STy::Enum(_) => true,
+        // Results nest as contents when both sides are
+        // themselves admissible contents (or `Never`).
+        STy::Result(ok, err) => {
+            let side = |t: &STy| *t == STy::Never || nested_elem_ok(t);
+            side(ok) && side(err)
+        }
         _ => false,
     }
 }
