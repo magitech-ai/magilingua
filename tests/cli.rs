@@ -4057,6 +4057,33 @@ fn native_engine_nil_pattern() {
 }
 
 #[test]
+fn native_engine_nil_equality() {
+    // Nil == Nil / != and assert_eq on Nil operands (the
+    // review F1 follow-up): both sides always equal, success
+    // charge identical to other scalar types.
+    let dir = TempDir::new("native-nil-eq");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn nothing() { }\n",
+            "fn main() {\n",
+            " assert_eq(nothing(), nothing())\n",
+            " assert_eq(print(\"a\"), print(\"b\"))\n",
+            " print(str(nothing() == nothing()))\n",
+            " print(str(nothing() != nothing()))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "a\nb\ntrue\nfalse\nok\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

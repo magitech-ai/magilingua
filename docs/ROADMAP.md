@@ -207,7 +207,8 @@ ease. Nothing here is implied to exist today.
       patterns at any depth (scrutinee, `Option`/`Result`/enum
       payloads) compile to synthetic bindings plus composed
       guards; user guards run after them. Nil patterns (`nil`
-      on Nil scrutinees) likewise compile to the unit pattern.
+      on Nil scrutinees) likewise compile to the unit pattern,
+      and Nil equality/`assert_eq` compile like other scalars.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
