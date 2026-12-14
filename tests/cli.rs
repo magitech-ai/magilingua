@@ -4565,6 +4565,58 @@ fn native_engine_result_in_containers() {
 }
 
 #[test]
+fn native_engine_never_sided_var_fail_closed() {
+    // Guidance cannot retype a variable carrying a Never-sided
+    // literal type ([Ok(1)] binds Result<Int, Never>): mixing
+    // it with concrete-sided counterparts at Eq/assert_eq/
+    // match/if sites must fail closed with a clean spanned
+    // E0705 — never a rustc dump. (Tree runs these; the subset
+    // boundary is documented in docs/ROADMAP.md.)
+    let dir = TempDir::new("native-never-var");
+    for (tag, src) in [
+        (
+            "eq",
+            "fn main() {\n let a = [Ok(1)]\n print(str(a == [Err(\"x\")]))\n}\n",
+        ),
+        (
+            "assert-eq",
+            "fn main() {\n let a = [Ok(1)]\n assert_eq(a, [Err(\"x\")])\n print(\"ok\")\n}\n",
+        ),
+        (
+            "match",
+            "fn f(s: Str) -> List<Result<Int, Str>> {\n let a = [Ok(1)]\n match s { \"x\" => a, _ => [Err(\"e\")] }\n}\nfn main() { print(str(f(\"x\"))) }\n",
+        ),
+        (
+            "if",
+            "fn main() {\n let a = [Ok(1)]\n let m = if true { a } else { [Err(\"e\")] }\n print(str(m))\n}\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected clean E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

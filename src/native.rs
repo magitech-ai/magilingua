@@ -3325,6 +3325,17 @@ impl<'a> FnGen<'a> {
                     Some(block) => self.gen_branch_guided(block, ctx, &evidence)?,
                     None => ("{ () }".to_string(), STy::Nil),
                 };
+                // Guidance cannot retpye branches that ignore
+                // expect (variables carrying Never-sided types):
+                // fail closed rather than emit mismatched Rust
+                // branch types the componentwise unify would
+                // otherwise paper over.
+                if let Some(ev) = &evidence
+                    && ((then_ty != *ev && then_ty != STy::Never)
+                        || (else_block.is_some() && else_ty != *ev && else_ty != STy::Never))
+                {
+                    return Err(self.unsupported("`if` branches of different types", expr.span));
+                }
                 let ty = unify_ty(then_ty, else_ty).ok_or_else(|| {
                     self.unsupported("`if` branches of different types", expr.span)
                 })?;
@@ -3590,8 +3601,15 @@ impl<'a> FnGen<'a> {
                     let lg = self.gen_expr(lhs, operand_ctx);
                     let rg = self.gen_expr(rhs, operand_ctx);
                     self.expect = saved;
-                    let (l2, _) = lg?;
-                    let (r2, _) = rg?;
+                    let (l2, lt2) = lg?;
+                    let (r2, rt2) = rg?;
+                    // Guidance cannot retype expect-ignoring
+                    // operands (variables carrying Never-sided
+                    // types): fail closed instead of emitting
+                    // mismatched Rust comparands.
+                    if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
+                        return Err(self.unsupported("comparison of these types", span));
+                    }
                     (l2, u.clone(), r2, u)
                 }
                 None => (l, lt, r, rt),
@@ -4204,8 +4222,11 @@ impl<'a> FnGen<'a> {
                             let lg = self.gen_expr(&args[0].value, operand_ctx);
                             let rg = self.gen_expr(&args[1].value, operand_ctx);
                             self.expect = saved;
-                            let (le2, _) = lg?;
-                            let (re2, _) = rg?;
+                            let (le2, lt2) = lg?;
+                            let (re2, rt2) = rg?;
+                            if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
+                                return Err(self.unsupported("`assert_eq` on these types", span));
+                            }
                             (le2, u.clone(), re2, u)
                         }
                         None => (le, lt, re, rt),
@@ -4803,7 +4824,13 @@ impl<'a> FnGen<'a> {
                         body_s = s2;
                         body_ty = t2;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // Guidance cannot retype this body
+                        // (e.g. a variable carrying a Never-sided
+                        // type): fail closed cleanly.
+                        self.scopes.pop();
+                        return Err(self.unsupported("match arms of different types", arm.span));
+                    }
                     Err(trap) => {
                         self.scopes.pop();
                         return Err(trap);

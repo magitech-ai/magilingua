@@ -252,7 +252,11 @@ ease. Nothing here is implied to exist today.
       container sides generate on demand, and equality
       recurses per payload (shared NaN payloads self-equal).
       `Result` values inside lists/maps remain E0705 at this
-      slice.
+      slice. Mixing a variable that carries an inferred
+      Never-sided literal type with concrete-sided counterparts
+      at Eq/`assert_eq`/`if`/match sites fails closed E0705
+      (guidance cannot retype already-bound values); literal
+      counterparts unify and run.
       Result-contents slice (2026-12-14): `Result` values nest
       as list elements, map values, record fields, and
       `Option`/nested-`Result` sides via the same predicate
