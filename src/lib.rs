@@ -1,4 +1,4 @@
-//! Mica: an agent-native programming language.
+//! Magilingua: an agent-native programming language.
 //!
 //! The library exposes the full pipeline — lexer, parser, checker,
 //! interpreter, and formatter — so hosts (including an AI agent harness)

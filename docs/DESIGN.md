@@ -1,4 +1,4 @@
-# Mica design decisions
+# Magilingua design decisions
 
 Each decision below was made for the primary programmer — an AI agent with
 tools — and checked against the human-programmer alternative.
@@ -8,10 +8,10 @@ tools — and checked against the human-programmer alternative.
 - **Diagnostics are the API.** Stable codes, byte spans, human rendering
   *and* JSON, plus a suggested fix on most errors. An agent fixes errors
   it can locate and classify; prose-only compiler output wastes turns.
-- **`mica describe` + `interface_hash`.** Agents plan against the
+- **`magilingua describe` + `interface_hash`.** Agents plan against the
   semantic interface, not by re-reading files. The hash gives drift
   detection for free: regenerate, compare, re-plan only on change.
-- **`mica explain`.** Error semantics are offline and deterministic, so
+- **`magilingua explain`.** Error semantics are offline and deterministic, so
   an agent never has to guess a code or fetch docs mid-task.
 - **Deterministic everything.** Same source + policy + seed ⇒ same
   output, same diagnostics, same formatting. `fmt` is idempotent by
@@ -53,7 +53,7 @@ tools — and checked against the human-programmer alternative.
   by the checker (`E0307`) for `push`/`pop`/`set` as well as assignment.
 - **`Never` for diverging expressions.** `return`/`panic`/`break` type
   as `Never`, assignable anywhere — control flow stays readable without
-  termination proofs (Mica does not claim totality; the step budget
+  termination proofs (Magilingua does not claim totality; the step budget
   bounds non-termination instead).
 
 ## Implementation choices

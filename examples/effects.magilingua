@@ -1,7 +1,7 @@
 ## Effects are capabilities. This program declares `fs` on load_greeting and
 ## performs no other effects, so an agent (or human) can audit exactly what it
 ## may touch before running it. Run it with:
-##   mica run examples/effects.mica --allow io,fs --fs-root examples
+##   magilingua run examples/effects.magilingua --allow io,fs --fs-root examples
 ## Without `--allow fs` it traps with E0401 instead of reading anything.
 fn load_greeting(path: Str) -> Result<Str, Str> effects(fs) {
     read_file(path)

@@ -1,6 +1,6 @@
 ## Contracts are executable: `requires` traps before the body runs and
 ## `ensures` traps after it returns. Run the tests with:
-##   mica test examples/contracts.mica
+##   magilingua test examples/contracts.magilingua
 type Account = { balance: Int }
 
 fn transfer(from: Account, amount: Int) -> Account

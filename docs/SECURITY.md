@@ -1,8 +1,8 @@
-# Mica security model
+# Magilingua security model
 
 ## Threat model
 
-Mica's primary adversary is *untrusted code*: programs written by an AI
+Magilingua's primary adversary is *untrusted code*: programs written by an AI
 agent (possibly prompt-injected, possibly just wrong) that a host wants to
 run without handing over the machine. The secondary adversary is a buggy
 program: overflow, runaway loops, and missing-key crashes must trap
@@ -16,7 +16,7 @@ and protecting secrets the operator deliberately placed inside
 ## Guarantees
 
 1. **Memory safety by construction.** The interpreter is written in safe
-   Rust; Mica values cannot forge references, and container aliasing is
+   Rust; Magilingua values cannot forge references, and container aliasing is
    reference semantics over owned `Rc` values — no use-after-free is
    expressible.
 2. **Arithmetic safety.** All `Int` arithmetic is checked (`E0601`);

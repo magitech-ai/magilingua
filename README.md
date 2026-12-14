@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# Mica
+# Magilingua
 
 A programming language designed from the ground up for AI agents: written by
 an agent, read by agents, and executed under a safety policy an agent must
@@ -14,7 +14,7 @@ respect. Humans are welcome — the source is small enough to read in an
 afternoon — but every design decision optimizes for the reader that actually
 writes most code today: a model with tools.
 
-Mica aims for the speed and safety guarantees of Rust with the readability
+Magilingua aims for the speed and safety guarantees of Rust with the readability
 of Python, rebuilt around three ideas no human-first language needed:
 
 1. **Safety is semantics, not convention.** Checked arithmetic, no null, no
@@ -25,16 +25,16 @@ of Python, rebuilt around three ideas no human-first language needed:
    cannot silently acquire new powers.
 3. **The compiler talks to agents.** Every diagnostic is a stable code
    (`E0401`) with an exact byte span and a fix suggestion, available as
-   JSON. `mica describe` emits the program's semantic interface — types,
+   JSON. `magilingua describe` emits the program's semantic interface — types,
    effects, contracts, docs — plus a hash that changes iff the interface
-   changes. `mica explain E0401` explains any code without a network.
+   changes. `magilingua explain E0401` explains any code without a network.
 
-## Why Mica exists: the self-governing software ecosystem
+## Why Magilingua exists: the self-governing software ecosystem
 
 Nobody writes most production code by hand anymore — agents do. Yet every
 language agents write in was designed for human hands: memory-unsafe
 defaults, ambient authority, prose compilers, and safety enforced by
-convention and code review. Mica exists to close that gap at the deepest
+convention and code review. Magilingua exists to close that gap at the deepest
 level: the medium itself.
 
 The overarching goal it serves is a **self-governing software ecosystem** —
@@ -44,7 +44,7 @@ failure impossible. Humans move up permanently: from writing code to
 writing the *laws* code must obey — effect policies, contracts, invariants
 — while agents generate and evolve everything inside those laws.
 
-That goal demands four things that have never existed, and Mica is the
+That goal demands four things that have never existed, and Magilingua is the
 wedge for the first of them:
 
 1. **Code safer than human code has ever been** — not fewer bugs, but
@@ -60,8 +60,8 @@ wedge for the first of them:
 3. **Reversible evolution.** Agents may change software — even their own
    toolchain — under gates: contracts checked before and after, effects
    that unwind, every change attributable and rollback-able.
-4. **Meta-circularity.** The endgame proof: Mica's compiler written in
-   Mica, verified by this toolchain, running as components in a kernel
+4. **Meta-circularity.** The endgame proof: Magilingua's compiler written in
+   Magilingua, verified by this toolchain, running as components in a kernel
    designed for reversible effects (see "Relationship to Animas" below).
    When the tools that built the system are products of the system, the
    loop is closed.
@@ -69,13 +69,13 @@ wedge for the first of them:
 Winning looks like this: a production system written entirely by agents —
 including improvements to its own toolchain — running unattended for a
 year, read line-by-line by no human, with a complete safety case a human
-can verify in an afternoon. Mica v0.1.0 proves the first claim on that
+can verify in an afternoon. Magilingua v0.1.0 proves the first claim on that
 list at interpreter scale; the rest is the roadmap, stated plainly so
 every future step can be judged against it.
 
-<!-- annotation: example output below is produced by `mica run examples/hello.mica` -->
+<!-- annotation: example output below is produced by `magilingua run examples/hello.magilingua` -->
 
-```mica
+```magilingua
 ## Greets the world, the agent-native way.
 fn greet(name: Str) -> Str {
     f"Hello, {name}!"
@@ -95,24 +95,24 @@ agent-generated code carries no supply chain of its own.
 ## Install
 
 ```sh
-git clone https://github.com/magitech-ai/mica.git
-cd mica
+git clone https://github.com/magitech-ai/magilingua.git
+cd magilingua
 cargo build --release
-./target/release/mica --version
+./target/release/magilingua --version
 ```
 
-Requires Rust 1.100+ (edition 2024) to build; running `.mica` programs needs
+Requires Rust 1.100+ (edition 2024) to build; running `.magilingua` programs needs
 nothing else.
 
 ## Quickstart
 
 ```sh
-mica run    examples/hello.mica
-mica run    examples/fizzbuzz.mica
-mica test   examples/contracts.mica
-mica run    examples/effects.mica --allow io,fs --fs-root examples
-mica check  examples/hello.mica --json
-mica describe examples/fizzbuzz.mica --json
+magilingua run    examples/hello.magilingua
+magilingua run    examples/fizzbuzz.magilingua
+magilingua test   examples/contracts.magilingua
+magilingua run    examples/effects.magilingua --allow io,fs --fs-root examples
+magilingua check  examples/hello.magilingua --json
+magilingua describe examples/fizzbuzz.magilingua --json
 ```
 
 ## The agent protocol
@@ -154,7 +154,7 @@ and residual risks.
 
 ## Language tour
 
-```mica
+```magilingua
 ## Enums + exhaustive match, records via type alias, contracts, effects.
 type Account = { balance: Int }
 
@@ -195,14 +195,14 @@ not a claim.
 
 ## Relationship to Animas
 
-Mica is deliberately **not** built inside
+Magilingua is deliberately **not** built inside
 [animas](https://github.com/magitech-ai/animas). Animas is a Python async
-micro-kernel for composable host services; Mica is a standalone,
+micro-kernel for composable host services; Magilingua is a standalone,
 zero-dependency, sandboxed language toolchain. Coupling the compiler to a
 Python runtime would compromise the security story (the trusted base must
 stay small and auditable) and the distribution story (one static binary).
 
-The honest seam is future work: Mica programs as capability-safe guest
+The honest seam is future work: Magilingua programs as capability-safe guest
 code that a host (potentially Animas-based) runs under policy, with host
 services exposed as *declared effects* rather than ambient imports. No
 such integration ships today, and none is implied by the API.
@@ -212,12 +212,12 @@ such integration ships today, and none is implied by the API.
 - [docs/DESIGN.md](docs/DESIGN.md) — design decisions and trade-offs.
 - [docs/SECURITY.md](docs/SECURITY.md) — threat model and guarantees.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — what v0.2+ should prove next.
-- `mica explain <CODE>` — every diagnostic code, offline.
+- `magilingua explain <CODE>` — every diagnostic code, offline.
 
 ## Development
 
 ```sh
-scripts/gate.sh   # rustfmt, clippy -D warnings, cargo test, mica fmt smoke
+scripts/gate.sh   # rustfmt, clippy -D warnings, cargo test, magilingua fmt smoke
 ```
 
 The gate is the same one CI runs. `cargo test` drives the real binary

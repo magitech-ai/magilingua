@@ -688,7 +688,7 @@ impl<'a> Checker<'a> {
                     "E0308",
                     format!("`main` must return Nil, found `{}`", sig.ret.render()),
                     sig.name_span,
-                    "Process exit codes are not part of Mica v0.1; a trap exits non-zero.",
+                    "Process exit codes are not part of Magilingua v0.1; a trap exits non-zero.",
                 );
             }
         }
@@ -1077,7 +1077,7 @@ impl<'a> Checker<'a> {
                 actual.render()
             ),
             span,
-            "Mica performs no implicit numeric conversions; use `float(x)` or `int(x)` explicitly.",
+            "Magilingua performs no implicit numeric conversions; use `float(x)` or `int(x)` explicitly.",
         );
     }
 
@@ -1832,7 +1832,7 @@ impl<'a> Checker<'a> {
                 "E0304",
                 "this expression is not callable",
                 callee.span,
-                "Mica v0.1 has no function values or methods; call a top-level function.",
+                "Magilingua v0.1 has no function values or methods; call a top-level function.",
             );
             return Type::Never;
         };

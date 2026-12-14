@@ -1,19 +1,19 @@
-//! End-to-end tests driving the real `mica` binary. Each test writes a
+//! End-to-end tests driving the real `magilingua` binary. Each test writes a
 //! program to a fresh temp directory and asserts on exit code + stdout.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn mica() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_mica"))
+fn magilingua() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_magilingua"))
 }
 
 fn run(args: &[&str], cwd: &Path) -> Output {
-    Command::new(mica())
+    Command::new(magilingua())
         .args(args)
         .current_dir(cwd)
         .output()
-        .expect("failed to run mica")
+        .expect("failed to run magilingua")
 }
 
 fn stdout(output: &Output) -> String {
@@ -25,7 +25,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> TempDir {
         let base = std::env::temp_dir().join(format!(
-            "mica-test-{}-{tag}-{}",
+            "magilingua-test-{}-{tag}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -55,7 +55,7 @@ impl Drop for TempDir {
 
 fn run_src(tag: &str, src: &str, extra: &[&str]) -> (TempDir, Output) {
     let dir = TempDir::new(tag);
-    let file = dir.write("prog.mica", src);
+    let file = dir.write("prog.magilingua", src);
     let mut args: Vec<&str> = vec!["run", file.to_str().unwrap()];
     args.extend_from_slice(extra);
     let output = run(&args, dir.path());
@@ -76,7 +76,7 @@ fn hello_runs() {
 #[test]
 fn fizzbuzz_example() {
     let dir = TempDir::new("fizzbuzz");
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fizzbuzz.mica");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fizzbuzz.magilingua");
     let output = run(&["run", file.to_str().unwrap()], dir.path());
     assert!(output.status.success());
     assert_eq!(
@@ -97,7 +97,7 @@ fn json_run_separates_output_from_protocol() {
 #[test]
 fn type_error_is_structured() {
     let dir = TempDir::new("typeerr");
-    let file = dir.write("prog.mica", "fn main() { let x: Int = \"hi\" }\n");
+    let file = dir.write("prog.magilingua", "fn main() { let x: Int = \"hi\" }\n");
     let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
     assert_eq!(output.status.code(), Some(1));
     let text = stdout(&output);
@@ -108,7 +108,7 @@ fn type_error_is_structured() {
 #[test]
 fn unknown_name_is_e0301() {
     let dir = TempDir::new("unknown");
-    let file = dir.write("prog.mica", "fn main() { print(missing) }\n");
+    let file = dir.write("prog.magilingua", "fn main() { print(missing) }\n");
     let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("\"code\":\"E0301\""));
@@ -117,7 +117,7 @@ fn unknown_name_is_e0301() {
 #[test]
 fn mutation_without_mut_is_e0307() {
     let dir = TempDir::new("mut");
-    let file = dir.write("prog.mica", "fn main() {\n let x = 1\n x = 2\n}\n");
+    let file = dir.write("prog.magilingua", "fn main() {\n let x = 1\n x = 2\n}\n");
     let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("\"code\":\"E0307\""));
@@ -127,7 +127,7 @@ fn mutation_without_mut_is_e0307() {
 fn nonexhaustive_match_is_e0306() {
     let dir = TempDir::new("exhaust");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn f(b: Bool) -> Int { match b { true => 1 } }\nfn main() { print(str(f(true))) }\n",
     );
     let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
@@ -139,7 +139,7 @@ fn nonexhaustive_match_is_e0306() {
 fn declared_effects_must_cover_inferred() {
     let dir = TempDir::new("effects");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn noisy() -> Int effects() {\n print(\"x\")\n 1\n}\nfn main() { print(str(noisy())) }\n",
     );
     let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
@@ -253,7 +253,7 @@ fn call_depth_traps_runaway_recursion() {
 fn filesystem_is_sandboxed() {
     let dir = TempDir::new("fs");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn main() {\n let r = read_file(\"../secret.txt\")\n match r {\n  Result.Ok(_) => print(\"read\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
     );
     let output = run(
@@ -280,7 +280,7 @@ fn filesystem_is_sandboxed() {
 fn filesystem_roundtrip_inside_root() {
     let dir = TempDir::new("fsok");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn main() {\n let w = write_file(\"out.txt\", \"contents\")\n match w {\n  Result.Ok(_) => {\n   let r = read_file(\"out.txt\")\n   match r {\n    Result.Ok(s) => print(s),\n    Result.Err(e) => print(f\"err {e}\"),\n   }\n  },\n  Result.Err(e) => print(f\"err {e}\"),\n }\n}\n",
     );
     let output = run(
@@ -373,7 +373,7 @@ fn rand_is_deterministic_per_seed() {
 fn test_command_reports_results() {
     let dir = TempDir::new("tests");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "test \"passes\" { assert_eq(1 + 1, 2) }\ntest \"fails\" { assert(false) }\n",
     );
     let output = run(&["test", file.to_str().unwrap(), "--json"], dir.path());
@@ -387,9 +387,12 @@ fn test_command_reports_results() {
 #[test]
 fn describe_hash_tracks_interface_only() {
     let dir = TempDir::new("describe");
-    let a = dir.write("a.mica", "fn f(x: Int) -> Int { x + 1 }\n");
-    let b = dir.write("b.mica", "# a comment\nfn f(x: Int) -> Int { x + 1 }\n");
-    let c = dir.write("c.mica", "fn f(x: Str) -> Int { 1 }\n");
+    let a = dir.write("a.magilingua", "fn f(x: Int) -> Int { x + 1 }\n");
+    let b = dir.write(
+        "b.magilingua",
+        "# a comment\nfn f(x: Int) -> Int { x + 1 }\n",
+    );
+    let c = dir.write("c.magilingua", "fn f(x: Str) -> Int { 1 }\n");
     let hash = |path: &Path| -> String {
         let output = run(&["describe", path.to_str().unwrap(), "--json"], dir.path());
         assert!(output.status.success());
@@ -416,14 +419,14 @@ fn explain_known_and_unknown_codes() {
 fn fmt_is_idempotent_and_checkable() {
     let dir = TempDir::new("fmt");
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn   main( ) {\nlet x=1+2\nprint( str(x) )\n}\n",
     );
     let output = run(&["fmt", file.to_str().unwrap()], dir.path());
     assert!(output.status.success(), "got: {}", stdout(&output));
     let formatted = stdout(&output);
     assert!(formatted.contains("let x = 1 + 2"), "got: {formatted}");
-    let again = dir.write("prog2.mica", &formatted);
+    let again = dir.write("prog2.magilingua", &formatted);
     let output2 = run(&["fmt", again.to_str().unwrap()], dir.path());
     assert_eq!(formatted, stdout(&output2));
     let output3 = run(&["fmt", "--check", again.to_str().unwrap()], dir.path());
@@ -454,7 +457,7 @@ fn symlink_escape_is_denied() {
     let secret = outside.write("secret.txt", "top secret\n");
     std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
     let file = dir.write(
-        "prog.mica",
+        "prog.magilingua",
         "fn main() {\n let r = read_file(\"link.txt\")\n match r {\n  Result.Ok(_) => print(\"leaked\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
     );
     let output = run(

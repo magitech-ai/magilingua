@@ -151,13 +151,13 @@ pub fn diagnostics_json(diags: &[Diagnostic], source: Option<&Source>) -> Json {
 pub fn explain(code: &str) -> Option<&'static str> {
     let text = match code {
         "E0001" => "An input/output error occurred while reading or writing a file.",
-        "E0101" => "The lexer found a character that is not part of Mica syntax.",
+        "E0101" => "The lexer found a character that is not part of Magilingua syntax.",
         "E0102" => "A string literal or interpolated string was not closed.",
         "E0103" => {
             "A string escape sequence is invalid. Valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\} \\u{...}."
         }
         "E0104" => "A numeric literal is malformed or outside the Int range (64-bit signed).",
-        "E0105" => "Mica separates statements with newlines, not semicolons.",
+        "E0105" => "Magilingua separates statements with newlines, not semicolons.",
         "E0201" => "The parser found a token it did not expect at this position.",
         "E0202" => "The parser expected a specific token (a name, type, delimiter, or keyword).",
         "E0203" => "An expression was expected but the token stream ended or a delimiter appeared.",
@@ -194,9 +194,9 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0501" => "A `requires` precondition was false at runtime.",
         "E0502" => "An `ensures` postcondition was false at runtime.",
         "E0503" => "An assertion failed.",
-        "E0601" => "Integer arithmetic overflowed. Mica never silently wraps.",
+        "E0601" => "Integer arithmetic overflowed. Magilingua never silently wraps.",
         "E0602" => "Division or remainder by zero.",
-        "E0603" => "List index out of bounds. Mica does not support negative indexing.",
+        "E0603" => "List index out of bounds. Magilingua does not support negative indexing.",
         "E0604" => "A map key was missing during indexing. Use `get` for an Option.",
         "E0605" => "The program called `panic`.",
         "E0606" => "Internal runtime type mismatch. This is a compiler bug.",

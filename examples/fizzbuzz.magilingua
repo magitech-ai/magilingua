@@ -1,4 +1,4 @@
-## FizzBuzz for 1..16. Mica has no tuples: branch on a computed label.
+## FizzBuzz for 1..16. Magilingua has no tuples: branch on a computed label.
 fn label(n: Int) -> Str {
     if n % 15 == 0 {
         "FizzBuzz"

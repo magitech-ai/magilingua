@@ -1,4 +1,4 @@
-//! The Mica tree-walking interpreter: deterministic, budgeted, and sandboxed.
+//! The Magilingua tree-walking interpreter: deterministic, budgeted, and sandboxed.
 //!
 //! Safety properties enforced here, not merely checked statically:
 //! - checked i64 arithmetic (traps E0601/E0602, never wraps),
@@ -383,7 +383,7 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
                 code: "E0308".to_string(),
                 message: "`main` is not defined".to_string(),
                 span: None,
-                help: Some("Add `fn main() { ... }` or use `mica test`.".to_string()),
+                help: Some("Add `fn main() { ... }` or use `magilingua test`.".to_string()),
                 flow: None,
             }),
         };
@@ -1819,7 +1819,7 @@ fn map_key(value: &Value, span: Span) -> Result<MapKey, Trap> {
 
 fn overflow_trap(span: Span) -> Trap {
     Trap::new("E0601", "integer overflow", span)
-        .help("Mica never wraps silently; restructure the computation or use Float.")
+        .help("Magilingua never wraps silently; restructure the computation or use Float.")
 }
 
 fn div_zero_trap(span: Span) -> Trap {

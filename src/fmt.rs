@@ -1,4 +1,4 @@
-//! The canonical Mica formatter. Deterministic, total over the AST, and
+//! The canonical Magilingua formatter. Deterministic, total over the AST, and
 //! idempotent by construction: `format(format(x)) == format(x)`.
 //!
 //! Comments are preserved. A comment on its own line stays on its own line
