@@ -60,7 +60,7 @@ fn catalogue_is_the_only_home_for_code_literals() {
     collect_rs_files(&root, &mut files);
     let mut emission_text = String::new();
     for path in &files {
-        if path.file_name().is_some_and(|n| n == "diag.rs") {
+        if path == &root.join("diag.rs") {
             continue;
         }
         let text = std::fs::read_to_string(path).unwrap();
