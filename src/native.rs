@@ -27,8 +27,13 @@
 //! string-literal patterns via synthetic bindings + guards),
 //! `print`/`str`/
 //! `len`/`type_of`/`float`/`int`/`push`/`pop`/`range`/`get`/
-//! `has`/`set`/`keys`/`split`/`join`/`assert`/`assert_eq`
-//! builtins, string interpolation, contracts, and `?`
+//! `has`/`set`/`keys`/`split`/`join`/`assert`/`assert_eq`/
+//! `read_file`/`write_file`/`trim`/`contains`/`starts_with`/
+//! `ends_with`/`chars`/`parse_int`/`parse_float`/`abs`/
+//! `min`/`max`/`panic`/`clock_ms`/`rand_int` builtins (fs via
+//! a generated port of the tree walker's dirfd-anchored
+//! sandbox; the full builtin surface),
+//! string interpolation, contracts, and `?`
 //! propagation following the checker's Err-side compatibility
 //! (escape values are rebuilt at the enclosing function's
 //! return type, so Ok payloads may convert; body escapes are
@@ -54,8 +59,8 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0606,
-    E0611, E0701, E0702, E0704, E0705,
+    E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0605,
+    E0606, E0611, E0701, E0702, E0703, E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
@@ -1062,6 +1067,11 @@ struct State {
     alloc_bytes: u64,
     max_alloc_bytes: u64,
     allow_io: bool,
+    allow_fs: bool,
+    allow_time: bool,
+    allow_rand: bool,
+    rng_state: u64,
+    fs_root: String,
     out: BufWriter<std::io::Stdout>,
 "#;
 
@@ -1135,6 +1145,252 @@ fn mgh_gate_io(st: &mut State, start: usize, end: usize) -> R<()> {
         return Err(MgTrap::coded(__MG_E0401__, "effect `io` is denied by the run policy", start, end, Some("Re-run with `--allow io` only if this program should be trusted with it.".to_string())));
     }
     Ok(())
+}
+fn mgh_gate_time(st: &mut State, start: usize, end: usize) -> R<()> {
+    if !st.allow_time {
+        return Err(MgTrap::coded(__MG_E0401__, "effect `time` is denied by the run policy", start, end, Some("Re-run with `--allow time` only if this program should be trusted with it.".to_string())));
+    }
+    Ok(())
+}
+fn mgh_gate_rand(st: &mut State, start: usize, end: usize) -> R<()> {
+    if !st.allow_rand {
+        return Err(MgTrap::coded(__MG_E0401__, "effect `rand` is denied by the run policy", start, end, Some("Re-run with `--allow rand` only if this program should be trusted with it.".to_string())));
+    }
+    Ok(())
+}
+fn mgh_next_rand(st: &mut State) -> u64 {
+    let mut x = st.rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    st.rng_state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+fn mgh_gate_fs(st: &mut State, start: usize, end: usize) -> R<()> {
+    if !st.allow_fs {
+        return Err(MgTrap::coded(__MG_E0401__, "effect `fs` is denied by the run policy", start, end, Some("Re-run with `--allow fs` only if this program should be trusted with it.".to_string())));
+    }
+    Ok(())
+}
+enum MgFsErr { Escape(MgTrap), Io(std::io::Error) }
+#[cfg(target_os = "linux")]
+const MG_O_NOFOLLOW: i32 = 0o0400000;
+fn mgh_lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")).join(path)
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => { normalized.pop(); }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+#[cfg(target_os = "linux")]
+fn mgh_is_loop_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(40)
+}
+fn mgh_escape_trap(root: &std::path::Path, raw: &str, start: usize, end: usize) -> MgTrap {
+    MgTrap::coded(__MG_E0703__, format!("path `{raw}` escapes the filesystem root"), start, end, Some(format!("All filesystem access is confined to {}.", root.display())))
+}
+fn mgh_open_under_root(root: &std::path::Path, raw: &str, start: usize, end: usize, write: bool) -> Result<std::fs::File, MgFsErr> {
+    #[cfg(target_os = "linux")]
+    {
+        mgh_open_under_root_linux(root, raw, start, end, write)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let resolved = mgh_resolve_fs_path(root, raw, start, end).map_err(MgFsErr::Escape)?;
+        if write {
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent).map_err(MgFsErr::Io)?;
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        if write {
+            opts.write(true).create(true).truncate(true);
+        } else {
+            opts.read(true);
+        }
+        opts.open(&resolved).map_err(MgFsErr::Io)
+    }
+}
+#[cfg(target_os = "linux")]
+fn mgh_open_under_root_linux(root: &std::path::Path, raw: &str, start: usize, end: usize, write: bool) -> Result<std::fs::File, MgFsErr> {
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let root_lexical = mgh_lexical_normalize(root);
+    let candidate = std::path::Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root_lexical.join(candidate)
+    };
+    let normalized = mgh_lexical_normalize(&joined);
+    let relative = match normalized.strip_prefix(&root_lexical) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => return Err(MgFsErr::Escape(mgh_escape_trap(root, raw, start, end))),
+    };
+    let parts: Vec<OsString> = relative.components().map(|c| c.as_os_str().to_os_string()).collect();
+    if parts.is_empty() {
+        return Err(MgFsErr::Io(io::Error::from_raw_os_error(21)));
+    }
+    let root_canonical = root.canonicalize().map_err(MgFsErr::Io)?;
+    let mut dir = std::fs::File::open(&root_canonical).map_err(MgFsErr::Io)?;
+    if !dir.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(MgFsErr::Io(io::Error::from_raw_os_error(20)));
+    }
+    let anchored = |dir_fd: i32, part: &std::ffi::OsStr| {
+        let mut p = std::path::PathBuf::from(format!("/proc/self/fd/{dir_fd}"));
+        p.push(part);
+        p
+    };
+    for (index, part) in parts.iter().enumerate() {
+        let is_last = index + 1 == parts.len();
+        let path = anchored(dir.as_raw_fd(), part);
+        if is_last {
+            let mut opts = std::fs::OpenOptions::new();
+            if write {
+                opts.write(true).create(true).truncate(true);
+            } else {
+                opts.read(true);
+            }
+            opts.custom_flags(MG_O_NOFOLLOW);
+            return opts.open(&path).map_err(|e| {
+                if mgh_is_loop_error(&e) {
+                    MgFsErr::Escape(mgh_escape_trap(root, raw, start, end))
+                } else {
+                    MgFsErr::Io(e)
+                }
+            });
+        }
+        let mut dir_opts = std::fs::OpenOptions::new();
+        dir_opts.read(true).custom_flags(MG_O_NOFOLLOW);
+        match dir_opts.open(&path) {
+            Ok(opened) => {
+                if !opened.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                    return Err(MgFsErr::Io(io::Error::from_raw_os_error(20)));
+                }
+                dir = opened;
+            }
+            Err(e) if mgh_is_loop_error(&e) => {
+                return Err(MgFsErr::Escape(mgh_escape_trap(root, raw, start, end)));
+            }
+            Err(e) if write && e.kind() == io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&path) {
+                    Ok(()) => match dir_opts.open(&path) {
+                        Ok(opened) => dir = opened,
+                        Err(e2) if mgh_is_loop_error(&e2) => {
+                            return Err(MgFsErr::Escape(mgh_escape_trap(root, raw, start, end)));
+                        }
+                        Err(e2) => return Err(MgFsErr::Io(e2)),
+                    },
+                    Err(create_err) => match dir_opts.open(&path) {
+                        Ok(opened) => {
+                            if !opened.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                                return Err(MgFsErr::Io(io::Error::from_raw_os_error(20)));
+                            }
+                            dir = opened;
+                        }
+                        Err(e2) if mgh_is_loop_error(&e2) => {
+                            return Err(MgFsErr::Escape(mgh_escape_trap(root, raw, start, end)));
+                        }
+                        Err(_) => return Err(MgFsErr::Io(create_err)),
+                    },
+                }
+            }
+            Err(e) => return Err(MgFsErr::Io(e)),
+        }
+    }
+    unreachable!("parts is non-empty, so the loop always returns")
+}
+#[cfg(not(target_os = "linux"))]
+fn mgh_resolve_fs_path(root: &std::path::Path, raw: &str, start: usize, end: usize) -> Result<std::path::PathBuf, MgTrap> {
+    let candidate = std::path::Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let normalized = mgh_lexical_normalize(&joined);
+    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let (check_against, resolved) = if normalized.exists() {
+        (normalized.canonicalize().unwrap_or_else(|_| normalized.clone()), true)
+    } else {
+        match normalized.parent() {
+            Some(parent) if parent.exists() => (
+                parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()),
+                true,
+            ),
+            _ => (normalized.clone(), false),
+        }
+    };
+    let under_root = if resolved {
+        check_against.starts_with(&root_canonical)
+    } else {
+        check_against.starts_with(&root_canonical) || normalized.starts_with(root)
+    };
+    if !under_root {
+        return Err(mgh_escape_trap(root, raw, start, end));
+    }
+    Ok(normalized)
+}
+fn mgh_read_file(st: &mut State, path: &str, start: usize, end: usize) -> R<Result<String, String>> {
+    use std::io::Read as _;
+    let root = std::path::PathBuf::from(&st.fs_root);
+    match mgh_open_under_root(&root, path, start, end, false) {
+        Ok(mut f) => {
+            let mut out = String::new();
+            match f.read_to_string(&mut out) {
+                Ok(_) => {
+                    mgh_charge(st, 16 + (16 + out.len() as u64), start, end)?;
+                    Ok(Ok(out))
+                }
+                Err(ioe) => {
+                    let m = format!("{ioe}");
+                    mgh_charge(st, 16 + (16 + m.len() as u64), start, end)?;
+                    Ok(Err(m))
+                }
+            }
+        }
+        Err(MgFsErr::Escape(t)) => Err(t),
+        Err(MgFsErr::Io(ioe)) => {
+            let m = format!("{ioe}");
+            mgh_charge(st, 16 + (16 + m.len() as u64), start, end)?;
+            Ok(Err(m))
+        }
+    }
+}
+fn mgh_write_file(st: &mut State, path: &str, contents: &str, start: usize, end: usize) -> R<Result<(), String>> {
+    use std::io::Write as _;
+    let root = std::path::PathBuf::from(&st.fs_root);
+    match mgh_open_under_root(&root, path, start, end, true) {
+        Ok(mut f) => match f.write_all(contents.as_bytes()) {
+            Ok(_) => {
+                mgh_charge(st, 16 + 16, start, end)?;
+                Ok(Ok(()))
+            }
+            Err(ioe) => {
+                let m = format!("{ioe}");
+                mgh_charge(st, 16 + (16 + m.len() as u64), start, end)?;
+                Ok(Err(m))
+            }
+        },
+        Err(MgFsErr::Escape(t)) => Err(t),
+        Err(MgFsErr::Io(ioe)) => {
+            let m = format!("{ioe}");
+            mgh_charge(st, 16 + (16 + m.len() as u64), start, end)?;
+            Ok(Err(m))
+        }
+    }
 }
 fn mgh_write(st: &mut State, s: &str) -> R<()> {
     let _ = writeln!(st.out, "{}", s);
@@ -2296,6 +2552,7 @@ impl<'a> Gen<'a> {
             .replace("__MG_E0702__", &format!("\"{E0702}\""))
             .replace("__MG_E0401__", &format!("\"{E0401}\""))
             .replace("__MG_E0704__", &format!("\"{E0704}\""))
+            .replace("__MG_E0703__", &format!("\"{E0703}\""))
             .replace("__MG_E0611__", &format!("\"{E0611}\""))
             .replace("__MG_E0601__", &format!("\"{E0601}\""));
         out.push_str(&prelude_tail);
@@ -2434,6 +2691,26 @@ impl<'a> Gen<'a> {
         out.push_str(&format!(
             "        allow_io: {},\n",
             policy.allowed_effects.contains(&Effect::Io)
+        ));
+        out.push_str(&format!(
+            "        allow_fs: {},\n",
+            policy.allowed_effects.contains(&Effect::Fs)
+        ));
+        out.push_str(&format!(
+            "        fs_root: {:?}.to_string(),\n",
+            policy.fs_root.display().to_string()
+        ));
+        out.push_str(&format!(
+            "        allow_time: {},\n",
+            policy.allowed_effects.contains(&Effect::Time)
+        ));
+        out.push_str(&format!(
+            "        allow_rand: {},\n",
+            policy.allowed_effects.contains(&Effect::Rand)
+        ));
+        out.push_str(&format!(
+            "        rng_state: {}u64,\n",
+            if policy.seed == 0 { 1 } else { policy.seed }
         ));
         out.push_str("        out: BufWriter::new(std::io::stdout()),\n");
         for name in &self.globals_order {
@@ -4894,6 +5171,275 @@ impl<'a> FnGen<'a> {
                     STy::List(Box::new(STy::Int)),
                 ))
             }
+            Builtin::ReadFile => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(
+                        self.unsupported("`read_file` of a non-string path", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_fs(st, {s}, {e})?; let {at} = {ae}; mgh_read_file(st, &{at}, {s}, {e})? }}"
+                    ),
+                    STy::Result(Box::new(STy::Str), Box::new(STy::Str)),
+                ))
+            }
+            Builtin::WriteFile => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`write_file` with this arity", span));
+                }
+                let (pe, pty) = self.gen_expr(&args[0].value, operand_ctx)?;
+                if pty != STy::Str {
+                    return Err(
+                        self.unsupported("`write_file` of a non-string path", args[0].value.span)
+                    );
+                }
+                let (ce, cty) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if cty != STy::Str {
+                    return Err(
+                        self.unsupported("`write_file` of non-string contents", args[1].value.span)
+                    );
+                }
+                let pt = self.fresh("p");
+                let ct = self.fresh("c");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_fs(st, {s}, {e})?; let {pt} = {pe}; let {ct} = {ce}; mgh_write_file(st, &{pt}, &{ct}, {s}, {e})? }}"
+                    ),
+                    STy::Result(Box::new(STy::Nil), Box::new(STy::Str)),
+                ))
+            }
+            Builtin::Trim => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(self.unsupported("`trim` of a non-string", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("s");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {ot} = {at}.trim().to_string(); mgh_charge(st, 16 + {ot}.len() as u64, {s}, {e})?; {ot} }}"
+                    ),
+                    STy::Str,
+                ))
+            }
+            Builtin::Contains | Builtin::StartsWith | Builtin::EndsWith => {
+                if args.len() != 2 {
+                    return Err(self.unsupported(
+                        &format!("builtin `{}` with this arity", builtin.name()),
+                        span,
+                    ));
+                }
+                let (ae, aty) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (be, bty) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if aty != STy::Str || bty != STy::Str {
+                    return Err(self
+                        .unsupported(&format!("`{}` on non-Str arguments", builtin.name()), span));
+                }
+                let meth = match builtin {
+                    Builtin::Contains => "contains",
+                    Builtin::StartsWith => "starts_with",
+                    _ => "ends_with",
+                };
+                let at = self.fresh("a");
+                let bt = self.fresh("b");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {bt} = {be}; let {rt} = {at}.{meth}(&{bt}); mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Bool,
+                ))
+            }
+            Builtin::Chars => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(self.unsupported("`chars` of a non-string", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let pt = self.fresh("p");
+                let charge = Self::elem_charge_expr(&STy::Str, &format!("{pt}.iter()"));
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {pt}: Vec<String> = {at}.chars().map(|c| c.to_string()).collect(); mgh_charge(st, 16 + 8 * {pt}.len() as u64 + ({charge}), {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({pt})) }}"
+                    ),
+                    STy::List(Box::new(STy::Str)),
+                ))
+            }
+            Builtin::ParseInt => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(self.unsupported("`parse_int` of a non-string", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {ot} = {at}.trim().parse::<i64>().ok(); mgh_charge(st, 16 + match &{ot} {{ Some(_) => 16, None => 0 }}, {s}, {e})?; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Int)),
+                ))
+            }
+            Builtin::ParseFloat => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(
+                        self.unsupported("`parse_float` of a non-string", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {ot} = {at}.trim().parse::<f64>().ok().filter(|v| v.is_finite()); mgh_charge(st, 16 + match &{ot} {{ Some(_) => 16, None => 0 }}, {s}, {e})?; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Float)),
+                ))
+            }
+            Builtin::Abs => {
+                let (ae, aty) = one_arg(self)?;
+                let at = self.fresh("a");
+                match aty {
+                    STy::Int => Ok((
+                        format!(
+                            "{{ let {at}: i64 = {ae}; match {at}.checked_abs() {{ Some(mg_v) => {{ mgh_charge(st, 16, {s}, {e})?; mg_v }}, None => return Err(MgTrap::coded({E0601:?}, \"integer overflow\", {s}, {e}, Some(\"Magilingua never wraps silently; restructure the computation or use Float.\".to_string()))) }} }}"
+                        ),
+                        STy::Int,
+                    )),
+                    STy::Float => Ok((
+                        format!(
+                            "{{ let {at}: f64 = {ae}; let mg_v = {at}.abs(); mgh_charge(st, 16, {s}, {e})?; mg_v }}"
+                        ),
+                        STy::Float,
+                    )),
+                    _ => Err(self.unsupported("`abs` of a non-numeric value", args[0].value.span)),
+                }
+            }
+            Builtin::Min | Builtin::Max => {
+                if args.len() != 2 {
+                    return Err(self.unsupported(
+                        &format!("builtin `{}` with this arity", builtin.name()),
+                        span,
+                    ));
+                }
+                let (ae, aty) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (be, bty) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if aty != bty {
+                    return Err(self
+                        .unsupported(&format!("`{}` of mismatched types", builtin.name()), span));
+                }
+                let at = self.fresh("a");
+                let bt = self.fresh("b");
+                let rt = self.fresh("r");
+                let is_min = builtin == Builtin::Min;
+                let (expr, charge) = match &aty {
+                    STy::Int => {
+                        let cond = if is_min {
+                            format!("{at} <= {bt}")
+                        } else {
+                            format!("{at} >= {bt}")
+                        };
+                        (
+                            format!(
+                                "{{ let {at} = {ae}; let {bt} = {be}; let {rt} = if {cond} {{ {at} }} else {{ {bt} }}; mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                            ),
+                            aty.clone(),
+                        )
+                    }
+                    STy::Float => {
+                        let other = if is_min { "Greater" } else { "Less" };
+                        let name = builtin.name();
+                        (
+                            format!(
+                                "{{ let {at} = {ae}; let {bt} = {be}; let {rt} = match {at}.partial_cmp(&{bt}) {{ None => return Err(MgTrap::coded({E0611:?}, \"`{name}` cannot compare its arguments\", {s}, {e}, None)), Some(mg_o) => if mg_o == std::cmp::Ordering::{other} {{ {bt} }} else {{ {at} }} }}; mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                            ),
+                            aty.clone(),
+                        )
+                    }
+                    STy::Str => {
+                        let cond = if is_min {
+                            format!("{at} <= {bt}")
+                        } else {
+                            format!("{at} >= {bt}")
+                        };
+                        (
+                            format!(
+                                "{{ let {at} = {ae}; let {bt} = {be}; let {rt} = if {cond} {{ {at} }} else {{ {bt} }}; mgh_charge(st, 16 + {rt}.len() as u64, {s}, {e})?; {rt} }}"
+                            ),
+                            aty.clone(),
+                        )
+                    }
+                    _ => {
+                        return Err(self.unsupported(
+                            &format!("`{}` of unsupported types (native subset)", builtin.name()),
+                            span,
+                        ));
+                    }
+                };
+                Ok((expr, charge))
+            }
+            Builtin::Panic => {
+                let (ae, aty) = one_arg(self)?;
+                let at = self.fresh("a");
+                let mt = self.fresh("m");
+                let rendered = match &aty {
+                    STy::Str => format!("{at}.clone()"),
+                    STy::Int => format!("mgh_str_int({at})"),
+                    STy::Float => format!("mgh_str_float({at})"),
+                    STy::Bool => format!("mgh_str_bool({at})"),
+                    STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
+                    STy::Option(inner) if **inner == STy::Never => {
+                        "\"Option.None\".to_string()".to_string()
+                    }
+                    _ => {
+                        let helper = self.g.str_helper_for(&aty).ok_or_else(|| {
+                            self.unsupported("this type (native subset)", args[0].value.span)
+                        })?;
+                        format!("{helper}(&{at})")
+                    }
+                };
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; let {at} = {ae}; let {mt} = {rendered}; return Err(MgTrap::coded({E0605:?}, {mt}, {s}, {e}, None)) }}"
+                    ),
+                    STy::Never,
+                ))
+            }
+            Builtin::ClockMs => {
+                if !args.is_empty() {
+                    return Err(self.unsupported("`clock_ms` with arguments", span));
+                }
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_time(st, {s}, {e})?; let {rt} = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0); mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Int,
+                ))
+            }
+            Builtin::RandInt => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`rand_int` with this arity", span));
+                }
+                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (he, ht) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if lt != STy::Int || ht != STy::Int {
+                    return Err(self.unsupported("`rand_int` with non-Int bounds", span));
+                }
+                let lot = self.fresh("lo");
+                let hit = self.fresh("hi");
+                let wt = self.fresh("w");
+                let ot = self.fresh("o");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_rand(st, {s}, {e})?; let {lot} = {le}; let {hit} = {he}; if {hit} <= {lot} {{ return Err(MgTrap::coded({E0611:?}, format!(\"\x60rand_int\x60 requires low < high, found [{{}}, {{}})\", {lot}, {hit}), {s}, {e}, None)); }} let {wt} = ({hit} as i128 - {lot} as i128) as u64; let {ot} = (mgh_next_rand(st) % {wt}) as i64; let {rt} = {lot} + {ot}; mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Int,
+                ))
+            }
             Builtin::Get => {
                 if args.len() != 2 {
                     return Err(self.unsupported("`get` with this arity", span));
@@ -5069,7 +5615,6 @@ impl<'a> FnGen<'a> {
                     STy::Str,
                 ))
             }
-            other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
         }
     }
 
