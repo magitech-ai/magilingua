@@ -329,7 +329,8 @@ fn nested_elem_ok_depth(ty: &STy, depth: usize) -> bool {
         // Maps nest anywhere scalar keys hold (values are
         // themselves nested_elem_ok types).
         STy::Map(k, v) => {
-            matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok_depth(v, depth + 1)
+            matches!(**k, STy::Int | STy::Bool | STy::Str | STy::Float)
+                && nested_elem_ok_depth(v, depth + 1)
         }
         STy::Record(fields) => fields
             .iter()

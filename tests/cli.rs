@@ -4855,6 +4855,28 @@ fn native_engine_float_map_keys() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(stdout(&output), "[]\n[]\n0\nMap\ntrue\n");
 
+    // Nested Float-keyed maps (predicate widening): sigs,
+    // list elements, enum payloads.
+    let file = dir.write(
+        "nested.magilingua",
+        concat!(
+            "enum E { M(Map<Float, Int>) }\n",
+            "fn nested(m: Map<Str, Map<Float, Int>>) -> Str { str(m) }\n",
+            "fn listed(xs: List<Map<Float, Int>>) -> Str { str(xs) }\n",
+            "fn main() {\n",
+            " print(nested([\"a\": [:]]))\n",
+            " print(listed([[:]]))\n",
+            " print(str(E.M([:])))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "[\"a\": []]\n[[]]\nE.M([])\n");
+
     for (tag, src) in [
         (
             "get",
