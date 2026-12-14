@@ -88,9 +88,14 @@ fn main() {
 
 ## Status
 
-`0.1.0` — a working interpreter with the full front end (lexer, parser,
-checker, formatter). Zero third-party dependencies: the toolchain that runs
-agent-generated code carries no supply chain of its own.
+`0.1.0` — three engines over one front end (lexer, parser, checker,
+formatter): the tree-walking interpreter (reference semantics), a
+bytecode VM (`--engine vm`), and a native AOT backend
+(`--engine native`, bounded subset, fail-closed E0705 outside it).
+Zero third-party dependencies: the toolchain that runs
+agent-generated code carries no supply chain of its own. (The
+native engine additionally requires `rustc` on PATH at run time to
+compile generated code; the library itself stays dependency-free.)
 
 ## Install
 
@@ -102,7 +107,7 @@ cargo build --release
 ```
 
 Requires Rust 1.100+ (edition 2024) to build; running `.magilingua` programs needs
-nothing else.
+nothing else (the native engine needs `rustc` on PATH at run time).
 
 ## Quickstart
 
@@ -188,10 +193,12 @@ Built-ins: `print`, `str`, `type_of`, `len`, `push`, `pop`, `get`, `set`,
 
 ## Performance (honest numbers)
 
-Interpreter only, release build, measured 2026-12-13: fib(25) ≈ 0.09 s;
-1e6-iteration checked loop ≈ 0.51 s (including materializing the range).
-See [bench/README.md](bench/README.md). Native speed is a roadmap item,
-not a claim.
+Release build, measured 2026-12-14 (medians): fib(25) ≈ 0.14 s on the
+tree walker, ≈ 0.12 s on the VM; a 1e6-iteration lazy-range loop ≈
+0.29 s / 0.22 s. The native backend's compiled binary runs these in
+milliseconds; one-shot native runs are dominated by its ~0.4 s
+`rustc` compile. See [bench/README.md](bench/README.md) for the
+methodology and caveats.
 
 ## Relationship to Animas
 

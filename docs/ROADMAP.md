@@ -325,9 +325,14 @@ ease. Nothing here is implied to exist today.
       compiled-binary execution is ~0.003 s (sum) / ~0.004 s
       (fib) vs VM 0.22 s / 0.08 s; one-shot totals include
       ~0.18 s of rustc time. Differential probes vs tree/VM
-      plus `native_engine_*` tests; expansion to floats/strings/
-      containers waits for named consumers (each needs its
-      runtime value model in generated code).
+      plus `native_engine_*` tests and a differential fuzz
+      harness (`differential_engines_agree`). The subset is
+      complete for the current grammar modulo the documented
+      boundaries above (recursive enums, container depth > 16,
+      variable-carried widening that would rebuild List/Map
+      containers at escaping sites, configured library hosts);
+      each expansion slice above landed with its own runtime
+      value model in generated code.
 
 ## Standing rules
 
