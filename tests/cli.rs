@@ -2240,16 +2240,16 @@ fn native_engine_ineligible_programs_fail_closed() {
     let dir = TempDir::new("native-ineligible");
     for (tag, src) in [
         (
-            "nested-list",
-            "fn main() {\n let xs = [[1]]\n print(str(xs))\n}\n",
+            "triple-nested-list",
+            "fn main() {\n let xs = [[[1]]]\n print(str(xs))\n}\n",
         ),
         (
-            "record-nested-list-field",
-            "type P = { xs: List<List<Int>> }\nfn main() {\n let p = P(xs: [[1]])\n print(str(p))\n}\n",
+            "record-deep-list-field",
+            "type P = { xs: List<List<List<Int>>> }\nfn main() {\n let p = P(xs: [[[1]]])\n print(str(p))\n}\n",
         ),
         (
-            "record-in-list",
-            "type P = { x: Int }\nfn main() {\n let xs = [P(x: 1)]\n print(str(xs))\n}\n",
+            "list-of-results",
+            "fn main() {\n let xs = [Ok(1)]\n print(str(xs))\n}\n",
         ),
         (
             "map-in-list",
@@ -2264,8 +2264,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn f() -> Result<List<Int>, Str> { Ok([1]) }\nfn main() { print(str(f())) }\n",
         ),
         (
-            "option-result-nested",
-            "fn main() { print(str(Some(Ok(1)))) }\n",
+            "option-result-sig",
+            "fn f() -> Option<Result<Int, Str>> { Some(Ok(1)) }\nfn main() { print(str(f())) }\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
@@ -4179,6 +4179,183 @@ fn native_engine_record_container_charge_boundary() {
             );
             assert!(
                 stdout(&output).contains("200 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_list_containers_basics() {
+    // Lists of lists/records/enums/options: display via
+    // on-demand helpers, recursive type_of labels, pop/index/
+    // for/mutation through shared inner containers.
+    let dir = TempDir::new("native-list-containers");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { x: Int, xs: List<Str> }\n",
+            "type RS = { s: Str, n: Int }\n",
+            "type RM = { m: Map<Str, Str>, n: Int }\n",
+            "enum E { A(Int), B }\n",
+            "fn main() {\n",
+            " let mut xs = [[1, 2], [], [3]]\n",
+            " print(str(xs))\n",
+            " print(type_of(xs))\n",
+            " print(str(pop(xs)))\n",
+            " let mut inner = xs[0]\n",
+            " push(inner, 99)\n",
+            " print(str(xs))\n",
+            " let ps = [P(x: 1, xs: [\"a\"]), P(x: 2, xs: [])]\n",
+            " print(str(ps))\n",
+            " print(type_of(ps))\n",
+            " print(str(ps[0].xs))\n",
+            " for p in ps { print(str(p.x)) }\n",
+            " let es = [E.A(1), E.B]\n",
+            " print(str(es))\n",
+            " let os = [Some(1), None]\n",
+            " print(str(os))\n",
+            " print(type_of(os))\n",
+            " let mut rs = [P(x: 9, xs: [\"z\"])]\n",
+            " print(str(pop(rs)))\n",
+            " let z = [[]]\n",
+            " print(str(z))\n",
+            " let mut rss = [RS(s: \"hello\", n: 1)]\n",
+            " print(str(pop(rss)))\n",
+            " print(str([RS(s: \"a\", n: 2)] + [RS(s: \"b\", n: 3)]))\n",
+            " let mut rms = [RM(m: [\"a\": \"hello\"], n: 1)]\n",
+            " print(str(pop(rms)))\n",
+            " print(str([RM(m: [\"a\": \"x\"], n: 2)] + [RM(m: [:], n: 3)]))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[[1, 2], [], [3]]\nList<List<Int>>\nOption.Some([3])\n[[1, 2, 99], []]\n[{ x: 1, xs: [\"a\"] }, { x: 2, xs: [] }]\nList<Record>\n[\"a\"]\n1\n2\n[E.A(1), E.B]\n[Option.Some(1), Option.None]\nList<Option>\nOption.Some({ x: 9, xs: [\"z\"] })\n[[]]\nOption.Some({ n: 1, s: \"hello\" })\n[{ n: 2, s: \"a\" }, { n: 3, s: \"b\" }]\nOption.Some({ m: [\"a\": \"hello\"], n: 1 })\n[{ m: [\"a\": \"x\"], n: 2 }, { m: [], n: 3 }]\n"
+    );
+}
+
+#[test]
+fn native_engine_list_containers_nan_eq() {
+    // Zipwise list equality with per-element ptr_eq shortcuts:
+    // shared NaN inner lists/records self-equal, distinct
+    // copies do not (mirroring values_equal_at).
+    let dir = TempDir::new("native-list-containers-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { v: Float }\n",
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let inner = [nan]\n",
+            " let a = [inner]\n",
+            " let b = [inner]\n",
+            " print(str(a == b))\n",
+            " print(str([[nan]] == [[nan]]))\n",
+            " assert_eq(a, b)\n",
+            " let shared = P(v: nan)\n",
+            " print(str([shared] == [shared]))\n",
+            " print(str([P(v: nan)] == [P(v: nan)]))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nfalse\ntrue\nfalse\nok\n");
+}
+
+#[test]
+fn native_engine_list_container_concat_charge() {
+    // Concat charges charged_size of the combined list
+    // (recursive, shared children counted once): literals
+    // 56 + 48, concat 136, str 29, print 29 + 16 = 314.
+    let dir = TempDir::new("native-list-concat-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let a = [[1, 2]]\n let b = [[3]]\n let c = a + b\n print(str(c))\n}\n",
+    );
+    for (budget, ok) in [("313", false), ("314", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("314 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_list_containers_shared_enum_charge() {
+    // Enum payload dedup in charged_size: the header counts
+    // per occurrence but the shared Str payload counts once.
+    // e charge 26 + [e] 24 + concat (32 + 2*18 header + 21
+    // payload-once) 89 + str 29 + print 29+16 = 264 total.
+    let dir = TempDir::new("native-list-enum-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum E { S(Str) }\nfn main() {\n let e = E.S(\"hello\")\n let a = [e]\n let c = a + a\n print(str(c))\n}\n",
+    );
+    for (budget, ok) in [("263", false), ("264", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("264 bytes charged"),
                 "got: {}",
                 stdout(&output)
             );

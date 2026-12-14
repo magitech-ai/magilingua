@@ -218,7 +218,19 @@ ease. Nothing here is implied to exist today.
       `values_equal_at` (shared containers shortcut on
       `ptr_eq`). Ctor charges unchanged (`16+32*fields`).
       Containers *inside* containers (nested lists, records in
-      lists/maps, non-scalar enum payloads) remain E0705.
+      lists/maps, non-scalar enum payloads) remain E0705 at
+      this slice; lists of containers follow below.
+      List-containers slice (2026-12-14): list elements (and
+      `Option` inners) may be scalars, scalar lists/options,
+      records, or enums. Display helpers for container
+      elements are generated on demand per element type;
+      `pop`/`get`/concat charges use generated recursive
+      charged-size functions mirroring `charged_size`
+      (including `Rc`-identity dedup for shared children);
+      list equality is zipwise with per-element `ptr_eq`
+      shortcuts; `type_of` labels recurse on first elements.
+      Maps/results inside containers, triple-nested lists,
+      and non-scalar enum payloads remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
