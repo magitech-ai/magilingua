@@ -404,13 +404,14 @@ pub struct FieldType {
 
 /// Maximum tree depth accepted from a caller-built AST at the
 /// checker, formatter, and runtime entry points. Parser-produced
-/// programs are already bounded far tighter (parser depth 100,
-/// chain caps); this bound exists for host-constructed `Program`
-/// values whose depth no parser ever saw. 1024 sits above every
-/// parser-legal tree (worst case ≈ 800: nested guards plus a
-/// maximum-length operator chain at the bottom) and below the
-/// depth at which the recursive checker/formatter/runtime walks
-/// risk stack overflow on 2 MiB worker threads.
+/// programs are already bounded far tighter: nesting depth (100),
+/// binary chains (512), and postfix chains (100) are all tracked
+/// cumulatively across interpolation boundaries, so every
+/// parser-legal tree is far shallower than this bound. It exists
+/// for host-constructed `Program` values whose depth no parser
+/// ever saw, and sits below the depth at which the recursive
+/// checker/formatter/runtime walks risk stack overflow on 2 MiB
+/// worker threads in release builds.
 pub const MAX_AST_DEPTH: usize = 1024;
 
 enum DepthNode<'a> {
