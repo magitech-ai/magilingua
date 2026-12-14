@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use magilingua::diag::{diagnostics_json, explain};
 use magilingua::fmt::format_program;
 use magilingua::json::Json;
-use magilingua::runtime::{Policy, run_main, run_test};
+use magilingua::runtime::{Engine, Policy, run_main, run_test};
 use magilingua::{Loaded, describe_json, interface_hash, load, parse_effects, render_diagnostics};
 
 const VERSION: &str = "0.1.0";
@@ -38,6 +38,7 @@ run/test options:
   --max-depth <n>                       call-depth cap (default 256)
   --max-memory <bytes>                  cumulative allocation budget (default 268435456)
   --seed <n>                            deterministic rand seed
+  --engine tree|vm                    execution engine (default tree)
   --filter <text>                       test only names containing <text> (test)
 
 exit codes: 0 success, 1 diagnostics/trap/test failure, 2 usage/IO error
@@ -52,6 +53,7 @@ struct Options {
     max_depth: Option<usize>,
     max_memory: Option<u64>,
     seed: Option<u64>,
+    engine: Option<Engine>,
     filter: Option<String>,
     check_only: bool,
     write: bool,
@@ -141,6 +143,11 @@ fn parse_options(args: &[String], start: usize) -> Result<(PathBuf, Options), St
         } else if arg == "--seed" {
             i += 1;
             opts.seed = Some(parse_u64(args.get(i).ok_or("--seed needs a value")?)?);
+        } else if let Some(value) = inline_value("--engine") {
+            opts.engine = Some(parse_engine(&value)?);
+        } else if arg == "--engine" {
+            i += 1;
+            opts.engine = Some(parse_engine(args.get(i).ok_or("--engine needs a value")?)?);
         } else if let Some(value) = inline_value("--filter") {
             opts.filter = Some(value);
         } else if arg == "--filter" {
@@ -157,6 +164,16 @@ fn parse_options(args: &[String], start: usize) -> Result<(PathBuf, Options), St
     }
     let file = file.ok_or("missing <file.magilingua> argument")?;
     Ok((file, opts))
+}
+
+fn parse_engine(text: &str) -> Result<Engine, String> {
+    match text {
+        "tree" => Ok(Engine::Tree),
+        "vm" => Ok(Engine::Vm),
+        other => Err(format!(
+            "unknown engine `{other}` (expected `tree` or `vm`)"
+        )),
+    }
 }
 
 fn parse_u64(text: &str) -> Result<u64, String> {
@@ -214,6 +231,9 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
     }
     if let Some(seed) = opts.seed {
         policy.seed = seed;
+    }
+    if let Some(engine) = opts.engine {
+        policy.engine = engine;
     }
     Ok(policy)
 }

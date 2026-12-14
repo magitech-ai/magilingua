@@ -26,8 +26,21 @@ use crate::fs_sandbox::{FsOpenError, open_under_root};
 use crate::span::Span;
 use crate::types::{Checked, Effect};
 
+/// Execution engine selection. `Tree` is the reference interpreter
+/// (default); `Vm` is the bytecode VM with identical checker,
+/// policy, charges, and trap codes/messages (step-budget trap
+/// *points* may differ: the VM ticks per instruction, the tree
+/// walker per expression/statement evaluation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Engine {
+    #[default]
+    Tree,
+    Vm,
+}
+
 #[derive(Clone, Debug)]
 pub struct Policy {
+    pub engine: Engine,
     pub allowed_effects: BTreeSet<Effect>,
     pub fs_root: PathBuf,
     pub max_steps: u64,
@@ -39,6 +52,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Policy {
+            engine: Engine::Tree,
             allowed_effects: [Effect::Io].into_iter().collect(),
             fs_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             max_steps: 5_000_000,
@@ -70,7 +84,7 @@ impl From<Trap> for Control {
 
 /// Collapse a control outcome that has escaped its owner (a whole
 /// program or test run) into the trap reported to the host.
-fn control_into_trap(control: Control, span: Span) -> Trap {
+pub(crate) fn control_into_trap(control: Control, span: Span) -> Trap {
     match control {
         Control::Trap(trap) => trap,
         Control::Return(_) => Trap::new(E0608, "return escaped its function", span),
@@ -128,7 +142,7 @@ pub enum MapKey {
 }
 
 impl MapKey {
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         match self {
             MapKey::Bool(b) => b.to_string(),
             MapKey::Int(v) => v.to_string(),
@@ -327,7 +341,7 @@ const MAX_RENDER_NODES: usize = 10_000;
 /// containers are counted once per charge (shared structure is
 /// charged once, mirroring actual allocation); the model is
 /// cumulative across a run (see `Interpreter::charge`).
-fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
+pub(crate) fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
     // Iterative over owned clones (every container clone is an Rc
     // bump, so pushing children is cheap): deep values (100k+)
     // must not recurse here either — this runs on the charge path
@@ -392,7 +406,7 @@ fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
     total
 }
 
-fn teardown_owned_values(roots: Vec<Value>) {
+pub(crate) fn teardown_owned_values(roots: Vec<Value>) {
     // Each popped value has its contents replaced with empty
     // shells before it drops, so destructors never recurse: the
     // worklist carries children explicitly and every shell drops
@@ -577,7 +591,7 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
     }
 }
 
-fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
+pub(crate) fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
     values_equal_at(a, b, 0, span)
 }
 
@@ -620,6 +634,9 @@ pub(crate) struct Interpreter<'a> {
 }
 
 pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResult {
+    if policy.engine == Engine::Vm {
+        return crate::vm::run_main_vm(program, checked, policy);
+    }
     if let Some(span) = depth_excess_span(program) {
         return RunResult {
             output: String::new(),
@@ -663,6 +680,9 @@ pub fn run_test(
     policy: Policy,
     test_name: &str,
 ) -> RunResult {
+    if policy.engine == Engine::Vm {
+        return crate::vm::run_test_vm(program, checked, policy, test_name);
+    }
     if let Some(span) = depth_excess_span(program) {
         return RunResult {
             output: String::new(),
@@ -713,6 +733,67 @@ pub fn run_test(
         output,
         value,
         trap,
+    }
+}
+
+/// Shared step-budget tick (both engines): increments and traps
+/// E0701 past the limit. Single home for the message/shape.
+pub(crate) fn tick_step(steps: &mut u64, max_steps: u64, span: Span) -> Result<(), Trap> {
+    *steps += 1;
+    if *steps > max_steps {
+        return Err(Trap::new(
+            E0701,
+            format!("step budget exceeded ({max_steps} steps)"),
+            span,
+        )
+        .help(
+            "Run with a higher `--max-steps`, or restructure the loop so total work is bounded.",
+        ));
+    }
+    Ok(())
+}
+
+/// Shared allocation charge (both engines): saturating counter,
+/// E0704 trap past the limit. Single home for message/shape.
+pub(crate) fn charge_bytes(
+    alloc_bytes: &mut u64,
+    max_alloc_bytes: u64,
+    bytes: u64,
+    span: Span,
+) -> Result<(), Control> {
+    *alloc_bytes = alloc_bytes.saturating_add(bytes);
+    if *alloc_bytes > max_alloc_bytes {
+        return Err(Control::Trap(
+            Trap::new(
+                E0704,
+                format!(
+                    "allocation budget exceeded ({alloc_bytes} bytes charged, limit {max_alloc_bytes})"
+                ),
+                span,
+            )
+            .help("Raise --max-memory or reduce string/container allocation."),
+        ));
+    }
+    Ok(())
+}
+
+/// Shared effect gate (both engines).
+pub(crate) fn check_effect(
+    allowed: &BTreeSet<Effect>,
+    effect: Effect,
+    span: Span,
+) -> Result<(), Trap> {
+    if allowed.contains(&effect) {
+        Ok(())
+    } else {
+        Err(Trap::new(
+            E0401,
+            format!("effect `{effect}` is denied by the run policy"),
+            span,
+        )
+        .help(format!(
+            "Re-run with `--allow {effect}` only if this program should be trusted with it."
+        )))
     }
 }
 
@@ -771,7 +852,7 @@ impl BuiltinHost for Interpreter<'_> {
     }
 }
 
-fn execute_builtin<H: BuiltinHost>(
+pub(crate) fn execute_builtin<H: BuiltinHost>(
     host: &mut H,
     builtin: Builtin,
     args: &[Value],
@@ -1102,19 +1183,7 @@ impl<'a> Interpreter<'a> {
     }
 
     fn tick(&mut self, span: Span) -> Result<(), Trap> {
-        self.steps += 1;
-        if self.steps > self.policy.max_steps {
-            return Err(Trap::new(
-                E0701,
-                format!(
-                    "step budget exceeded ({} steps)",
-                    self.policy.max_steps
-                ),
-                span,
-            )
-            .help("Run with a higher `--max-steps`, or restructure the loop so total work is bounded."));
-        }
-        Ok(())
+        tick_step(&mut self.steps, self.policy.max_steps, span)
     }
 
     /// Charge `bytes` against the cumulative allocation budget,
@@ -1137,21 +1206,12 @@ impl<'a> Interpreter<'a> {
     }
 
     fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control> {
-        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
-        if self.alloc_bytes > self.policy.max_alloc_bytes {
-            return Err(Control::Trap(
-                Trap::new(
-                    E0704,
-                    format!(
-                        "allocation budget exceeded ({} bytes charged, limit {})",
-                        self.alloc_bytes, self.policy.max_alloc_bytes
-                    ),
-                    span,
-                )
-                .help("Raise --max-memory or reduce string/container allocation."),
-            ));
-        }
-        Ok(())
+        charge_bytes(
+            &mut self.alloc_bytes,
+            self.policy.max_alloc_bytes,
+            bytes,
+            span,
+        )
     }
 
     fn charge_for(&mut self, value: &Value, span: Span) -> Result<(), Control> {
@@ -1171,18 +1231,7 @@ impl<'a> Interpreter<'a> {
     }
 
     fn require_effect(&self, effect: Effect, span: Span) -> Result<(), Trap> {
-        if self.policy.allowed_effects.contains(&effect) {
-            Ok(())
-        } else {
-            Err(Trap::new(
-                E0401,
-                format!("effect `{effect}` is denied by the run policy"),
-                span,
-            )
-            .help(format!(
-                "Re-run with `--allow {effect}` only if this program should be trusted with it."
-            )))
-        }
+        check_effect(&self.policy.allowed_effects, effect, span)
     }
 
     // --------------------------------------------------------------- scoping
@@ -2142,7 +2191,7 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-fn pop_value(items: &Rc<RefCell<Vec<Value>>>) -> Value {
+pub(crate) fn pop_value(items: &Rc<RefCell<Vec<Value>>>) -> Value {
     match items.borrow_mut().pop() {
         Some(value) => Value::Option(Some(Box::new(value))),
         None => Value::Option(None),
@@ -2173,7 +2222,7 @@ fn str_predicate(
     }
 }
 
-fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+pub(crate) fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
@@ -2182,7 +2231,7 @@ fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     }
 }
 
-fn map_key(value: &Value, span: Span) -> Result<MapKey, Trap> {
+pub(crate) fn map_key(value: &Value, span: Span) -> Result<MapKey, Trap> {
     match value {
         Value::Bool(b) => Ok(MapKey::Bool(*b)),
         Value::Int(v) => Ok(MapKey::Int(*v)),
@@ -2195,16 +2244,16 @@ fn map_key(value: &Value, span: Span) -> Result<MapKey, Trap> {
     }
 }
 
-fn overflow_trap(span: Span) -> Trap {
+pub(crate) fn overflow_trap(span: Span) -> Trap {
     Trap::new(E0601, "integer overflow", span)
         .help("Magilingua never wraps silently; restructure the computation or use Float.")
 }
 
-fn div_zero_trap(span: Span) -> Trap {
+pub(crate) fn div_zero_trap(span: Span) -> Trap {
     Trap::new(E0602, "division by zero", span)
 }
 
-fn binop_type_trap(op: BinOp, left: &Value, right: &Value, span: Span) -> Trap {
+pub(crate) fn binop_type_trap(op: BinOp, left: &Value, right: &Value, span: Span) -> Trap {
     Trap::new(
         E0611,
         format!(
@@ -2217,7 +2266,7 @@ fn binop_type_trap(op: BinOp, left: &Value, right: &Value, span: Span) -> Trap {
     )
 }
 
-fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
+pub(crate) fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
     Trap::new(
         E0611,
         format!("`{name}` cannot be applied to a {}", value.type_name()),

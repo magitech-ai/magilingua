@@ -1181,6 +1181,190 @@ fn deep_temporary_discards_teardown_completes() {
 }
 
 #[test]
+fn vm_engine_matches_tree_on_broad_program() {
+    // The bytecode VM (--engine vm) must produce identical output
+    // to the tree walker on a program exercising loops, match with
+    // guards, `?`, contracts, enums, and records.
+    let dir = TempDir::new("vm-broad");
+    let src = concat!(
+        "enum Shape { Circle(Int), Rect(Int, Int) }\n",
+        "type Point = { x: Int, y: Int }\n",
+        "fn area(s: Shape) -> Int {\n",
+        "    match s {\n",
+        "        Shape.Circle(r) => r * r,\n",
+        "        Shape.Rect(w, h) => w * h,\n",
+        "    }\n",
+        "}\n",
+        "fn half(x: Int) -> Result<Int, Str>\n",
+        "    requires x >= 0\n",
+        "{\n",
+        "    if x % 2 == 0 { Ok(x / 2) } else { Err(\"odd\") }\n",
+        "}\n",
+        "fn run_it() -> Result<Int, Str> {\n",
+        "    let p = Point(x: 3, y: 4)\n",
+        "    let mut total = p.x + p.y\n",
+        "    for i in range(0, 4) {\n",
+        "        total = total + half(i * 2)?\n",
+        "    }\n",
+        "    Ok(total + area(Shape.Circle(2)))\n",
+        "}\n",
+        "fn main() {\n",
+        "    match run_it() {\n",
+        "        Result.Ok(v) => print(str(v)),\n",
+        "        Result.Err(e) => print(f\"err {e}\"),\n",
+        "    }\n",
+        "}\n",
+    );
+    let file = dir.write("prog.magilingua", src);
+    let tree = run(&["run", file.to_str().unwrap()], dir.path());
+    let vm = run(
+        &["run", file.to_str().unwrap(), "--engine", "vm"],
+        dir.path(),
+    );
+    assert!(tree.status.success(), "tree: {}", stdout(&tree));
+    assert!(vm.status.success(), "vm: {}", stdout(&vm));
+    assert_eq!(stdout(&vm), "17\n");
+    assert_eq!(stdout(&vm), stdout(&tree));
+}
+
+#[test]
+fn vm_engine_lazy_range_skips_materialization() {
+    let dir = TempDir::new("vm-lazy");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut total = 0\n for i in range(0, 100000) {\n  total = total + i\n }\n print(str(total))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "vm",
+            "--max-memory",
+            "1000",
+            "--max-steps",
+            "100000000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "4999950000\n");
+}
+
+#[test]
+fn vm_engine_allocation_charges_match_tree() {
+    // The materializing range() builtin charges identically under
+    // both engines: same trap code, message (incl. charged bytes),
+    // and span in JSON mode.
+    let dir = TempDir::new("vm-alloc");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n print(str(len(range(0, 1000000))))\n}\n",
+    );
+    let tree = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "1000",
+        ],
+        dir.path(),
+    );
+    let vm = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "vm",
+            "--json",
+            "--max-memory",
+            "1000",
+        ],
+        dir.path(),
+    );
+    assert!(!tree.status.success());
+    assert!(!vm.status.success());
+    assert_eq!(stdout(&vm), stdout(&tree));
+    assert!(stdout(&vm).contains("E0704"), "got: {}", stdout(&vm));
+}
+
+#[test]
+fn vm_engine_step_and_depth_budgets_trap() {
+    let dir = TempDir::new("vm-budgets");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn dive(n: Int) -> Int { dive(n + 1) }\nfn main() { print(str(dive(0))) }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "vm",
+            "--max-depth",
+            "10",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0702"),
+        "got: {}",
+        stdout(&output)
+    );
+
+    let file2 = dir.write(
+        "loop.magilingua",
+        "fn main() {\n let mut i = 0\n while true { i = i + 1 }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file2.to_str().unwrap(),
+            "--engine",
+            "vm",
+            "--max-steps",
+            "1000",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0701"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn vm_engine_test_subcommand() {
+    let dir = TempDir::new("vm-test");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn add(a: Int, b: Int) -> Int { a + b }\ntest \"adds\" {\n assert_eq(add(2, 3), 5)\n}\n",
+    );
+    let output = run(
+        &["test", file.to_str().unwrap(), "--engine", "vm"],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout(&output).contains("adds"), "got: {}", stdout(&output));
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
