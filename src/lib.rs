@@ -85,11 +85,9 @@ pub fn render_diagnostics(loaded: &Loaded) -> String {
     out
 }
 
-/// The semantic interface of a checked program, as JSON. This is the
-/// contract an agent programs against: names, types, declared and inferred
-/// effects, tests, and a stable `interface_hash` that changes iff the
-/// interface changes (comment/whitespace edits do not affect it).
-pub fn describe_json(checked: &Checked) -> json::Json {
+/// The semantic interface of a checked program without its hash:
+/// names, types, declared and inferred effects, tests.
+fn interface_without_hash(checked: &Checked) -> json::Json {
     let mut functions = Vec::new();
     for (name, sig) in &checked.functions {
         let params: Vec<json::Json> = sig
@@ -218,8 +216,27 @@ pub fn describe_json(checked: &Checked) -> json::Json {
             ),
         ),
     ]);
-    let hash = format!("{:016x}", json::fnv1a64(interface.render().as_bytes()));
-    let mut fields = match interface {
+    interface
+}
+
+/// The interface hash: FNV-1a over the canonical interface JSON
+/// *without* the hash field, so its value does not depend on which
+/// renderer presents it. This is the only place the hash is computed;
+/// every renderer consumes [`interface_hash`].
+pub fn interface_hash(checked: &Checked) -> String {
+    format!(
+        "{:016x}",
+        json::fnv1a64(interface_without_hash(checked).render().as_bytes())
+    )
+}
+
+/// The semantic interface of a checked program, as JSON — the contract
+/// an agent programs against: names, types, declared and inferred
+/// effects, tests, and the stable [`interface_hash`] that changes iff
+/// the interface changes (comment/whitespace edits do not affect it).
+pub fn describe_json(checked: &Checked) -> json::Json {
+    let hash = interface_hash(checked);
+    let mut fields = match interface_without_hash(checked) {
         json::Json::Obj(fields) => fields,
         _ => unreachable!(),
     };
