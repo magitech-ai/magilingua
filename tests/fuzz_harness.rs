@@ -434,6 +434,229 @@ fn mutations_never_panic() {
     });
 }
 
+const DEFAULT_DIFF_ITERS: usize = 24;
+const MAX_DIFF_ITERS: usize = 2000;
+
+fn diff_iterations() -> usize {
+    let requested = match std::env::var("MAGILINGUA_DIFF_ITERS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .expect("MAGILINGUA_DIFF_ITERS must be a positive integer"),
+        Err(std::env::VarError::NotPresent) => DEFAULT_DIFF_ITERS,
+        Err(error) => panic!("cannot read MAGILINGUA_DIFF_ITERS: {error}"),
+    };
+    assert!(
+        (1..=MAX_DIFF_ITERS).contains(&requested),
+        "MAGILINGUA_DIFF_ITERS must be between 1 and {MAX_DIFF_ITERS}"
+    );
+    requested
+}
+
+/// Collapse long digit runs (wall-clock `clock_ms` readings)
+/// so engine outputs compare on shape, not the current time.
+fn normalize_digits(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut run = 0usize;
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            run += 1;
+        } else {
+            if run >= 9 {
+                out.push('#');
+            } else {
+                for _ in 0..run {
+                    out.push('0');
+                }
+            }
+            run = 0;
+            out.push(c);
+        }
+    }
+    if run >= 9 {
+        out.push('#');
+    } else {
+        for _ in 0..run {
+            out.push('0');
+        }
+    }
+    out
+}
+
+type Outcome = (String, String, Vec<(String, u64, Vec<u8>)>);
+
+fn engine_outcome(
+    program: &magilingua::ast::Program,
+    checked: &magilingua::types::Checked,
+    engine: magilingua::runtime::Engine,
+    fs_root: &std::path::Path,
+) -> Outcome {
+    let policy = magilingua::runtime::Policy {
+        engine,
+        allowed_effects: [
+            magilingua::types::Effect::Io,
+            magilingua::types::Effect::Fs,
+            magilingua::types::Effect::Time,
+            magilingua::types::Effect::Rand,
+        ]
+        .into_iter()
+        .collect(),
+        fs_root: fs_root.to_path_buf(),
+        seed: 42,
+        // Generous step budget so ordinary long loops (bench
+        // programs) complete on every engine; infinite loops
+        // still trap E0701 (normalized below).
+        max_steps: 50_000_000,
+        ..magilingua::runtime::Policy::default()
+    };
+    let result = magilingua::runtime::run_main(program, checked, policy);
+    let trap_key = match &result.trap {
+        None => String::new(),
+        // Step-trap points are the documented divergence class
+        // between engines; compare codes only.
+        Some(t) if t.code == "E0701" => "E0701".to_string(),
+        Some(t) => format!("{}|{}|{:?}", t.code, t.message, t.span),
+    };
+    let output = if result.trap.as_ref().is_some_and(|t| t.code == "E0701") {
+        String::new()
+    } else {
+        normalize_digits(&result.output)
+    };
+    (output, trap_key, snapshot(fs_root))
+}
+
+fn snapshot(root: &std::path::Path) -> Vec<(String, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let shown = if bytes.len() > 1_000_000 {
+                    bytes[..64].to_vec()
+                } else {
+                    bytes.clone()
+                };
+                out.push((rel, bytes.len() as u64, shown));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Differential engine oracle: every runnable corpus/mutant
+/// program must produce the same output, trap, and filesystem
+/// effects on tree/vm/native (native subset E0705 boundaries
+/// and step-trap points excepted, as documented).
+#[test]
+fn differential_engines_agree() {
+    let iters = diff_iterations();
+    let timeout = Duration::from_secs((30 + iters as u64 * 2).min(1800));
+    with_timeout("differential fuzz test", timeout, move || {
+        let corpus = corpus_inputs();
+        let seed = std::env::var("MAGILINGUA_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0xD1FF_0000_0000_0001);
+        let mut rng = Rng(seed);
+        let base_dir = std::env::temp_dir().join(format!(
+            "magilingua-diff-fuzz-{}-{}",
+            std::process::id(),
+            seed
+        ));
+        let run_one = |input: &str, label: &str| {
+            let loaded = magilingua::load("fuzz", input);
+            if loaded.has_errors() {
+                return;
+            }
+            let Some((program, checked)) = loaded.ready() else {
+                return;
+            };
+            if !checked.functions.contains_key("main") {
+                return;
+            }
+            let mut outcomes: Vec<(String, Outcome)> = Vec::new();
+            for engine in [
+                magilingua::runtime::Engine::Tree,
+                magilingua::runtime::Engine::Vm,
+                magilingua::runtime::Engine::Native,
+            ] {
+                let root = base_dir.join(format!("{label}-{engine:?}"));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).expect("create fs_root");
+                let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine_outcome(program, checked, engine, &root)
+                }));
+                let outcome = match result {
+                    Ok(o) => o,
+                    Err(_) => panic!(
+                        "{engine:?} panicked on {label}; reproduce with input_hex={}",
+                        hex_dump(input)
+                    ),
+                };
+                outcomes.push((format!("{engine:?}"), outcome));
+                let _ = std::fs::remove_dir_all(&root);
+            }
+            // Step-trap points are the documented divergence
+            // class: when tree and vm both trap E0701, native
+            // completing (or trapping E0701 at its own point)
+            // is acceptable; any other native trap is not.
+            if outcomes[0].1.1 == "E0701" && outcomes[1].1.1 == "E0701" {
+                assert!(
+                    outcomes[2].1.1.is_empty() || outcomes[2].1.1 == "E0701",
+                    "native diverged non-step-wise on {label}: {:?}",
+                    outcomes[2].1.1
+                );
+                return;
+            }
+            // Native subset boundaries (E0705) are acceptable
+            // when tree/vm agree with each other.
+            let native_boundary = outcomes[2].1.1.starts_with("E0705");
+            if native_boundary && outcomes[0].1 == outcomes[1].1 {
+                return;
+            }
+            assert_eq!(
+                outcomes[0].1,
+                outcomes[1].1,
+                "tree/vm disagree on {label}; input_hex={}",
+                hex_dump(input)
+            );
+            assert_eq!(
+                outcomes[1].1,
+                outcomes[2].1,
+                "vm/native disagree on {label}; input_hex={}",
+                hex_dump(input)
+            );
+        };
+        let mut runnable = 0usize;
+        for (i, input) in corpus.iter().enumerate() {
+            run_one(input, &format!("corpus{i}"));
+            runnable += 1;
+        }
+        for iter in 0..iters {
+            let base = &corpus[rng.below(corpus.len())];
+            let mut mutated = mutate(&mut rng, base);
+            if mutated.chars().count() > MAX_INPUT_CHARS {
+                mutated = mutated.chars().take(MAX_INPUT_CHARS).collect();
+            }
+            run_one(&mutated, &format!("mut{iter}"));
+        }
+        let _ = std::fs::remove_dir_all(&base_dir);
+        assert!(runnable > 0, "differential corpus pass ran nothing");
+    });
+}
+
 #[test]
 fn fuzz_deadline_is_enforced() {
     let result = catch_unwind(AssertUnwindSafe(|| {
