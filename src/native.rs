@@ -6,10 +6,11 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), lists of
-//! scalars/scalar-lists/records/enums/options (on-demand
-//! display and recursive charged-size helpers mirror the
-//! tree walker's `charged_size` incl. `Rc`-identity dedup),
-//! maps with scalar/container values, records with
+//! scalars/scalar-lists/records/enums/options/maps
+//! (on-demand display and recursive charged-size helpers
+//! mirror the tree walker's `charged_size` incl.
+//! `Rc`-identity dedup), maps with scalar/container values
+//! (nested maps included, scalar keys only), records with
 //! scalar/container fields,
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
@@ -230,6 +231,11 @@ fn helper_tag(ty: &STy) -> String {
     }
 }
 
+fn expr_is_empty_coll(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::List(items) if items.is_empty())
+        || matches!(&e.kind, ExprKind::MapLit(entries) if entries.is_empty())
+}
+
 /// Element/inner types admitted inside `List`/`Option`:
 /// scalars, scalar lists/options, records, enums. (Deeper
 /// nesting and maps/results inside containers arrive in
@@ -241,10 +247,23 @@ fn size_fn_name(ty: &STy) -> String {
 fn nested_elem_ok(ty: &STy) -> bool {
     match ty {
         STy::Int | STy::Float | STy::Bool | STy::Str => true,
-        STy::List(inner) => matches!(**inner, STy::Int | STy::Float | STy::Bool | STy::Str),
+        // List contents: scalars, records, enums, maps — but
+        // not lists of lists beyond depth 2 (an inner List is
+        // only admitted when it holds scalars). This bounds
+        // list nesting while letting containers hold lists of
+        // records/maps.
+        STy::List(inner) => match &**inner {
+            STy::Int | STy::Float | STy::Bool | STy::Str => true,
+            STy::Record(_) | STy::Enum(_) => true,
+            STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
+            _ => false,
+        },
         // Option wrappers recurse: pop results (Option<List>,
         // Option<Record>) are first-class contents.
         STy::Option(inner) => nested_elem_ok(inner),
+        // Maps nest anywhere scalar keys hold (values are
+        // themselves nested_elem_ok types).
+        STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
         STy::Record(_) | STy::Enum(_) => true,
         _ => false,
     }
@@ -2422,16 +2441,34 @@ impl<'a> FnGen<'a> {
                         .lookup(&path[0])
                         .or_else(|| self.g.globals_ty.get(&path[0]).cloned());
                 }
+                // Index targets: learn the indexed value type
+                // first (codegen only) so empty-collection
+                // values adopt it via expect; the emitted
+                // evaluation order is unchanged.
+                let index_pre: Option<(String, STy, String, STy)> = match &target.kind {
+                    ExprKind::Index(base, index) => {
+                        let (be, bt) = self.gen_expr(base, operand_ctx)?;
+                        let (ie, ity) = self.gen_expr(index, operand_ctx)?;
+                        Some((be, bt, ie, ity))
+                    }
+                    _ => None,
+                };
+                if let Some((_, bt, _, _)) = &index_pre {
+                    self.expect = match bt {
+                        STy::Map(_, v) => Some((**v).clone()),
+                        STy::List(e) => Some((**e).clone()),
+                        _ => None,
+                    };
+                }
                 let guided = self.gen_expr(value, operand_ctx);
                 self.expect = saved_expect;
                 let (e, ty) = guided?;
                 if let ExprKind::Index(base, index) = &target.kind {
-                    let (be, bt) = self.gen_expr(base, operand_ctx)?;
+                    let (be, bt, ie, ity) = index_pre.expect("pre-generated above");
                     if let STy::Map(kty, vty) = &bt {
                         if ty != **vty && ty != STy::Never {
                             return Err(self.unsupported("assignment of a mismatched type", *span));
                         }
-                        let (ie, ity) = self.gen_expr(index, operand_ctx)?;
                         if ity != **kty {
                             return Err(
                                 self.unsupported("map index of mismatched type", index.span)
@@ -2458,7 +2495,6 @@ impl<'a> FnGen<'a> {
                     if ty != elem && ty != STy::Never {
                         return Err(self.unsupported("assignment of a mismatched type", *span));
                     }
-                    let (ie, ity) = self.gen_expr(index, operand_ctx)?;
                     if ity != STy::Int {
                         return Err(self.unsupported("non-Int list index", index.span));
                     }
@@ -2760,6 +2796,9 @@ impl<'a> FnGen<'a> {
                 // e.g. `None` beside `Some(1)`).
                 let mut vt_unified: Option<STy> = None;
                 for (_, v_expr) in entries {
+                    if Self::is_empty_coll(v_expr) {
+                        continue;
+                    }
                     let (_, vty) = self.gen_expr(v_expr, operand_ctx)?;
                     if vty == STy::Never {
                         continue;
@@ -3214,9 +3253,33 @@ impl<'a> FnGen<'a> {
                 if cty != STy::Bool {
                     return Err(self.unsupported("non-Bool `if` condition", cond.span));
                 }
-                let (then_s, then_ty) = self.gen_block_value(then_block, ctx)?;
+                // Evidence pre-pass (codegen only): branch types
+                // from non-empty-tailed branches guide
+                // empty-collection tails in the real pass.
+                fn tail_empty(b: &Block) -> bool {
+                    b.stmts.is_empty() && b.tail.as_ref().is_some_and(|t| expr_is_empty_coll(t))
+                }
+                let mut evidence: Option<STy> = None;
+                if !tail_empty(then_block) {
+                    let (_, t) = self.gen_block_value(then_block, ctx)?;
+                    if t != STy::Never {
+                        evidence = Some(t);
+                    }
+                }
+                if let Some(eb) = else_block
+                    && !tail_empty(eb)
+                {
+                    let (_, t) = self.gen_block_value(eb, ctx)?;
+                    if t != STy::Never {
+                        evidence = match evidence {
+                            None => Some(t),
+                            Some(prev) => unify_ty(prev, t),
+                        };
+                    }
+                }
+                let (then_s, then_ty) = self.gen_branch_guided(then_block, ctx, &evidence)?;
                 let (else_s, else_ty) = match else_block {
-                    Some(block) => self.gen_block_value(block, ctx)?,
+                    Some(block) => self.gen_branch_guided(block, ctx, &evidence)?,
                     None => ("{ () }".to_string(), STy::Nil),
                 };
                 let ty = unify_ty(then_ty, else_ty).ok_or_else(|| {
@@ -4265,7 +4328,10 @@ impl<'a> FnGen<'a> {
                     STy::List(elem) => (**elem).clone(),
                     _ => return Err(self.unsupported("`push` on a non-List", args[0].value.span)),
                 };
-                let (ee, et) = self.gen_expr(&args[1].value, operand_ctx)?;
+                let saved = self.expect.replace(elem.clone());
+                let guided = self.gen_expr(&args[1].value, operand_ctx);
+                self.expect = saved;
+                let (ee, et) = guided?;
                 if et != elem && et != STy::Never {
                     return Err(
                         self.unsupported("`push` of a mismatched element type", args[1].value.span)
@@ -4391,7 +4457,10 @@ impl<'a> FnGen<'a> {
                         self.unsupported("`set` with a mismatched key type", args[1].value.span)
                     );
                 }
-                let (ve, vty2) = self.gen_expr(&args[2].value, operand_ctx)?;
+                let saved = self.expect.replace(vty.clone());
+                let guided = self.gen_expr(&args[2].value, operand_ctx);
+                self.expect = saved;
+                let (ve, vty2) = guided?;
                 if vty2 != vty && vty2 != STy::Never {
                     return Err(
                         self.unsupported("`set` with a mismatched value type", args[2].value.span)
@@ -4497,6 +4566,25 @@ impl<'a> FnGen<'a> {
     /// Rust expression computing the `type_of` label for a
     /// value at `place`, mirroring `value_type_label`
     /// (lists recurse on the first element).
+    /// Generate a block, guiding empty-collection tails by
+    /// the evidence type when present (see gen_if/gen_match).
+    fn gen_branch_guided(
+        &mut self,
+        block: &Block,
+        ctx: Ctx,
+        evidence: &Option<STy>,
+    ) -> Result<(String, STy), Trap> {
+        match evidence {
+            Some(ev) => {
+                let saved = self.expect.replace(ev.clone());
+                let r = self.gen_block_value(block, ctx);
+                self.expect = saved;
+                r
+            }
+            None => self.gen_block_value(block, ctx),
+        }
+    }
+
     fn type_label_expr(&mut self, ty: &STy, place: &str) -> String {
         match ty {
             STy::List(elem) => {
@@ -4552,6 +4640,40 @@ impl<'a> FnGen<'a> {
             STy::Enum(name) => format!("MgEnum_{name}"),
             other => other.rust(),
         };
+        // Evidence pre-pass (codegen only): types of
+        // non-empty arm bodies guide empty-collection bodies
+        // in the main pass.
+        let mut match_evidence: Option<STy> = None;
+        for arm in arms {
+            if expr_is_empty_coll(&arm.body) {
+                continue;
+            }
+            self.scopes.push(BTreeMap::new());
+            self.str_pat_guards.clear();
+            let pat_res = self.gen_pattern(&arm.pattern, sty.clone());
+            let body_res = match pat_res {
+                Ok(_) => {
+                    let _ = std::mem::take(&mut self.str_pat_guards);
+                    self.gen_expr(
+                        &arm.body,
+                        Ctx {
+                            stmt_pos: false,
+                            breakable: false,
+                            in_contract: ctx.in_contract,
+                        },
+                    )
+                }
+                Err(t) => Err(t),
+            };
+            self.scopes.pop();
+            let (_, bty) = body_res?;
+            if bty != STy::Never {
+                match_evidence = match match_evidence {
+                    None => Some(bty),
+                    Some(prev) => unify_ty(prev, bty),
+                };
+            }
+        }
         let mut result_ty: Option<STy> = None;
         let mut rust_arms = String::new();
         for arm in arms {
@@ -4591,14 +4713,24 @@ impl<'a> FnGen<'a> {
                 (false, None) => format!(" if {}", synth_guards.join(" && ")),
                 (false, Some(g)) => format!(" if {} && {g}", synth_guards.join(" && ")),
             };
-            let body = self.gen_expr(
-                &arm.body,
-                Ctx {
-                    stmt_pos: false,
-                    breakable: false,
-                    in_contract: ctx.in_contract,
-                },
-            );
+            let body_ctx = Ctx {
+                stmt_pos: false,
+                breakable: false,
+                in_contract: ctx.in_contract,
+            };
+            let body = if expr_is_empty_coll(&arm.body) {
+                match &match_evidence {
+                    Some(ev) => {
+                        let saved = self.expect.replace(ev.clone());
+                        let r = self.gen_expr(&arm.body, body_ctx);
+                        self.expect = saved;
+                        r
+                    }
+                    None => self.gen_expr(&arm.body, body_ctx),
+                }
+            } else {
+                self.gen_expr(&arm.body, body_ctx)
+            };
             let (body_s, body_ty) = match body {
                 Ok(v) => v,
                 Err(trap) => {
@@ -4803,6 +4935,12 @@ fn unify_ty(a: STy, b: STy) -> Option<STy> {
         (STy::Result(ok_a, err_a), STy::Result(ok_b, err_b)) => {
             match (unify_ty(*ok_a, *ok_b), unify_ty(*err_a, *err_b)) {
                 (Some(ok), Some(err)) => Some(STy::Result(Box::new(ok), Box::new(err))),
+                _ => None,
+            }
+        }
+        (STy::Map(k_a, v_a), STy::Map(k_b, v_b)) => {
+            match (unify_ty(*k_a, *k_b), unify_ty(*v_a, *v_b)) {
+                (Some(k), Some(v)) => Some(STy::Map(Box::new(k), Box::new(v))),
                 _ => None,
             }
         }
