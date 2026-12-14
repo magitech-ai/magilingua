@@ -6,7 +6,8 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), scalar-element lists,
-//! scalar maps, scalar-field records, scalar-payload enums
+//! scalar maps, records with scalar/container fields,
+//! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
 //! payload sharing), and scalar/`Never`-sided `Result`/`Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
@@ -71,7 +72,8 @@ enum STy {
     /// Shared ordered map (scalar keys/values), mirroring the
     /// tree walker's BTreeMap + MapKey (Bool < Int < Str).
     Map(Box<STy>, Box<STy>),
-    /// Record value: sorted scalar fields. Identity is the
+    /// Record value: sorted fields of any subset type.
+    /// Identity is the
     /// field shape (tree records are structural); the generated
     /// struct name derives from the shape (see record_name).
     Record(Vec<(String, STy)>),
@@ -271,15 +273,14 @@ fn subset_ty(ty: &Type) -> Option<STy> {
                 _ => None,
             }
         }
+        // Record fields may be any subset type (scalars,
+        // scalar lists/maps, nested records, enums): inner
+        // container element restrictions are enforced by the
+        // recursive subset_ty calls.
         Type::Record(fields) => {
             let mut out: Vec<(String, STy)> = Vec::new();
             for (name, fty) in fields {
-                match subset_ty(fty) {
-                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                        out.push((name.clone(), s));
-                    }
-                    _ => return None,
-                }
+                out.push((name.clone(), subset_ty(fty)?));
             }
             Some(STy::Record(out))
         }
@@ -345,12 +346,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
         TypeExpr::Record { fields, .. } => {
             let mut out: Vec<(String, STy)> = Vec::new();
             for field in fields {
-                match typeexpr_to_sty(&field.ty, checked) {
-                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                        out.push((field.name.clone(), s));
-                    }
-                    _ => return None,
-                }
+                out.push((field.name.clone(), typeexpr_to_sty(&field.ty, checked)?));
             }
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Some(STy::Record(out))
@@ -1083,8 +1079,11 @@ impl<'a> Gen<'a> {
     /// Register a record shape for struct emission (idempotent;
     /// hash-collision with a different shape is a hard error).
     fn register(&self, sty: &STy) -> Result<(), Trap> {
-        if let STy::Record(fields) = sty {
-            let name = record_name(fields);
+        let STy::Record(fields) = sty else {
+            return Ok(());
+        };
+        let name = record_name(fields);
+        {
             let mut shapes = self.shapes.borrow_mut();
             match shapes.get(&name) {
                 Some(existing) if existing == fields => {}
@@ -1098,6 +1097,10 @@ impl<'a> Gen<'a> {
                     shapes.insert(name, fields.clone());
                 }
             }
+        }
+        // Nested record shapes need their own struct decls.
+        for (_, fty) in fields {
+            self.register(fty)?;
         }
         Ok(())
     }
@@ -1143,7 +1146,12 @@ impl<'a> Gen<'a> {
                     .map(|(n, ty)| match ty {
                         STy::Str => format!("format!(\"{n}: \\\"{{}}\\\"\", v.f_{n})"),
                         STy::Float => format!("format!(\"{n}: {{}}\", mgh_str_float(v.f_{n}))"),
-                        _ => format!("format!(\"{n}: {{}}\", v.f_{n})"),
+                        _ => match str_helper(ty) {
+                            Some(helper) => {
+                                format!("format!(\"{n}: {{}}\", {helper}(&v.f_{n}))")
+                            }
+                            None => format!("format!(\"{n}: {{}}\", v.f_{n})"),
+                        },
                     })
                     .collect();
                 out.push_str("    format!(\"{{ {} }}\", [");
@@ -3049,13 +3057,9 @@ impl<'a> FnGen<'a> {
                             if fields.is_empty() {
                                 "true".to_string()
                             } else {
-                                let conj: Vec<String> = fields
-                                    .iter()
-                                    .map(|(n, _)| format!("{lt2}.f_{n} == {rt2}.f_{n}"))
-                                    .collect();
                                 format!(
                                     "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || ({})",
-                                    conj.join(" && ")
+                                    fields_eq_expr(fields, &lt2, &rt2)
                                 )
                             }
                         }
@@ -3416,9 +3420,7 @@ impl<'a> FnGen<'a> {
         let mut fields: Vec<(String, STy)> = Vec::new();
         for (fname, fty) in fields_map {
             match subset_ty(fty) {
-                Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
-                    fields.push((fname.clone(), s));
-                }
+                Some(s) => fields.push((fname.clone(), s)),
                 _ => {
                     return Err(self.unsupported(
                         &format!("record field `{fname}` of `{alias}` outside the native subset"),
@@ -3672,13 +3674,9 @@ impl<'a> FnGen<'a> {
                     if fields.is_empty() {
                         "false".to_string()
                     } else {
-                        let conj: Vec<String> = fields
-                            .iter()
-                            .map(|(n, _)| format!("mg_a.f_{n} == mg_b.f_{n}"))
-                            .collect();
                         format!(
                             "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || ({}))",
-                            conj.join(" && ")
+                            fields_eq_expr(fields, "mg_a", "mg_b")
                         )
                     }
                 } else if matches!(lt, STy::List(_) | STy::Map(_, _)) {
@@ -4245,6 +4243,40 @@ impl<'a> FnGen<'a> {
             Pattern::Wild(_) => Ok("_".to_string()),
         }
     }
+}
+
+/// Rust boolean expression for equality of two places of the
+/// given subset type, mirroring `values_equal_at`: shared
+/// containers (List/Map/Enum/Record) shortcut on `ptr_eq`
+/// (so NaN-containing shared values self-equal), then compare
+/// contents. Used for record fieldwise comparison, where a
+/// plain `==` on an `Rc` field would be pointer equality.
+fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
+    match ty {
+        STy::List(_) | STy::Map(_, _) => {
+            format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a}.borrow() == *{b}.borrow()")
+        }
+        STy::Enum(_) => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
+        STy::Record(fields) => {
+            if fields.is_empty() {
+                "true".to_string()
+            } else {
+                format!(
+                    "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({})",
+                    fields_eq_expr(fields, a, b)
+                )
+            }
+        }
+        _ => format!("{a} == {b}"),
+    }
+}
+
+fn fields_eq_expr(fields: &[(String, STy)], a: &str, b: &str) -> String {
+    fields
+        .iter()
+        .map(|(n, ty)| value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}")))
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 fn unify_ty(a: STy, b: STy) -> Option<STy> {
