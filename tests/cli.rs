@@ -3888,6 +3888,73 @@ fn native_engine_test_body_contract_escape() {
 }
 
 #[test]
+fn native_engine_try_never_unwrap() {
+    // `?` on a `Never`-Ok operand (`Err(_)` ctor/variable):
+    // the unwrapped `!` value is coerced to the return Ok type
+    // so it is concrete in un-guided contexts (contract Eq,
+    // while conditions, bindings).
+    let dir = TempDir::new("native-try-never");
+    for (tag, src, expected) in [
+        (
+            "contract-eq",
+            concat!(
+                "fn f() -> Result<Int, Str>\n",
+                "    requires Err(\"e\")? == 1\n",
+                "{ Ok(2) }\n",
+                "fn main() {\n",
+                " match f() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "",
+        ),
+        (
+            "while-var",
+            concat!(
+                "fn g() -> Result<Int, Str> {\n",
+                " let r = Err(\"e\")\n",
+                " while r? == 1 { print(\"loop\") }\n",
+                " Ok(2)\n",
+                "}\n",
+                "fn main() {\n",
+                " match g() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "err e\n",
+        ),
+        (
+            "let-bind",
+            concat!(
+                "fn f() -> Result<Int, Str> {\n",
+                " let v = Err(\"e\")?\n",
+                " Ok(v)\n",
+                "}\n",
+                "fn main() {\n",
+                " match f() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "err e\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", "native"],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{tag}: {}", stdout(&output));
+        assert_eq!(stdout(&output), expected, "{tag}");
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

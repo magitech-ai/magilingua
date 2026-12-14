@@ -191,7 +191,8 @@ ease. Nothing here is implied to exist today.
       function and are consumed at the first caller boundary.
       `?` follows the checker's Err-side compatibility (Ok
       payloads may convert; escape values are rebuilt at the
-      enclosing function's return type). A contract escape
+      enclosing function's return type, and `Never`-unwrapped
+      values are coerced to the return Ok type). A contract escape
       that would be consumed by a caller returning a different
       type (the tree walker type-puns it) fails closed E0705
       statically — the check is syntactic and conservative, so

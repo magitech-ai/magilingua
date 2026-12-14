@@ -2845,22 +2845,53 @@ impl<'a> FnGen<'a> {
                                 expr.span,
                             ));
                         }
+                        // A `Never` Ok side (operand is an
+                        // `Err` ctor/variable) unwraps to `!`:
+                        // coerce through the return Ok type and
+                        // report that type, so the value is
+                        // concrete in every downstream context
+                        // (comparisons, bindings, ordering).
+                        let (ok_arm, value_ty) =
+                            if **ok == STy::Never && **ret_ok != STy::Never {
+                                (
+                                    format!("{{ let mg_c: {} = mg_v; mg_c }}", ret_ok.rust()),
+                                    (**ret_ok).clone(),
+                                )
+                            } else {
+                                ("mg_v".to_string(), (**ok).clone())
+                            };
                         Ok((
                             format!(
-                                "{{ let {t} = {e}; match {t} {{ Ok(mg_v) => mg_v, Err(mg_e) => return Err(mgh_escape_box(Err::<{}, {}>(mg_e))) }} }}",
+                                "{{ let {t} = {e}; match {t} {{ Ok(mg_v) => {ok_arm}, Err(mg_e) => return Err(mgh_escape_box(Err::<{}, {}>(mg_e))) }} }}",
                                 ret_ok.rust(),
                                 ret_err.rust()
                             ),
-                            (**ok).clone(),
+                            value_ty,
                         ))
                     }
-                    (STy::Option(inner_ty), STy::Option(ret_inner)) => Ok((
-                        format!(
-                            "{{ let {t} = {e}; match {t} {{ Some(mg_v) => mg_v, None => return Err(mgh_escape_box(None::<{}>)) }} }}",
-                            ret_inner.rust()
-                        ),
-                        (**inner_ty).clone(),
-                    )),
+                    (STy::Option(inner_ty), STy::Option(ret_inner)) => {
+                        // As above for a `Never` inner (`None`
+                        // operand): coerce to the return inner.
+                        let (some_arm, value_ty) =
+                            if **inner_ty == STy::Never && **ret_inner != STy::Never {
+                                (
+                                    format!(
+                                        "{{ let mg_c: {} = mg_v; mg_c }}",
+                                        ret_inner.rust()
+                                    ),
+                                    (**ret_inner).clone(),
+                                )
+                            } else {
+                                ("mg_v".to_string(), (**inner_ty).clone())
+                            };
+                        Ok((
+                            format!(
+                                "{{ let {t} = {e}; match {t} {{ Some(mg_v) => {some_arm}, None => return Err(mgh_escape_box(None::<{}>)) }} }}",
+                                ret_inner.rust()
+                            ),
+                            value_ty,
+                        ))
+                    }
                     _ => Err(self.unsupported(
                         "`?` on a non-Result/Option value or in a function returning a different kind",
                         expr.span,
@@ -3256,21 +3287,23 @@ impl<'a> FnGen<'a> {
         let (ctor_expr, ty) = match kind {
             Ctor::Some => {
                 let expr_ty = match &self.expect {
-                    Some(o @ STy::Option(inner)) if **inner == aty => o.clone(),
+                    Some(o @ STy::Option(inner)) if **inner == aty || aty == STy::Never => {
+                        o.clone()
+                    }
                     _ => STy::Option(Box::new(aty.clone())),
                 };
                 (format!("Some({at})"), expr_ty)
             }
             Ctor::Ok => {
                 let expr_ty = match &self.expect {
-                    Some(r @ STy::Result(ok, _)) if **ok == aty => r.clone(),
+                    Some(r @ STy::Result(ok, _)) if **ok == aty || aty == STy::Never => r.clone(),
                     _ => STy::Result(Box::new(aty.clone()), Box::new(STy::Never)),
                 };
                 (format!("Ok({at})"), expr_ty)
             }
             Ctor::Err => {
                 let expr_ty = match &self.expect {
-                    Some(r @ STy::Result(_, err)) if **err == aty => r.clone(),
+                    Some(r @ STy::Result(_, err)) if **err == aty || aty == STy::Never => r.clone(),
                     _ => STy::Result(Box::new(STy::Never), Box::new(aty.clone())),
                 };
                 (format!("Err({at})"), expr_ty)
