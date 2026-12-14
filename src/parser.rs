@@ -3,7 +3,7 @@
 //! brackets and after an infix operator they are ignored.
 
 use crate::ast::*;
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, E0201, E0202, E0203, E0206, E0207, E0208};
 use crate::span::Span;
 use crate::token::{Comment, FPart, Token, TokenKind};
 
@@ -107,7 +107,7 @@ impl Parser {
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
             self.error(
-                "E0208",
+                E0208,
                 "expression nested too deeply (limit 100)",
                 self.peek_span(),
             );
@@ -132,7 +132,7 @@ impl Parser {
         } else {
             let found = self.peek().describe();
             self.error(
-                "E0202",
+                E0202,
                 format!("expected {context}, found {found}"),
                 self.peek_span(),
             );
@@ -148,7 +148,7 @@ impl Parser {
         } else {
             let found = self.peek().describe();
             self.error(
-                "E0202",
+                E0202,
                 format!("expected {context}, found {found}"),
                 self.peek_span(),
             );
@@ -203,7 +203,7 @@ impl Parser {
             TokenKind::Let => self.parse_global().map(Item::Global),
             other => {
                 self.error(
-                    "E0201",
+                    E0201,
                     format!(
                         "expected a top-level item (`fn`, `test`, `enum`, `type`, or `let`), found {}",
                         other.describe()
@@ -313,7 +313,7 @@ impl Parser {
             }
             _ => {
                 self.error(
-                    "E0202",
+                    E0202,
                     "expected a string literal test name",
                     self.peek_span(),
                 );
@@ -413,7 +413,7 @@ impl Parser {
         let value = self.parse_expr()?;
         if let Some(span) = mut_token {
             self.error(
-                "E0206",
+                E0206,
                 "top-level `let` bindings are constants and cannot be `mut`",
                 span,
             )
@@ -447,7 +447,7 @@ impl Parser {
                 self.skip_newlines();
             } else if !self.at(&TokenKind::RBrace) {
                 self.error(
-                    "E0207",
+                    E0207,
                     format!(
                         "expected a newline or `}}` after this statement, found {}",
                         self.peek().describe()
@@ -599,7 +599,7 @@ impl Parser {
             chain += 1;
             if chain > MAX_CHAIN {
                 self.error(
-                    "E0208",
+                    E0208,
                     "expression chain too long (limit 512 operators); split it into steps",
                     self.peek_span(),
                 );
@@ -657,7 +657,7 @@ impl Parser {
             chain += 1;
             if chain > MAX_POSTFIX_CHAIN {
                 self.error(
-                    "E0208",
+                    E0208,
                     "postfix chain too long (limit 100 operations); split it into steps",
                     self.peek_span(),
                 );
@@ -783,7 +783,7 @@ impl Parser {
                             if !sub.at_eof() {
                                 let found = sub.peek().describe();
                                 sub.error(
-                                    "E0201",
+                                    E0201,
                                     format!("unexpected {found} after interpolation expression"),
                                     sub.peek_span(),
                                 );
@@ -827,7 +827,7 @@ impl Parser {
                     } else {
                         if is_map {
                             self.error(
-                                "E0201",
+                                E0201,
                                 "map literal entries must be `key: value` pairs",
                                 first.span,
                             );
@@ -863,7 +863,7 @@ impl Parser {
             }
             other => {
                 self.error(
-                    "E0203",
+                    E0203,
                     format!("expected an expression, found {}", other.describe()),
                     token.span,
                 );
@@ -1047,7 +1047,7 @@ impl Parser {
                     }
                     other => {
                         self.error(
-                            "E0203",
+                            E0203,
                             format!(
                                 "expected a number after `-` in a pattern, found {}",
                                 other.describe()
@@ -1060,7 +1060,7 @@ impl Parser {
             }
             other => {
                 self.error(
-                    "E0203",
+                    E0203,
                     format!("expected a pattern, found {}", other.describe()),
                     token.span,
                 );
@@ -1133,7 +1133,7 @@ impl Parser {
             }
             other => {
                 self.error(
-                    "E0202",
+                    E0202,
                     format!("expected a type, found {}", other.describe()),
                     token.span,
                 );

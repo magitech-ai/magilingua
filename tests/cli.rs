@@ -410,9 +410,35 @@ fn explain_known_and_unknown_codes() {
     let output = run(&["explain", "E0401"], dir.path());
     assert!(output.status.success());
     assert!(stdout(&output).contains("effect"));
+    // E0315 is emitted by the checker for global constants that call
+    // functions; it must explain (regression: it once had no entry).
+    let output = run(&["explain", "E0315"], dir.path());
+    assert!(output.status.success());
+    assert!(stdout(&output).contains("global"));
+    // E0001 was explained but never emitted; the catalogue dropped it,
+    // so it now reports as unknown like any other non-code.
+    let output = run(&["explain", "E0001", "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).contains("\"explanation\":null"));
     let output = run(&["explain", "E9999", "--json"], dir.path());
     assert_eq!(output.status.code(), Some(2));
     assert!(stdout(&output).contains("\"explanation\":null"));
+}
+
+#[test]
+fn deep_equality_traps_e0607() {
+    let dir = TempDir::new("deep-eq");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { Leaf(Int), Node(T) }\nfn main() {\n let mut a = T.Leaf(0)\n let mut b = T.Leaf(0)\n let mut i = 0\n while i < 600 {\n  a = T.Node(a)\n  b = T.Node(b)\n  i = i + 1\n }\n print(str(a == b))\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(
+        text.contains("\"code\":\"E0607\""),
+        "deep equality must trap E0607, got: {text}"
+    );
 }
 
 #[test]

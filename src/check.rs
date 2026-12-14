@@ -5,7 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
-use crate::diag::Diagnostic;
+use crate::diag::{
+    Diagnostic, E0204, E0205, E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310,
+    E0311, E0312, E0313, E0314, E0315, E0402, E0403, E0404, W0001, W0401,
+};
 use crate::span::Span;
 use crate::types::*;
 
@@ -220,13 +223,13 @@ impl<'a> Checker<'a> {
                 Item::Enum(e) => {
                     if RESERVED_TYPES.contains(&e.name.as_str()) {
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("type name `{}` is reserved by the language", e.name),
                             e.name_span,
                         );
                     } else if let Some(prev) = type_names.get(&e.name) {
                         self.error_help(
-                            "E0204",
+                            E0204,
                             format!("type `{}` is declared more than once", e.name),
                             e.name_span,
                             format!("The previous declaration is at byte {}.", prev.start),
@@ -239,13 +242,13 @@ impl<'a> Checker<'a> {
                 Item::Alias(a) => {
                     if RESERVED_TYPES.contains(&a.name.as_str()) {
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("type name `{}` is reserved by the language", a.name),
                             a.name_span,
                         );
                     } else if let Some(prev) = type_names.get(&a.name) {
                         self.error_help(
-                            "E0204",
+                            E0204,
                             format!("type `{}` is declared more than once", a.name),
                             a.name_span,
                             format!("The previous declaration is at byte {}.", prev.start),
@@ -258,13 +261,13 @@ impl<'a> Checker<'a> {
                 Item::Fn(f) => {
                     if BUILTINS.contains(&f.name.as_str()) {
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("`{}` is a reserved built-in function", f.name),
                             f.name_span,
                         );
                     } else if let Some(prev) = value_names.get(&f.name) {
                         self.error_help(
-                            "E0204",
+                            E0204,
                             format!("name `{}` is declared more than once", f.name),
                             f.name_span,
                             format!("The previous declaration is at byte {}.", prev.start),
@@ -276,13 +279,13 @@ impl<'a> Checker<'a> {
                 Item::Global(g) => {
                     if BUILTINS.contains(&g.name.as_str()) {
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("`{}` is a reserved built-in function", g.name),
                             g.name_span,
                         );
                     } else if let Some(prev) = value_names.get(&g.name) {
                         self.error_help(
-                            "E0204",
+                            E0204,
                             format!("name `{}` is declared more than once", g.name),
                             g.name_span,
                             format!("The previous declaration is at byte {}.", prev.start),
@@ -294,7 +297,7 @@ impl<'a> Checker<'a> {
                 Item::Test(t) => {
                     if let Some(prev) = test_names.get(&t.name) {
                         self.error_help(
-                            "E0204",
+                            E0204,
                             format!("test `{}` is declared more than once", t.name),
                             t.name_span,
                             format!("The previous declaration is at byte {}.", prev.start),
@@ -339,7 +342,7 @@ impl<'a> Checker<'a> {
             for variant in &decl.variants {
                 if let Some(prev) = seen.get(&variant.name) {
                     self.error_help(
-                        "E0204",
+                        E0204,
                         format!(
                             "variant `{}.{}` is declared more than once",
                             name, variant.name
@@ -380,7 +383,7 @@ impl<'a> Checker<'a> {
             return ty.clone();
         }
         if self.resolving_aliases.contains(name) {
-            self.error("E0309", format!("type alias `{name}` is recursive"), span);
+            self.error(E0309, format!("type alias `{name}` is recursive"), span);
             return Type::Never;
         }
         let Some(decl) = self.alias_decls.get(name).copied() else {
@@ -415,7 +418,7 @@ impl<'a> Checker<'a> {
                 if let Some((base, arity)) = builtin {
                     if args.len() != arity {
                         self.error(
-                            "E0309",
+                            E0309,
                             format!(
                                 "type `{name}` expects {arity} type argument(s), found {}",
                                 args.len()
@@ -445,7 +448,7 @@ impl<'a> Checker<'a> {
                 if self.alias_decls.contains_key(name) {
                     if !args.is_empty() {
                         self.error(
-                            "E0309",
+                            E0309,
                             format!("type alias `{name}` does not take type arguments"),
                             *span,
                         );
@@ -455,14 +458,14 @@ impl<'a> Checker<'a> {
                 if self.enum_decls.contains_key(name) {
                     if !args.is_empty() {
                         self.error(
-                            "E0309",
+                            E0309,
                             format!("enum `{name}` does not take type arguments"),
                             *span,
                         );
                     }
                     return Type::Enum(name.clone());
                 }
-                self.error("E0309", format!("unknown type `{name}`"), *span);
+                self.error(E0309, format!("unknown type `{name}`"), *span);
                 Type::Never
             }
             TypeExpr::Record { fields, .. } => {
@@ -470,7 +473,7 @@ impl<'a> Checker<'a> {
                 for field in fields {
                     if out.contains_key(&field.name) {
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("record field `{}` is declared more than once", field.name),
                             field.name_span,
                         );
@@ -494,7 +497,7 @@ impl<'a> Checker<'a> {
             for param in &decl.params {
                 if !seen.insert(param.name.clone()) {
                     self.error(
-                        "E0204",
+                        E0204,
                         format!("parameter `{}` is declared more than once", param.name),
                         param.name_span,
                     );
@@ -515,7 +518,7 @@ impl<'a> Checker<'a> {
                     if !effect_is_known(name) {
                         let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
                         self.error_help(
-                            "E0404",
+                            E0404,
                             format!("unknown effect `{name}`"),
                             span,
                             format!("Known effects: {}.", KNOWN_EFFECTS.join(", ")),
@@ -523,7 +526,7 @@ impl<'a> Checker<'a> {
                     } else if !set.insert(name.clone()) {
                         let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
                         self.error(
-                            "E0204",
+                            E0204,
                             format!("effect `{name}` is listed more than once"),
                             span,
                         );
@@ -566,7 +569,7 @@ impl<'a> Checker<'a> {
                     let ty = self.infer_expr(&decl.value);
                     if needs_annotation(&ty) {
                         self.error_help(
-                            "E0311",
+                            E0311,
                             "cannot infer the element type of this constant",
                             decl.value.span,
                             "Add a type annotation, for example `let xs: List<Int> = []`.",
@@ -638,7 +641,7 @@ impl<'a> Checker<'a> {
             let body_ty = self.check_block(&decl.body);
             if !compatible(&body_ty, &sig.ret) {
                 self.error_help(
-                    "E0308",
+                    E0308,
                     format!(
                         "function `{}` returns `{}` but its body produces `{}`",
                         decl.name,
@@ -677,7 +680,7 @@ impl<'a> Checker<'a> {
         if let Some(sig) = self.functions.get("main").cloned() {
             if !sig.params.is_empty() {
                 self.error_help(
-                    "E0303",
+                    E0303,
                     "`main` must not take parameters",
                     sig.name_span,
                     "Use `read_file` or constants for startup inputs.",
@@ -685,7 +688,7 @@ impl<'a> Checker<'a> {
             }
             if sig.ret != Type::Nil {
                 self.error_help(
-                    "E0308",
+                    E0308,
                     format!("`main` must return Nil, found `{}`", sig.ret.render()),
                     sig.name_span,
                     "Process exit codes are not part of Magilingua v0.1; a trap exits non-zero.",
@@ -744,7 +747,7 @@ impl<'a> Checker<'a> {
         for (caller, span, callee) in self.contract_calls.clone() {
             if effects.get(&callee).is_some_and(|s| !s.is_empty()) {
                 self.error_help(
-                    "E0402",
+                    E0402,
                     format!(
                         "contract of `{caller}` calls `{callee}`, which performs effects: {}",
                         effects[&callee].iter().cloned().collect::<Vec<_>>().join(", ")
@@ -772,7 +775,7 @@ impl<'a> Checker<'a> {
                 .collect();
             if !missing.is_empty() {
                 self.error_help(
-                    "E0403",
+                    E0403,
                     format!(
                         "`{}` declares effects({}) but also performs: {}",
                         name,
@@ -786,7 +789,7 @@ impl<'a> Checker<'a> {
             for effect in declared.iter() {
                 if !inferred.contains(effect) {
                     self.warning(
-                        "W0401",
+                        W0401,
                         format!("declared effect `{effect}` is never used by `{name}`"),
                         sig.name_span,
                     );
@@ -808,7 +811,7 @@ impl<'a> Checker<'a> {
         if scope.warn_unused {
             for (name, var) in scope.vars {
                 if !var.used && var.warn_unused && !name.starts_with('_') {
-                    self.warning("W0001", format!("unused binding `{name}`"), var.span);
+                    self.warning(W0001, format!("unused binding `{name}`"), var.span);
                 }
             }
         }
@@ -821,7 +824,7 @@ impl<'a> Checker<'a> {
         if scope.vars.contains_key(name) {
             self.diagnostics.push(
                 Diagnostic::error(
-                    "E0204",
+                    E0204,
                     format!("binding `{name}` is declared more than once in this scope"),
                     span,
                 )
@@ -897,7 +900,7 @@ impl<'a> Checker<'a> {
                     let actual = self.infer_expr(value);
                     if needs_annotation(&actual) {
                         self.error_help(
-                            "E0311",
+                            E0311,
                             "cannot infer the element type of this binding",
                             value.span,
                             format!(
@@ -918,7 +921,7 @@ impl<'a> Checker<'a> {
                 self.check_expr_against(value, &target_ty);
                 if !mutable {
                     self.error_help(
-                        "E0307",
+                        E0307,
                         "cannot assign to an immutable place",
                         *span,
                         "Declare the binding with `let mut` before reassigning it.",
@@ -931,7 +934,7 @@ impl<'a> Checker<'a> {
             Stmt::Return { value, span } => {
                 let Some(ret) = self.current_ret.clone() else {
                     self.error_help(
-                        "E0308",
+                        E0308,
                         "`return` is only valid inside a function",
                         *span,
                         "Test blocks end with their last expression; use `assert` for checks.",
@@ -943,7 +946,7 @@ impl<'a> Checker<'a> {
                     None => {
                         if ret != Type::Nil {
                             self.error(
-                                "E0308",
+                                E0308,
                                 format!(
                                     "this function must return `{}`, but `return` has no value",
                                     ret.render()
@@ -973,7 +976,7 @@ impl<'a> Checker<'a> {
                     Type::Never => Type::Never,
                     other => {
                         self.error_help(
-                            "E0302",
+                            E0302,
                             format!("`for` iterates over List, found `{}`", other.render()),
                             iter.span,
                             "Use `range(a, b)` for integer loops, or iterate over a List.",
@@ -990,7 +993,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if self.loop_depth == 0 {
-                    self.error("E0313", "`break`/`continue` outside a loop", *span);
+                    self.error(E0313, "`break`/`continue` outside a loop", *span);
                 }
             }
         }
@@ -1004,7 +1007,7 @@ impl<'a> Checker<'a> {
                 } else if let Some(ty) = self.globals.get(&path[0]).cloned() {
                     (ty, false)
                 } else {
-                    self.error("E0301", format!("unknown name `{}`", path[0]), expr.span);
+                    self.error(E0301, format!("unknown name `{}`", path[0]), expr.span);
                     (Type::Never, false)
                 }
             }
@@ -1024,7 +1027,7 @@ impl<'a> Checker<'a> {
                     Type::Never => (Type::Never, false),
                     other => {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("cannot index a value of type `{}`", other.render()),
                             base.span,
                         );
@@ -1039,7 +1042,7 @@ impl<'a> Checker<'a> {
             }
             _ => {
                 self.error_help(
-                    "E0205",
+                    E0205,
                     "this expression is not an assignment target",
                     expr.span,
                     "Assign to a variable, a list element, or a map entry.",
@@ -1070,7 +1073,7 @@ impl<'a> Checker<'a> {
 
     fn type_mismatch(&mut self, expected: &Type, actual: &Type, span: Span) {
         self.error_help(
-            "E0302",
+            E0302,
             format!(
                 "type mismatch: expected `{}`, found `{}`",
                 expected.render(),
@@ -1122,7 +1125,7 @@ impl<'a> Checker<'a> {
                 let mut val_ty = self.infer_expr(&entries[0].1);
                 if !key_ty.is_map_key() && key_ty != Type::Never {
                     self.error_help(
-                        "E0312",
+                        E0312,
                         format!("map key type `{}` is not allowed", key_ty.render()),
                         entries[0].0.span,
                         "Map keys must be Int, Bool, or Str.",
@@ -1166,7 +1169,7 @@ impl<'a> Checker<'a> {
                     Type::Never => Type::Never,
                     other => {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("cannot index a value of type `{}`", other.render()),
                             base.span,
                         );
@@ -1184,7 +1187,7 @@ impl<'a> Checker<'a> {
                     (_, Type::Never) => Type::Never,
                     _ => {
                         self.error(
-                            "E0310",
+                            E0310,
                             format!(
                                 "operator `{}` cannot be applied to `{}`",
                                 match op {
@@ -1211,7 +1214,7 @@ impl<'a> Checker<'a> {
                     Some(ty) => ty,
                     None => {
                         self.error_help(
-                            "E0302",
+                            E0302,
                             format!(
                                 "`if` branches have incompatible types: `{}` and `{}`",
                                 then_ty.render(),
@@ -1229,14 +1232,14 @@ impl<'a> Checker<'a> {
             ExprKind::Try(inner) => {
                 let inner_ty = self.infer_expr(inner);
                 let Some(ret) = self.current_ret.clone() else {
-                    self.error("E0314", "`?` is only valid inside a function", expr.span);
+                    self.error(E0314, "`?` is only valid inside a function", expr.span);
                     return Type::Never;
                 };
                 match (&inner_ty, &ret) {
                     (Type::Result(ok, err), Type::Result(ret_ok, ret_err)) => {
                         if !compatible(err, ret_err) {
                             self.error(
-                                "E0314",
+                                E0314,
                                 format!(
                                     "`?` propagates `{}` but the function returns `{}`",
                                     err.render(),
@@ -1252,7 +1255,7 @@ impl<'a> Checker<'a> {
                     (Type::Never, _) => Type::Never,
                     _ => {
                         self.error_help(
-                            "E0314",
+                            E0314,
                             format!(
                                 "`?` requires the function to return Result or Option, but this function returns `{}`",
                                 ret.render()
@@ -1277,14 +1280,14 @@ impl<'a> Checker<'a> {
             BinOp::And | BinOp::Or => {
                 if left != Type::Bool {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!("`{}` requires Bool operands", op.symbol()),
                         lhs.span,
                     );
                 }
                 if right != Type::Bool {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!("`{}` requires Bool operands", op.symbol()),
                         rhs.span,
                     );
@@ -1297,7 +1300,7 @@ impl<'a> Checker<'a> {
                     && !compatible(&right, &left)
                 {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!(
                             "cannot compare `{}` with `{}`",
                             left.render(),
@@ -1312,7 +1315,7 @@ impl<'a> Checker<'a> {
                 let ok = left == right && matches!(left, Type::Int | Type::Float | Type::Str);
                 if !ok {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!(
                             "`{}` cannot compare `{}` with `{}`",
                             op.symbol(),
@@ -1333,7 +1336,7 @@ impl<'a> Checker<'a> {
                 }
                 _ => {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!(
                             "`+` cannot combine `{}` and `{}`",
                             left.render(),
@@ -1349,7 +1352,7 @@ impl<'a> Checker<'a> {
                 (Type::Float, Type::Float) => Type::Float,
                 _ => {
                     self.error(
-                        "E0310",
+                        E0310,
                         format!(
                             "`{}` cannot combine `{}` and `{}`",
                             op.symbol(),
@@ -1365,7 +1368,7 @@ impl<'a> Checker<'a> {
                 (Type::Int, Type::Int) => Type::Int,
                 _ => {
                     self.error_help(
-                        "E0310",
+                        E0310,
                         format!(
                             "`%` is integer-only, found `{}` and `{}`",
                             left.render(),
@@ -1383,7 +1386,7 @@ impl<'a> Checker<'a> {
     fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Type {
         let scrutinee_ty = self.infer_expr(scrutinee);
         if arms.is_empty() {
-            self.error("E0306", "`match` has no arms", span);
+            self.error(E0306, "`match` has no arms", span);
             return Type::Never;
         }
         let mut result: Option<Type> = None;
@@ -1401,7 +1404,7 @@ impl<'a> Checker<'a> {
                     Some(joined) => joined,
                     None => {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!(
                                 "match arms produce incompatible types: `{}` and `{}`",
                                 previous.render(),
@@ -1433,7 +1436,7 @@ impl<'a> Checker<'a> {
                 let payload = self.variant_pattern_payload(path, expected, *span);
                 if payload.len() != args.len() {
                     self.error(
-                        "E0303",
+                        E0303,
                         format!(
                             "pattern `{}` expects {} argument(s), found {}",
                             path.join("."),
@@ -1456,7 +1459,7 @@ impl<'a> Checker<'a> {
             return;
         }
         self.error(
-            "E0302",
+            E0302,
             format!(
                 "{what} pattern cannot match a value of type `{}`",
                 expected.render()
@@ -1478,7 +1481,7 @@ impl<'a> Checker<'a> {
                 "None" if path.len() <= 2 => Vec::new(),
                 _ => {
                     self.error(
-                        "E0302",
+                        E0302,
                         format!("pattern `{}` cannot match `Option`", path.join(".")),
                         span,
                     );
@@ -1490,7 +1493,7 @@ impl<'a> Checker<'a> {
                 "Err" if path.len() <= 2 => vec![(**err).clone()],
                 _ => {
                     self.error(
-                        "E0302",
+                        E0302,
                         format!("pattern `{}` cannot match `Result`", path.join(".")),
                         span,
                     );
@@ -1500,7 +1503,7 @@ impl<'a> Checker<'a> {
             Type::Enum(name) => {
                 if path.len() == 1 {
                     self.error_help(
-                        "E0301",
+                        E0301,
                         format!(
                             "enum variant `{}` must be qualified as `{}.{}`",
                             last, name, last
@@ -1512,7 +1515,7 @@ impl<'a> Checker<'a> {
                 }
                 if path.len() != 2 || path[0] != *name {
                     self.error(
-                        "E0302",
+                        E0302,
                         format!(
                             "pattern `{}` cannot match `{}`",
                             path.join("."),
@@ -1526,7 +1529,7 @@ impl<'a> Checker<'a> {
                     Some((_, payload, _)) => payload.clone(),
                     None => {
                         self.error(
-                            "E0305",
+                            E0305,
                             format!("enum `{name}` has no variant `{last}`"),
                             span,
                         );
@@ -1537,7 +1540,7 @@ impl<'a> Checker<'a> {
             Type::Never => Vec::new(),
             other => {
                 self.error(
-                    "E0302",
+                    E0302,
                     format!(
                         "pattern `{}` cannot match a value of type `{}`",
                         path.join("."),
@@ -1656,12 +1659,8 @@ impl<'a> Checker<'a> {
         if !missing.is_empty() {
             let list = missing.join(", ");
             self.diagnostics.push(
-                Diagnostic::error(
-                    "E0306",
-                    format!("non-exhaustive match; missing {list}"),
-                    span,
-                )
-                .help("Add the missing pattern(s) or a final `_ => ...` arm."),
+                Diagnostic::error(E0306, format!("non-exhaustive match; missing {list}"), span)
+                    .help("Add the missing pattern(s) or a final `_ => ...` arm."),
             );
         }
     }
@@ -1682,7 +1681,7 @@ impl<'a> Checker<'a> {
             }
             if self.functions.contains_key(name) {
                 self.error_help(
-                    "E0304",
+                    E0304,
                     format!("function `{name}` is not a first-class value"),
                     span,
                     "Call it directly, or pass its result as an argument.",
@@ -1693,7 +1692,7 @@ impl<'a> Checker<'a> {
                 "None" => return Type::Option(Box::new(Type::Never)),
                 "Some" | "Ok" | "Err" => {
                     self.error(
-                        "E0303",
+                        E0303,
                         format!("constructor `{name}` requires an argument"),
                         span,
                     );
@@ -1703,7 +1702,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(info) = self.enums.values().find(|e| e.variant(name).is_some()) {
                 self.error_help(
-                    "E0301",
+                    E0301,
                     format!(
                         "enum variant `{name}` must be qualified as `{}.{}`",
                         info.name, name
@@ -1713,7 +1712,7 @@ impl<'a> Checker<'a> {
                 );
                 return Type::Never;
             }
-            self.error("E0301", format!("unknown name `{name}`"), span);
+            self.error(E0301, format!("unknown name `{name}`"), span);
             return Type::Never;
         }
 
@@ -1737,7 +1736,7 @@ impl<'a> Checker<'a> {
                     "None" => Type::Option(Box::new(Type::Never)),
                     "Some" => {
                         self.error(
-                            "E0303",
+                            E0303,
                             "constructor `Option.Some` requires an argument",
                             span,
                         );
@@ -1745,7 +1744,7 @@ impl<'a> Checker<'a> {
                     }
                     _ => {
                         self.error(
-                            "E0305",
+                            E0305,
                             format!("Option has no constructor `{}`", path[1]),
                             span,
                         );
@@ -1755,7 +1754,7 @@ impl<'a> Checker<'a> {
             }
             "Result" if path.len() == 2 => {
                 self.error(
-                    "E0303",
+                    E0303,
                     format!("constructor `Result.{}` requires an argument", path[1]),
                     span,
                 );
@@ -1766,7 +1765,7 @@ impl<'a> Checker<'a> {
         if let Some(info) = self.enums.get(&path[0]) {
             if path.len() != 2 {
                 self.error(
-                    "E0305",
+                    E0305,
                     format!("`{}` has no nested variant path", path[0]),
                     span,
                 );
@@ -1777,7 +1776,7 @@ impl<'a> Checker<'a> {
                 Some((_, payload, _)) if payload.is_empty() => Type::Enum(info.name.clone()),
                 Some((_, payload, _)) => {
                     self.error(
-                        "E0303",
+                        E0303,
                         format!(
                             "constructor `{}.{}` requires {} argument(s)",
                             info.name,
@@ -1790,7 +1789,7 @@ impl<'a> Checker<'a> {
                 }
                 None => {
                     self.error(
-                        "E0305",
+                        E0305,
                         format!("enum `{}` has no variant `{variant}`", info.name),
                         span,
                     );
@@ -1798,7 +1797,7 @@ impl<'a> Checker<'a> {
                 }
             }
         } else {
-            self.error("E0301", format!("unknown name `{}`", path[0]), span);
+            self.error(E0301, format!("unknown name `{}`", path[0]), span);
             Type::Never
         }
     }
@@ -1808,14 +1807,14 @@ impl<'a> Checker<'a> {
             Type::Record(fields) => match fields.get(field) {
                 Some(ty) => ty.clone(),
                 None => {
-                    self.error("E0305", format!("record has no field `{field}`"), span);
+                    self.error(E0305, format!("record has no field `{field}`"), span);
                     Type::Never
                 }
             },
             Type::Never => Type::Never,
             other => {
                 self.error(
-                    "E0305",
+                    E0305,
                     format!("type `{}` has no field `{field}`", other.render()),
                     span,
                 );
@@ -1829,7 +1828,7 @@ impl<'a> Checker<'a> {
     fn infer_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         let ExprKind::Path(path) = &callee.kind else {
             self.error_help(
-                "E0304",
+                E0304,
                 "this expression is not callable",
                 callee.span,
                 "Magilingua v0.1 has no function values or methods; call a top-level function.",
@@ -1845,7 +1844,7 @@ impl<'a> Checker<'a> {
             if let Some(sig) = self.functions.get(name).cloned() {
                 if self.context == Context::Global {
                     self.error_help(
-                        "E0315",
+                        E0315,
                         format!("global constant calls function `{name}`"),
                         span,
                         "Global constants are evaluated before functions; use only literals, constructors, and pure built-ins.",
@@ -1859,7 +1858,7 @@ impl<'a> Checker<'a> {
                     return self.check_record_constructor(name, &fields, args, span);
                 }
                 self.error(
-                    "E0304",
+                    E0304,
                     format!("type alias `{name}` is not a constructor"),
                     span,
                 );
@@ -1885,14 +1884,14 @@ impl<'a> Checker<'a> {
             }
             if self.enums.contains_key(name) {
                 self.error_help(
-                    "E0303",
+                    E0303,
                     format!("enum constructor `{name}` must be qualified"),
                     span,
                     format!("Write `{name}.Variant(...)`."),
                 );
                 return Type::Never;
             }
-            self.error("E0301", format!("unknown function `{name}`"), span);
+            self.error(E0301, format!("unknown function `{name}`"), span);
             return Type::Never;
         }
 
@@ -1901,7 +1900,7 @@ impl<'a> Checker<'a> {
                 let variant = &path[1];
                 let Some((_, payload, _)) = info.variant(variant) else {
                     self.error(
-                        "E0305",
+                        E0305,
                         format!("enum `{}` has no variant `{variant}`", info.name),
                         span,
                     );
@@ -1909,7 +1908,7 @@ impl<'a> Checker<'a> {
                 };
                 if args.len() != payload.len() {
                     self.error(
-                        "E0303",
+                        E0303,
                         format!(
                             "constructor `{}.{}` expects {} argument(s), found {}",
                             info.name,
@@ -1930,7 +1929,7 @@ impl<'a> Checker<'a> {
             match (path[0].as_str(), path[1].as_str()) {
                 ("Option", "None") => {
                     if !args.is_empty() {
-                        self.error("E0303", "`Option.None` takes no arguments", span);
+                        self.error(E0303, "`Option.None` takes no arguments", span);
                     }
                     return Type::Option(Box::new(Type::Never));
                 }
@@ -1953,7 +1952,7 @@ impl<'a> Checker<'a> {
             }
             if self.lookup_var(&path[0]).is_some() || self.globals.contains_key(&path[0]) {
                 self.error_help(
-                    "E0304",
+                    E0304,
                     format!("method call `{}.{}` is not supported", path[0], path[1]),
                     span,
                     "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
@@ -1963,7 +1962,7 @@ impl<'a> Checker<'a> {
         }
 
         self.error(
-            "E0301",
+            E0301,
             format!("unknown function `{}`", path.join(".")),
             span,
         );
@@ -1973,7 +1972,7 @@ impl<'a> Checker<'a> {
     fn check_user_call(&mut self, sig: &FnSig, args: &[Arg], span: Span) -> Type {
         if args.len() != sig.params.len() {
             self.error(
-                "E0303",
+                E0303,
                 format!(
                     "function `{}` expects {} argument(s), found {}",
                     sig.name,
@@ -2015,7 +2014,7 @@ impl<'a> Checker<'a> {
         for arg in args {
             let Some(field_name) = &arg.name else {
                 self.error_help(
-                    "E0303",
+                    E0303,
                     format!("constructor `{name}` requires named arguments"),
                     arg.value.span,
                     format!("Write `{name}(field: value, ...)`."),
@@ -2024,7 +2023,7 @@ impl<'a> Checker<'a> {
             };
             if !seen.insert(field_name.clone()) {
                 self.error(
-                    "E0204",
+                    E0204,
                     format!("field `{field_name}` is initialized more than once"),
                     arg.name_span.unwrap_or(arg.value.span),
                 );
@@ -2034,7 +2033,7 @@ impl<'a> Checker<'a> {
                 Some(expected) => self.check_expr_against(&arg.value, expected),
                 None => {
                     self.error(
-                        "E0305",
+                        E0305,
                         format!("record `{name}` has no field `{field_name}`"),
                         arg.name_span.unwrap_or(arg.value.span),
                     );
@@ -2044,7 +2043,7 @@ impl<'a> Checker<'a> {
         for field in fields.keys() {
             if !seen.contains(field) {
                 self.error_help(
-                    "E0303",
+                    E0303,
                     format!("missing field `{field}` in `{name}` constructor"),
                     span,
                     "Record constructors must initialize every field exactly once.",
@@ -2057,7 +2056,7 @@ impl<'a> Checker<'a> {
     fn reject_named(&mut self, arg: &Arg, what: &str) {
         if let Some(name) = &arg.name {
             self.error(
-                "E0303",
+                E0303,
                 format!("{what} use positional arguments, not `{name}:`"),
                 arg.name_span.unwrap_or(arg.value.span),
             );
@@ -2066,18 +2065,14 @@ impl<'a> Checker<'a> {
 
     fn require_positional(&mut self, args: &[Arg], what: &str, span: Span) {
         if !args.is_empty() && args.iter().any(|a| a.name.is_some()) {
-            self.error(
-                "E0303",
-                format!("`{what}` uses a positional argument"),
-                span,
-            );
+            self.error(E0303, format!("`{what}` uses a positional argument"), span);
         }
     }
 
     fn single_arg_type(&mut self, args: &[Arg], what: &str, span: Span) -> Type {
         if args.len() != 1 {
             self.error(
-                "E0303",
+                E0303,
                 format!("`{what}` expects exactly 1 argument, found {}", args.len()),
                 span,
             );
@@ -2091,13 +2086,13 @@ impl<'a> Checker<'a> {
         if let Some(effect) = effect {
             if self.in_contract {
                 self.error(
-                    "E0402",
+                    E0402,
                     format!("contracts cannot call effectful builtin `{name}`"),
                     span,
                 );
             } else if self.context == Context::Global {
                 self.error(
-                    "E0315",
+                    E0315,
                     format!("global constant calls effectful builtin `{name}`"),
                     span,
                 );
@@ -2115,7 +2110,7 @@ impl<'a> Checker<'a> {
         let arity = |checker: &mut Self, n: usize| -> bool {
             if args.len() != n {
                 checker.error(
-                    "E0303",
+                    E0303,
                     format!("`{name}` expects {n} argument(s), found {}", args.len()),
                     span,
                 );
@@ -2146,7 +2141,7 @@ impl<'a> Checker<'a> {
                     let ty = self.infer_expr(&args[0].value);
                     if !matches!(ty, Type::Str | Type::List(_) | Type::Map(_, _)) {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("`len` expects Str, List, or Map, found `{}`", ty.render()),
                             args[0].value.span,
                         );
@@ -2163,7 +2158,7 @@ impl<'a> Checker<'a> {
                         self.check_expr_against(&args[1].value, &inner);
                     } else if list_ty != Type::Never {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("`push` expects a List, found `{}`", list_ty.render()),
                             args[0].value.span,
                         );
@@ -2182,7 +2177,7 @@ impl<'a> Checker<'a> {
                         Type::Never => Type::Option(Box::new(Type::Never)),
                         other => {
                             self.error(
-                                "E0302",
+                                E0302,
                                 format!("`pop` expects a List, found `{}`", other.render()),
                                 args[0].value.span,
                             );
@@ -2205,7 +2200,7 @@ impl<'a> Checker<'a> {
                         Type::Never => return Type::Option(Box::new(Type::Never)),
                         other => {
                             self.error(
-                                "E0302",
+                                E0302,
                                 format!("`get` expects a Map, found `{}`", other.render()),
                                 args[0].value.span,
                             );
@@ -2223,7 +2218,7 @@ impl<'a> Checker<'a> {
                     if let Type::Map(key, value) = map_ty {
                         if !key.is_map_key() {
                             self.error(
-                                "E0312",
+                                E0312,
                                 format!("map key type `{}` is not allowed", key.render()),
                                 span,
                             );
@@ -2232,7 +2227,7 @@ impl<'a> Checker<'a> {
                         self.check_expr_against(&args[2].value, &value);
                     } else if map_ty != Type::Never {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("`set` expects a Map, found `{}`", map_ty.render()),
                             args[0].value.span,
                         );
@@ -2250,7 +2245,7 @@ impl<'a> Checker<'a> {
                     }
                     if map_ty != Type::Never {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("`keys` expects a Map, found `{}`", map_ty.render()),
                             args[0].value.span,
                         );
@@ -2267,7 +2262,7 @@ impl<'a> Checker<'a> {
                         self.check_expr_against(&args[1].value, &key);
                     } else if map_ty != Type::Never {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!("`has` expects a Map, found `{}`", map_ty.render()),
                             args[0].value.span,
                         );
@@ -2340,7 +2335,7 @@ impl<'a> Checker<'a> {
                         Type::Never => Type::Never,
                         other => {
                             self.error(
-                                "E0302",
+                                E0302,
                                 format!("`abs` expects Int or Float, found `{}`", other.render()),
                                 args[0].value.span,
                             );
@@ -2359,7 +2354,7 @@ impl<'a> Checker<'a> {
                     if !matches!(&first, Type::Int | Type::Float) {
                         if first != Type::Never {
                             self.error(
-                                "E0302",
+                                E0302,
                                 format!(
                                     "`{name}` expects Int or Float, found `{}`",
                                     first.render()
@@ -2397,7 +2392,7 @@ impl<'a> Checker<'a> {
                     let second = self.infer_expr(&args[1].value);
                     if join(&first, &second).is_none() {
                         self.error(
-                            "E0302",
+                            E0302,
                             format!(
                                 "`assert_eq` compares incompatible types `{}` and `{}`",
                                 first.render(),
@@ -2460,7 +2455,7 @@ impl<'a> Checker<'a> {
                 Type::Result(Box::new(Type::Nil), Box::new(Type::Str))
             }
             _ => {
-                self.error("E0301", format!("unknown function `{name}`"), span);
+                self.error(E0301, format!("unknown function `{name}`"), span);
                 Type::Never
             }
         }
@@ -2469,7 +2464,7 @@ impl<'a> Checker<'a> {
     fn require_mutable_arg(&mut self, expr: &Expr, builtin: &str) {
         if !self.is_mutable_place(expr) {
             self.error_help(
-                "E0307",
+                E0307,
                 format!("`{builtin}` mutates its argument, which is not a mutable place"),
                 expr.span,
                 "Bind the collection with `let mut` and pass the variable itself.",
