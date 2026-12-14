@@ -33,6 +33,15 @@ ease. Nothing here is implied to exist today.
 
 ## Standing rules
 
+- First-class principles govern all work (see `docs/DESIGN.md`):
+  separation of concerns, single source of truth, DRY-as-knowledge,
+  explicit over implicit, fail closed / least privilege, verifiability
+  over assertion, reversibility, bounded by default, determinism,
+  provenance/locality. Violations require an explicit, evidence-backed
+  exception in the PR.
+- Known SSOT debt to retire: effect names are stringly repeated across
+  checker (`builtin_effect`), runtime gates, and CLI parsing — replace
+  with one `Effect` enum defined once and referenced everywhere.
 - No backwards-compatibility shims before 1.0.0: one current path,
   callers migrated directly.
 - Every new diagnostic code ships with `magilingua explain` text and an
