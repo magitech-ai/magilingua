@@ -2238,36 +2238,33 @@ fn native_engine_traps_match_tree() {
 #[test]
 fn native_engine_ineligible_programs_fail_closed() {
     let dir = TempDir::new("native-ineligible");
-    for (tag, src) in [
+    // Container nesting beyond the depth cap (16) stays
+    // fail-closed E0705; generated deep shapes included here.
+    let deep_list_ty = format!("{}Int{}", "List<".repeat(20), ">".repeat(20));
+    let deep_value = format!("{}1{}", "[".repeat(20), "]".repeat(20));
+    let cases: Vec<(String, String)> = vec![
         (
-            "triple-nested-list",
-            "fn main() {\n let xs = [[[1]]]\n print(str(xs))\n}\n",
+            "map-list-key-sig".to_string(),
+            "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n".to_string(),
         ),
         (
-            "record-deep-list-field",
-            "type P = { xs: List<List<List<Int>>> }\nfn main() {\n let p = P(xs: [[[1]]])\n print(str(p))\n}\n",
+            "deep-list-literal".to_string(),
+            format!("fn main() {{\n let x = {deep_value}\n print(str(x))\n}}\n"),
         ),
         (
-            "list-of-deep-results",
-            "fn main() {\n let xs = [Ok([[1]])]\n print(str(xs))\n}\n",
+            "enum-deep-list-payload".to_string(),
+            format!(
+                "enum E {{ L({deep_list_ty}) }}\nfn main() {{ print(str(E.L({deep_value}))) }}\n"
+            ),
         ),
         (
-            "map-list-key-sig",
-            "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n",
+            "result-deep-list-side".to_string(),
+            format!(
+                "fn f() -> Result<{deep_list_ty}, Str> {{ Err(\"x\") }}\nfn main() {{ print(str(f())) }}\n"
+            ),
         ),
-        (
-            "enum-deep-list-payload",
-            "enum E { L(List<List<Int>>) }\nfn main() { print(str(E.L([[1]]))) }\n",
-        ),
-        (
-            "result-deep-list-payload",
-            "fn f() -> Result<List<List<Int>>, Str> { Ok([[1]]) }\nfn main() { print(str(f())) }\n",
-        ),
-        (
-            "option-deep-result-sig",
-            "fn f() -> Option<Result<List<List<Int>>, Str>> { Some(Ok([[1]])) }\nfn main() { print(str(f())) }\n",
-        ),
-    ] {
+    ];
+    for (tag, src) in &cases {
         let file = dir.write(&format!("{tag}.magilingua"), src);
         let output = run(
             &[
@@ -4739,6 +4736,68 @@ fn native_engine_recursive_enum_fail_closed() {
             stdout(&output)
         );
     }
+}
+
+#[test]
+fn native_engine_deep_lists_and_none_singleton() {
+    // Fully recursive list nesting up to the depth cap, and
+    // [None] singleton literals (Option<Never> elements).
+    let dir = TempDir::new("native-deep-lists");
+    let deep17 = format!("{}1{}", "[".repeat(17), "]".repeat(17));
+    let src = concat!(
+        "fn f() -> List<List<List<Int>>> { [[[7]]] }\n",
+        "fn main() {\n",
+        " let xs = [None]\n",
+        " print(str(xs))\n",
+        " print(type_of(xs))\n",
+        " let mut ys = [None, Some(1)]\n",
+        " print(str(pop(ys)))\n",
+        " print(str(f()))\n",
+        " print(type_of(f()))\n",
+    )
+    .to_string()
+        + &format!(" let deep = {deep17}\n print(str(deep))\n print(\"ok\")\n}}\n");
+    let file = dir.write("prog.magilingua", &src);
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[Option.None]\nList<Option>\nOption.Some(Option.Some(1))\n[[[7]]]\nList<List<List<Int>>>\n"
+            .to_string()
+            + &deep17 + "\nok\n"
+    );
+
+    // Beyond the container depth cap: clean spanned E0705,
+    // never a rustc drop-check overflow dump.
+    let deep20 = format!("{}1{}", "[".repeat(20), "]".repeat(20));
+    let file = dir.write(
+        "deep20.magilingua",
+        &format!("fn main() {{\n let x = {deep20}\n print(str(x))\n}}\n"),
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success(), "got: {}", stdout(&output));
+    assert!(
+        stdout(&output).contains("E0705"),
+        "expected clean E0705: {}",
+        stdout(&output)
+    );
+    assert!(
+        !stdout(&output).contains("rustc failed"),
+        "leaked a rustc dump: {}",
+        stdout(&output)
+    );
 }
 
 #[test]
