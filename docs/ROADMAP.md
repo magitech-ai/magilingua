@@ -170,6 +170,14 @@ ease. Nothing here is implied to exist today.
       `split`/`join` — with byte-exact charge parity
       (wordcount example runs natively). Map/List values and
       nested lists remain E0705.
+      Record slice (2026-12-14): `type` records with scalar
+      fields as generated structs behind `Rc` (structural
+      shapes, `{ x: 1, y: 2 }` display, ctor charges,
+      fieldwise equality with the `ptr_eq` shortcut,
+      `type_of` = "Record"). Records are immutable in the
+      language (no field assignment), so the struct
+      representation is observationally exact. List/Map/
+      nested-record fields and enums remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the

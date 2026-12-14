@@ -2244,8 +2244,12 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn main() {\n let xs = [[1]]\n print(str(xs))\n}\n",
         ),
         (
-            "record",
-            "type P = { x: Int }\nfn main() {\n let p = P(x: 1)\n print(str(p.x))\n}\n",
+            "record-list-field",
+            "type P = { xs: List<Int> }\nfn main() {\n let p = P(xs: [1])\n print(str(p))\n}\n",
+        ),
+        (
+            "record-in-list",
+            "type P = { x: Int }\nfn main() {\n let xs = [P(x: 1)]\n print(str(xs))\n}\n",
         ),
         (
             "map-in-list",
@@ -3057,6 +3061,100 @@ fn native_engine_join_empty_list() {
     );
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(stdout(&output), "\n");
+}
+
+#[test]
+fn native_engine_record_basics() {
+    let dir = TempDir::new("native-record-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type Point = { x: Int, y: Int }\n",
+            "fn bump(p: Point) -> Point { Point(x: p.x + 1, y: p.y) }\n",
+            "fn main() {\n",
+            " let p = Point(y: 2, x: 1)\n",
+            " print(str(p))\n",
+            " print(str(bump(p)))\n",
+            " print(type_of(p))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "{ x: 1, y: 2 }\n{ x: 2, y: 2 }\nRecord\n");
+}
+
+#[test]
+fn native_engine_record_nan_self_eq() {
+    // Tree values_equal ptr_eq shortcut: a record holding NaN
+    // equals itself (and aliases), distinct ones do not.
+    let dir = TempDir::new("native-record-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { v: Float }\n",
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let p = P(v: nan)\n",
+            " print(str(p == p))\n",
+            " print(str(P(v: nan) == P(v: nan)))\n",
+            " assert_eq(p, p)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nfalse\nok\n");
+}
+
+#[test]
+fn native_engine_record_charge_boundary() {
+    // Ctor charge 80 + str() result 30 + print 30 + result 16
+    // = 156 total, identical on both engines.
+    let dir = TempDir::new("native-record-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "type P = { x: Int, y: Int }\nfn main() { print(str(P(x: 1, y: 2))) }\n",
+    );
+    for (budget, ok) in [("155", false), ("156", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("156 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
 }
 
 #[test]
