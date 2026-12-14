@@ -38,6 +38,17 @@ ease. Nothing here is implied to exist today.
       ASTs. The load-pipeline fuzzing intentionally covers source input only;
       lexer diagnostics stop that input before parsing/checking. Acceptor:
       Magilingua maintainers; phase: v0.2 hardening.
+- [ ] Depth-guard `Value::display`/`debug` rendering: self-referential
+      values (a list pushed into itself) recurse unbounded today and
+      can overflow the stack when printed or stringified. Needs
+      runtime probes (load-pipeline fuzzing cannot reach it). Deferred
+      from the diagnostic-catalogue deepening, where equality got the
+      same treatment (`E0607` trap).
+- [ ] Split catch-all `E0606` into granular runtime codes (loop
+      control outside a loop, invalid assignment target, unknown name
+      at runtime, ...). Deferred from the diagnostic-catalogue
+      deepening, which reworded `E0606` honestly instead of
+      renumbering in the same change.
 
 ## v0.3 — performance
 

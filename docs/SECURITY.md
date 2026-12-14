@@ -22,8 +22,9 @@ and protecting secrets the operator deliberately placed inside
 2. **Arithmetic safety.** All `Int` arithmetic is checked (`E0601`);
    division/remainder by zero trap (`E0602`); `int(float)` range-checks;
    list indexing bounds-checks (`E0603`); map indexing traps on missing
-   keys (`E0604`). Nothing wraps, saturates silently, or reads
-   out of bounds.
+   keys (`E0604`); equality on excessively deep values traps
+   (`E0607`) instead of answering. Nothing wraps, saturates silently,
+   or reads out of bounds.
 3. **Capability policy.** The only effects are `io`, `fs`, `time`, `rand`.
    The checker infers them transitively through the call graph; declared
    `effects(...)` lists are verified against inference (`E0403`).

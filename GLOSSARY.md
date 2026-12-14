@@ -53,7 +53,10 @@ _Avoid_: global variable, static.
 **Diagnostic code**:
 A stable identifier (`E0302`, `W0401`) for every error, warning, and
 trap, with an exact byte span, a fix suggestion where one exists, and
-offline semantics via `magilingua explain <CODE>`.
+offline semantics via `magilingua explain <CODE>`. Codes are defined
+exactly once, as constants beside the explanation table in
+`src/diag.rs`; emission sites reference the constants, so the emitted
+set and the explained set are the same set by construction.
 _Avoid_: error number (codes are namespaced, not sequential).
 
 **Interface hash**:

@@ -4,7 +4,7 @@
 //! are collected out-of-band so the parser never has to think about them and
 //! the formatter can preserve them.
 
-use crate::diag::Diagnostic;
+use crate::diag::{Diagnostic, E0101, E0102, E0103, E0104, E0105};
 use crate::span::Span;
 use crate::token::{Comment, FPart, Token, TokenKind};
 
@@ -163,7 +163,7 @@ impl<'a> Lexer<'a> {
             ';' => {
                 self.bump();
                 self.error(
-                    "E0105",
+                    E0105,
                     "semicolons are not part of Magilingua syntax",
                     Span::new(start, self.pos),
                 );
@@ -174,7 +174,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 self.error(
-                    "E0101",
+                    E0101,
                     "`&&` is not Magilingua syntax; use `and`",
                     Span::new(start, self.pos),
                 );
@@ -185,7 +185,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 self.error(
-                    "E0101",
+                    E0101,
                     "`||` is not Magilingua syntax; use `or`",
                     Span::new(start, self.pos),
                 );
@@ -197,7 +197,7 @@ impl<'a> Lexer<'a> {
                     self.token(TokenKind::NotEq, start);
                 } else {
                     self.error(
-                        "E0101",
+                        E0101,
                         "`!` is not Magilingua syntax; use `not`",
                         Span::new(start, self.pos),
                     );
@@ -301,7 +301,7 @@ impl<'a> Lexer<'a> {
             other => {
                 self.bump();
                 self.error(
-                    "E0101",
+                    E0101,
                     format!("unexpected character `{other}`"),
                     Span::new(start, self.pos),
                 );
@@ -369,7 +369,7 @@ impl<'a> Lexer<'a> {
             }
             if self.pos == exp_start {
                 self.error(
-                    "E0104",
+                    E0104,
                     "float exponent has no digits",
                     Span::new(start, self.pos),
                 );
@@ -382,7 +382,7 @@ impl<'a> Lexer<'a> {
                 Ok(v) if v.is_finite() => TokenKind::Float(v),
                 _ => {
                     self.error(
-                        "E0104",
+                        E0104,
                         format!("invalid float literal `{raw}`"),
                         Span::new(start, self.pos),
                     );
@@ -394,7 +394,7 @@ impl<'a> Lexer<'a> {
                 Ok(v) => TokenKind::Int(v),
                 Err(_) => {
                     self.error(
-                        "E0104",
+                        E0104,
                         format!("integer literal `{raw}` is outside the 64-bit signed range"),
                         Span::new(start, self.pos),
                     );
@@ -413,7 +413,7 @@ impl<'a> Lexer<'a> {
         loop {
             let Some(c) = self.peek() else {
                 self.error(
-                    "E0102",
+                    E0102,
                     "unterminated string literal",
                     Span::new(start, self.pos),
                 );
@@ -426,7 +426,7 @@ impl<'a> Lexer<'a> {
                 }
                 '\n' => {
                     self.error(
-                        "E0102",
+                        E0102,
                         "unterminated string literal (newline before closing quote)",
                         Span::new(start, self.pos),
                     );
@@ -453,7 +453,7 @@ impl<'a> Lexer<'a> {
                             Some((expr_start, expr_end)) => {
                                 if self.depth >= MAX_INTERP_DEPTH {
                                     self.error(
-                                        "E0102",
+                                        E0102,
                                         "interpolated strings nested too deeply (limit 64)",
                                         Span::new(expr_start, expr_end),
                                     );
@@ -471,7 +471,7 @@ impl<'a> Lexer<'a> {
                             }
                             None => {
                                 self.error(
-                                    "E0102",
+                                    E0102,
                                     "unterminated interpolation expression in string",
                                     Span::new(start, self.pos),
                                 );
@@ -488,7 +488,7 @@ impl<'a> Lexer<'a> {
                     } else {
                         self.bump();
                         self.error(
-                            "E0103",
+                            E0103,
                             "single `}` in an interpolated string; write `}}` for a literal brace",
                             Span::new(self.pos - 1, self.pos),
                         );
@@ -514,7 +514,7 @@ impl<'a> Lexer<'a> {
     fn scan_escape(&mut self, esc_start: usize) -> Option<char> {
         let Some(c) = self.peek() else {
             self.error(
-                "E0103",
+                E0103,
                 "escape sequence at end of string",
                 Span::new(esc_start, self.pos),
             );
@@ -533,7 +533,7 @@ impl<'a> Lexer<'a> {
             'u' => {
                 if !self.at('{') {
                     self.error(
-                        "E0103",
+                        E0103,
                         "unicode escape must be `\\u{HEX}`",
                         Span::new(esc_start, self.pos),
                     );
@@ -547,7 +547,7 @@ impl<'a> Lexer<'a> {
                 let hex = &self.src[hex_start..self.pos];
                 if !self.at('}') || hex.is_empty() {
                     self.error(
-                        "E0103",
+                        E0103,
                         "unicode escape must be `\\u{HEX}` with 1-6 hex digits",
                         Span::new(esc_start, self.pos),
                     );
@@ -558,7 +558,7 @@ impl<'a> Lexer<'a> {
                     Some(ch) => ch,
                     None => {
                         self.error(
-                            "E0103",
+                            E0103,
                             format!("invalid unicode scalar `{hex}`"),
                             Span::new(esc_start, self.pos),
                         );
@@ -568,7 +568,7 @@ impl<'a> Lexer<'a> {
             }
             other => {
                 self.error(
-                    "E0103",
+                    E0103,
                     format!("unknown escape `\\{other}`"),
                     Span::new(esc_start, self.pos),
                 );

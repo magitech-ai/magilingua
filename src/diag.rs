@@ -147,72 +147,252 @@ pub fn diagnostics_json(diags: &[Diagnostic], source: Option<&Source>) -> Json {
     Json::arr(diags.iter().map(|d| d.to_json(source)).collect())
 }
 
-/// Stable catalogue. Every user-facing error code must appear here.
+/// Diagnostic codes are defined exactly once, here: one constant per
+/// code and one [`CODE_TABLE`] entry pairing it with its explanation.
+/// Emission sites must reference the constants, never string literals,
+/// so the emitted set and the explained set cannot drift apart
+/// (enforced by the unit tests below and `tests/diag_catalogue.rs`).
+pub const E0101: &str = "E0101";
+pub const E0102: &str = "E0102";
+pub const E0103: &str = "E0103";
+pub const E0104: &str = "E0104";
+pub const E0105: &str = "E0105";
+pub const E0201: &str = "E0201";
+pub const E0202: &str = "E0202";
+pub const E0203: &str = "E0203";
+pub const E0204: &str = "E0204";
+pub const E0205: &str = "E0205";
+pub const E0206: &str = "E0206";
+pub const E0207: &str = "E0207";
+pub const E0208: &str = "E0208";
+pub const E0301: &str = "E0301";
+pub const E0302: &str = "E0302";
+pub const E0303: &str = "E0303";
+pub const E0304: &str = "E0304";
+pub const E0305: &str = "E0305";
+pub const E0306: &str = "E0306";
+pub const E0307: &str = "E0307";
+pub const E0308: &str = "E0308";
+pub const E0309: &str = "E0309";
+pub const E0310: &str = "E0310";
+pub const E0311: &str = "E0311";
+pub const E0312: &str = "E0312";
+pub const E0313: &str = "E0313";
+pub const E0314: &str = "E0314";
+pub const E0315: &str = "E0315";
+pub const E0401: &str = "E0401";
+pub const E0402: &str = "E0402";
+pub const E0403: &str = "E0403";
+pub const E0404: &str = "E0404";
+pub const E0501: &str = "E0501";
+pub const E0502: &str = "E0502";
+pub const E0503: &str = "E0503";
+pub const E0601: &str = "E0601";
+pub const E0602: &str = "E0602";
+pub const E0603: &str = "E0603";
+pub const E0604: &str = "E0604";
+pub const E0605: &str = "E0605";
+pub const E0606: &str = "E0606";
+pub const E0607: &str = "E0607";
+pub const E0701: &str = "E0701";
+pub const E0702: &str = "E0702";
+pub const E0703: &str = "E0703";
+pub const W0001: &str = "W0001";
+pub const W0401: &str = "W0401";
+
+/// Every diagnostic code in the catalogue, in catalogue order.
+pub const ALL_CODES: &[&str] = &[
+    E0101, E0102, E0103, E0104, E0105, E0201, E0202, E0203, E0204, E0205, E0206, E0207, E0208,
+    E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310, E0311, E0312, E0313,
+    E0314, E0315, E0401, E0402, E0403, E0404, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
+    E0605, E0606, E0607, E0701, E0702, E0703, W0001, W0401,
+];
+
+const CODE_TABLE: &[(&str, &str)] = &[
+    (
+        E0101,
+        "The lexer found a character that is not part of Magilingua syntax.",
+    ),
+    (
+        E0102,
+        "A string literal or interpolated string was not closed.",
+    ),
+    (
+        E0103,
+        "A string escape sequence is invalid. Valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\} \\u{...}.",
+    ),
+    (
+        E0104,
+        "A numeric literal is malformed or outside the Int range (64-bit signed).",
+    ),
+    (
+        E0105,
+        "Magilingua separates statements with newlines, not semicolons.",
+    ),
+    (
+        E0201,
+        "The parser found a token it did not expect at this position.",
+    ),
+    (
+        E0202,
+        "The parser expected a specific token (a name, type, delimiter, or keyword).",
+    ),
+    (
+        E0203,
+        "An expression was expected but the token stream ended or a delimiter appeared.",
+    ),
+    (
+        E0204,
+        "A name is declared more than once in the same namespace.",
+    ),
+    (
+        E0205,
+        "Only a variable, list element, or map entry can be assigned to.",
+    ),
+    (
+        E0206,
+        "A top-level `let` is a constant and cannot be `mut`.",
+    ),
+    (E0207, "A statement must end at a newline or before `}`."),
+    (
+        E0208,
+        "An expression, type, or pattern is nested too deeply or has an excessively long operator/postfix chain. Split it into named steps (a `let` binding or helper function).",
+    ),
+    (E0301, "A name is not defined in this scope."),
+    (
+        E0302,
+        "The inferred or written type does not match the expected type.",
+    ),
+    (
+        E0303,
+        "A function or constructor was called with the wrong number of arguments.",
+    ),
+    (
+        E0304,
+        "The expression being called is not a function or constructor.",
+    ),
+    (E0305, "A record field or type name does not exist."),
+    (
+        E0306,
+        "A `match` does not cover every possible value. Add the missing case or `_`.",
+    ),
+    (
+        E0307,
+        "Mutation requires a `let mut` binding and a mutable place.",
+    ),
+    (
+        E0308,
+        "A function body or `return` does not match the declared return type.",
+    ),
+    (
+        E0309,
+        "A type name is unknown or a type alias is recursive.",
+    ),
+    (
+        E0310,
+        "This operator cannot be applied to these operand types.",
+    ),
+    (
+        E0311,
+        "An empty collection needs a type annotation because its element type cannot be inferred.",
+    ),
+    (
+        E0312,
+        "Map keys must be Int, Bool, or Str (deterministically ordered, hash-free).",
+    ),
+    (
+        E0313,
+        "`break` and `continue` are only valid inside a loop.",
+    ),
+    (
+        E0314,
+        "`?` can only be used when the function returns Result or Option, matching the operand.",
+    ),
+    (
+        E0315,
+        "A global (top-level `let`) constant called a function or an effectful built-in. Startup constants may use only literals, constructors, and pure built-ins.",
+    ),
+    (
+        E0401,
+        "The program uses an effect that the run policy denies.",
+    ),
+    (
+        E0402,
+        "Contracts (`requires` / `ensures`) must be pure; they cannot call effectful code.",
+    ),
+    (
+        E0403,
+        "The declared `effects(...)` list does not cover the effects the function actually performs.",
+    ),
+    (
+        E0404,
+        "An effect name is unknown. Known effects: io, fs, time, rand.",
+    ),
+    (E0501, "A `requires` precondition was false at runtime."),
+    (E0502, "An `ensures` postcondition was false at runtime."),
+    (E0503, "An assertion failed."),
+    (
+        E0601,
+        "Integer arithmetic overflowed. Magilingua never silently wraps.",
+    ),
+    (E0602, "Division or remainder by zero."),
+    (
+        E0603,
+        "List index out of bounds. Magilingua does not support negative indexing.",
+    ),
+    (
+        E0604,
+        "A map key was missing during indexing. Use `get` for an Option.",
+    ),
+    (E0605, "The program called `panic`."),
+    (
+        E0606,
+        "A runtime failure without a narrower code: internal type mismatch, an invalid runtime operation, or loop control outside a loop.",
+    ),
+    (
+        E0607,
+        "A value cannot be compared for equality because it is too deeply nested or cyclic.",
+    ),
+    (E0701, "The program exceeded its deterministic step budget."),
+    (E0702, "The program exceeded the maximum call depth."),
+    (
+        E0703,
+        "A filesystem operation was denied by the run policy.",
+    ),
+    (
+        W0001,
+        "A local binding is never used. Prefix it with `_` to silence this warning.",
+    ),
+    (W0401, "A declared effect is never used by the function."),
+];
+
+/// The explanation for a diagnostic code, or `None` if the code is not
+/// in the catalogue.
 pub fn explain(code: &str) -> Option<&'static str> {
-    let text = match code {
-        "E0001" => "An input/output error occurred while reading or writing a file.",
-        "E0101" => "The lexer found a character that is not part of Magilingua syntax.",
-        "E0102" => "A string literal or interpolated string was not closed.",
-        "E0103" => {
-            "A string escape sequence is invalid. Valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\{ \\} \\u{...}."
+    CODE_TABLE
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, text)| *text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_catalogue_code_explains() {
+        for code in ALL_CODES {
+            assert!(explain(code).is_some(), "{code} must explain");
         }
-        "E0104" => "A numeric literal is malformed or outside the Int range (64-bit signed).",
-        "E0105" => "Magilingua separates statements with newlines, not semicolons.",
-        "E0201" => "The parser found a token it did not expect at this position.",
-        "E0202" => "The parser expected a specific token (a name, type, delimiter, or keyword).",
-        "E0203" => "An expression was expected but the token stream ended or a delimiter appeared.",
-        "E0204" => "A name is declared more than once in the same namespace.",
-        "E0205" => "Only a variable, list element, or map entry can be assigned to.",
-        "E0206" => "A top-level `let` is a constant and cannot be `mut`.",
-        "E0207" => "A statement must end at a newline or before `}`.",
-        "E0208" => {
-            "An expression, type, or pattern is nested too deeply or has an excessively long operator/postfix chain. Split it into named steps (a `let` binding or helper function)."
-        }
-        "E0301" => "A name is not defined in this scope.",
-        "E0302" => "The inferred or written type does not match the expected type.",
-        "E0303" => "A function or constructor was called with the wrong number of arguments.",
-        "E0304" => "The expression being called is not a function or constructor.",
-        "E0305" => "A record field or type name does not exist.",
-        "E0306" => "A `match` does not cover every possible value. Add the missing case or `_`.",
-        "E0307" => "Mutation requires a `let mut` binding and a mutable place.",
-        "E0308" => "A function body or `return` does not match the declared return type.",
-        "E0309" => "A type name is unknown or a type alias is recursive.",
-        "E0310" => "This operator cannot be applied to these operand types.",
-        "E0311" => {
-            "An empty collection needs a type annotation because its element type cannot be inferred."
-        }
-        "E0312" => "Map keys must be Int, Bool, or Str (deterministically ordered, hash-free).",
-        "E0313" => "`break` and `continue` are only valid inside a loop.",
-        "E0314" => {
-            "`?` can only be used when the function returns Result or Option, matching the operand."
-        }
-        "E0401" => "The program uses an effect that the run policy denies.",
-        "E0402" => {
-            "Contracts (`requires` / `ensures`) must be pure; they cannot call effectful code."
-        }
-        "E0403" => {
-            "The declared `effects(...)` list does not cover the effects the function actually performs."
-        }
-        "E0404" => "An effect name is unknown. Known effects: io, fs, time, rand.",
-        "E0501" => "A `requires` precondition was false at runtime.",
-        "E0502" => "An `ensures` postcondition was false at runtime.",
-        "E0503" => "An assertion failed.",
-        "E0601" => "Integer arithmetic overflowed. Magilingua never silently wraps.",
-        "E0602" => "Division or remainder by zero.",
-        "E0603" => "List index out of bounds. Magilingua does not support negative indexing.",
-        "E0604" => "A map key was missing during indexing. Use `get` for an Option.",
-        "E0605" => "The program called `panic`.",
-        "E0606" => "Internal runtime type mismatch. This is a compiler bug.",
-        "E0607" => {
-            "A value cannot be compared for equality because it is too deeply nested or cyclic."
-        }
-        "E0701" => "The program exceeded its deterministic step budget.",
-        "E0702" => "The program exceeded the maximum call depth.",
-        "E0703" => "A filesystem operation was denied by the run policy.",
-        "W0001" => "A local binding is never used. Prefix it with `_` to silence this warning.",
-        "W0002" => "This statement is unreachable because the block already returned or diverged.",
-        "W0401" => "A declared effect is never used by the function.",
-        _ => return None,
-    };
-    Some(text)
+    }
+
+    #[test]
+    fn catalogue_has_no_duplicates_and_table_matches() {
+        let table_codes: BTreeSet<&str> = CODE_TABLE.iter().map(|(c, _)| *c).collect();
+        assert_eq!(table_codes.len(), CODE_TABLE.len(), "duplicate table keys");
+        let all: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
+        assert_eq!(all.len(), ALL_CODES.len(), "duplicate ALL_CODES entries");
+        assert_eq!(all, table_codes, "ALL_CODES and CODE_TABLE disagree");
+    }
 }
