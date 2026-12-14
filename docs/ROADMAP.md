@@ -46,8 +46,8 @@ ease. Nothing here is implied to exist today.
       deepening, where equality got the same treatment (`E0607` trap).
 - [ ] Flatten deep-value teardown: dropping an ultra-deep `Rc` chain
       (constructible within the step budget, e.g. a 100k-deep list)
-      recurses in `Drop` and can overflow the stack at interpreter
-      shutdown, after output. Rendering and equality are bounded;
+      recurses in `Drop` and can overflow the stack during interpreter
+      teardown, losing buffered output. Rendering and equality are bounded;
       drop (and derived recursive `Clone` of non-`Rc` payloads)
       remain. Needs an explicit teardown walk or depth-accounted
       construction limit.
