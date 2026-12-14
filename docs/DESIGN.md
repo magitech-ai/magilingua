@@ -3,6 +3,63 @@
 Each decision below was made for the primary programmer — an AI agent with
 tools — and checked against the human-programmer alternative.
 
+## First-class principles
+
+These govern every layer of the ecosystem, not just this repo. A change
+that violates one must argue its exception explicitly, in the PR, with
+evidence — silence is not an exception.
+
+- **Separation of concerns.** Partition by reason to change, with
+  explicit boundaries between parts: checker vs. runtime policy,
+  language vs. host kernel, constitution (policy/contracts) vs. code.
+  Boundaries are interfaces an agent can read (`describe`, declared
+  effects), not conventions in someone's head.
+- **Single source of truth.** Every fact has exactly one authoritative
+  home — the diagnostic catalogue, the effect list, the interface hash
+  inputs — and everything else *references* it. Derived copies drift;
+  references cannot. (Known debt, tracked: effect names are currently
+  stringly repeated across checker, runtime, and CLI; they should be
+  one enum defined once.)
+- **Don't repeat yourself — knowledge, not keystrokes.** Restating the
+  same *decision* in two places is the defect; coincidentally similar
+  code is not. DRY is constrained by the no-dead-code law: an
+  abstraction earns its existence only with a named consumer and an
+  executable probe. Until then, explicit repetition beats a speculative
+  abstraction (rule of three).
+- **Explicit over implicit.** No implicit conversions, no ambient
+  authority, no magic defaults that change behaviour. If a program
+  needs a power, it declares it; if a reader needs to know a fact, it
+  is written down where the decision is made.
+- **Fail closed, least privilege.** Deny by default; grant the minimum
+  effect, path, and budget a program demonstrably needs. Uncertainty
+  resolves to refusal with a named diagnostic, never to silent
+  permission.
+- **Verifiability over assertion.** Claims carry evidence: counterfactual
+  tests for safety properties, hashes for interfaces, spans for errors.
+  "Trust me" is not a test result — break the guard and watch the test
+  fail, or the claim doesn't ship.
+- **Reversibility.** Changes — code, effects, configuration — should
+  unwind cleanly: LIFO cleanup (Animas effects), rollback-able merges,
+  no one-way doors without an explicit decision record.
+- **Bounded by default.** Steps, depth, memory, time: every loop this
+  ecosystem runs unattended has a budget and a named trap when the
+  budget is spent. Unbounded is a bug report, not a feature.
+- **Determinism where it counts.** Same source + policy + seed ⇒ same
+  output, diagnostics, formatting, and hashes. Nondeterminism is
+  isolated behind a declared effect (`time`, `rand`) so replay is
+  always possible.
+- **Provenance and locality.** Decisions stay attached to their
+  evidence: spans on diagnostics, hashes on interfaces, attribution on
+  commits, sources cited at their authority. An agent (or human) should
+  never have to excavate to learn *why* something is true.
+
+The first three are the load-bearing trio: separation gives parts
+boundaries, single-source gives facts one home, and DRY keeps decisions
+from being restated — together they are what make an agent-authored
+codebase *navigable* by the next agent instead of a pile of plausible
+fragments. The rest are the ecosystem's safety posture stated as
+principles rather than patches.
+
 ## The reader is an agent
 
 - **Diagnostics are the API.** Stable codes, byte spans, human rendering
