@@ -14,8 +14,8 @@
 //! scalar/container fields,
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
-//! payload sharing), and scalar/`Never`-sided `Result` plus
-//! container `Option`
+//! payload sharing), and `Result` with scalar/container/
+//! `Never` sides plus container `Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
 //! aliasing; snapshot `for`), user function calls,
 //! while/for-range loops, if/match on scalars (including
@@ -322,11 +322,12 @@ fn subset_ty(ty: &Type) -> Option<STy> {
         Type::Enum(name) => Some(STy::Enum(name.clone())),
         Type::Result(ok, err) => {
             // Payloads inferred from a lone ctor (`Ok(7)` in a
-            // global) carry `Never` on the uninferred side.
+            // global) carry `Never` on the uninferred side;
+            // other sides may be any nested_elem_ok type.
             let scalar_or_never = |t: &Type| match t {
                 Type::Never => Some(STy::Never),
                 _ => match subset_ty(t) {
-                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => Some(s),
+                    Some(s) if nested_elem_ok(&s) => Some(s),
                     _ => None,
                 },
             };
@@ -372,10 +373,12 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 let ok = typeexpr_to_sty(&args[0], checked);
                 let err = typeexpr_to_sty(&args[1], checked);
                 match (ok, err) {
-                    (
-                        Some(o @ (STy::Int | STy::Float | STy::Bool | STy::Str | STy::Never)),
-                        Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str | STy::Never)),
-                    ) => Some(STy::Result(Box::new(o), Box::new(e))),
+                    (Some(o), Some(e))
+                        if (nested_elem_ok(&o) || o == STy::Never)
+                            && (nested_elem_ok(&e) || e == STy::Never) =>
+                    {
+                        Some(STy::Result(Box::new(o), Box::new(e)))
+                    }
                     _ => None,
                 }
             }
@@ -1173,7 +1176,7 @@ impl<'a> Gen<'a> {
                 };
                 match (rtag(ok), rtag(err)) {
                     (Some(ot), Some(et)) => Some(format!("mgh_str_result_{ot}{et}")),
-                    _ => None,
+                    _ => Some(self.need_display_helper(ty)),
                 }
             }
             _ => None,
@@ -1186,11 +1189,14 @@ impl<'a> Gen<'a> {
         // non-scalar values need on-demand helpers; scalar
         // ones use the prelude helpers (same names), and
         // other types' helpers live elsewhere.
+        let scalar_or_never =
+            |t: &STy| matches!(t, STy::Int | STy::Bool | STy::Str | STy::Float | STy::Never);
         let on_demand = match ty {
             STy::List(e) | STy::Option(e) => {
                 !matches!(**e, STy::Int | STy::Bool | STy::Str | STy::Float)
             }
             STy::Map(_, v) => !matches!(**v, STy::Int | STy::Bool | STy::Str | STy::Float),
+            STy::Result(o, e) => !(scalar_or_never(o) && scalar_or_never(e)),
             _ => false,
         };
         if !on_demand {
@@ -1206,6 +1212,10 @@ impl<'a> Gen<'a> {
             }
             STy::Map(_, v) => {
                 self.need_display_helper(v);
+            }
+            STy::Result(o, e) => {
+                self.need_display_helper(o);
+                self.need_display_helper(e);
             }
             _ => {}
         }
@@ -1267,6 +1277,16 @@ impl<'a> Gen<'a> {
                     out.push_str(&render);
                     out.push_str(")).collect::<Vec<_>>().join(\", \"))\n}\n");
                 }
+                STy::Result(ok, err) => {
+                    let orender = self.display_render(ok, "x");
+                    let erender = self.display_render(err, "e");
+                    out.push_str(&format!("fn {name}(v: &{}) -> String {{\n", ty.rust()));
+                    out.push_str("    match v { Ok(x) => format!(\"Result.Ok({})\", ");
+                    out.push_str(&orender);
+                    out.push_str("), Err(e) => format!(\"Result.Err({})\", ");
+                    out.push_str(&erender);
+                    out.push_str(") }\n}\n");
+                }
                 STy::Option(inner) => {
                     let render = self.display_render(inner, "x");
                     out.push_str(&format!("fn {name}(v: &{}) -> String {{\n", ty.rust()));
@@ -1274,7 +1294,7 @@ impl<'a> Gen<'a> {
                     out.push_str(&render);
                     out.push_str("), None => \"Option.None\".to_string() }\n}\n");
                 }
-                _ => unreachable!("only List/Option/Map registered"),
+                _ => unreachable!("only List/Option/Map/Result registered"),
             }
         }
         out.replace("%s", "{}")
@@ -3590,6 +3610,7 @@ impl<'a> FnGen<'a> {
                         STy::Enum(_) => {
                             format!("std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2} == *{rt2}")
                         }
+                        STy::Result(_, _) => value_eq_expr(&lt, &lt2, &rt2),
                         STy::Record(fields) => {
                             if fields.is_empty() {
                                 "true".to_string()
@@ -3604,7 +3625,11 @@ impl<'a> FnGen<'a> {
                     };
                     let cmp = if matches!(
                         &lt,
-                        STy::List(_) | STy::Map(_, _) | STy::Record(_) | STy::Enum(_)
+                        STy::List(_)
+                            | STy::Map(_, _)
+                            | STy::Record(_)
+                            | STy::Enum(_)
+                            | STy::Result(_, _)
                     ) && op == BinOp::Ne
                     {
                         format!("!({cmp})")
@@ -4234,7 +4259,7 @@ impl<'a> FnGen<'a> {
                             fields_eq_expr(fields, "mg_a", "mg_b")
                         )
                     }
-                } else if matches!(lt, STy::List(_) | STy::Map(_, _)) {
+                } else if matches!(lt, STy::List(_) | STy::Map(_, _) | STy::Result(_, _)) {
                     format!("!({})", value_eq_expr(&lt, "mg_a", "mg_b"))
                 } else {
                     "mg_a != mg_b".to_string()
@@ -4896,6 +4921,11 @@ fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
         STy::Option(inner) => format!(
             "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
             value_eq_expr(inner, "mg_x", "mg_y")
+        ),
+        STy::Result(ok, err) => format!(
+            "match (&{a}, &{b}) {{ (Ok(mg_x), Ok(mg_y)) => {}, (Err(mg_x), Err(mg_y)) => {}, _ => false }}",
+            value_eq_expr(ok, "mg_x", "mg_y"),
+            value_eq_expr(err, "mg_x", "mg_y")
         ),
         STy::Enum(_) => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
         STy::Record(fields) => {

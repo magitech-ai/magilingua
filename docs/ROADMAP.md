@@ -246,6 +246,12 @@ ease. Nothing here is implied to exist today.
       2. All display/size/equality machinery is recursive,
       so admission is predicate-only. Triple-nested lists
       remain E0705.
+      Result-containers slice (2026-12-14): `Result` sides may
+      be any nested_elem_ok type (scalar lists/maps, records,
+      enums, options) or `Never`; display helpers for
+      container sides generate on demand, and equality
+      recurses per payload (shared NaN payloads self-equal).
+      `Result` values inside lists/maps remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
