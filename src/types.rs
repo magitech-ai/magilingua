@@ -53,7 +53,7 @@ impl Type {
     }
 }
 
-pub fn compatible(actual: &Type, expected: &Type) -> bool {
+pub(crate) fn compatible(actual: &Type, expected: &Type) -> bool {
     if actual == expected || matches!(actual, Type::Never) {
         return true;
     }
@@ -74,7 +74,7 @@ pub fn compatible(actual: &Type, expected: &Type) -> bool {
 }
 
 /// Least upper bound used for `if` branches, list literals and match arms.
-pub fn join(a: &Type, b: &Type) -> Option<Type> {
+pub(crate) fn join(a: &Type, b: &Type) -> Option<Type> {
     if a == b {
         return Some(a.clone());
     }
@@ -198,5 +198,97 @@ impl Effect {
 impl std::fmt::Display for Effect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(fields: &[(&str, Type)]) -> Type {
+        Type::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn compatible_never_is_assignable_to_everything_not_from() {
+        assert!(compatible(&Type::Never, &Type::Int));
+        assert!(compatible(&Type::Never, &Type::List(Box::new(Type::Str))));
+        assert!(!compatible(&Type::Int, &Type::Never));
+        assert!(!compatible(
+            &Type::List(Box::new(Type::Int)),
+            &Type::List(Box::new(Type::Never))
+        ));
+    }
+
+    #[test]
+    fn compatible_structural() {
+        assert!(compatible(&Type::Int, &Type::Int));
+        assert!(!compatible(&Type::Int, &Type::Float));
+        assert!(compatible(
+            &Type::List(Box::new(Type::Int)),
+            &Type::List(Box::new(Type::Int))
+        ));
+        assert!(!compatible(
+            &Type::Map(Box::new(Type::Str), Box::new(Type::Int)),
+            &Type::Map(Box::new(Type::Str), Box::new(Type::Bool))
+        ));
+        assert!(compatible(
+            &record(&[("x", Type::Int)]),
+            &record(&[("x", Type::Int)])
+        ));
+        assert!(!compatible(
+            &record(&[("x", Type::Int)]),
+            &record(&[("y", Type::Int)])
+        ));
+        assert!(!compatible(
+            &record(&[("x", Type::Int)]),
+            &record(&[("x", Type::Int), ("y", Type::Bool)])
+        ));
+    }
+
+    #[test]
+    fn join_least_upper_bound() {
+        assert_eq!(join(&Type::Int, &Type::Int), Some(Type::Int));
+        assert_eq!(join(&Type::Never, &Type::Bool), Some(Type::Bool));
+        assert_eq!(join(&Type::Str, &Type::Never), Some(Type::Str));
+        assert_eq!(join(&Type::Int, &Type::Float), None);
+        assert_eq!(
+            join(
+                &Type::List(Box::new(Type::Never)),
+                &Type::List(Box::new(Type::Int))
+            ),
+            Some(Type::List(Box::new(Type::Int)))
+        );
+        assert_eq!(
+            join(
+                &Type::Option(Box::new(Type::Int)),
+                &Type::Option(Box::new(Type::Str))
+            ),
+            None
+        );
+        assert_eq!(
+            join(
+                &record(&[("x", Type::Never), ("y", Type::Bool)]),
+                &record(&[("x", Type::Int), ("y", Type::Bool)])
+            ),
+            Some(record(&[("x", Type::Int), ("y", Type::Bool)]))
+        );
+        // Disjoint keys at equal length cannot join.
+        assert_eq!(
+            join(&record(&[("x", Type::Int)]), &record(&[("y", Type::Int)])),
+            None
+        );
+        assert_eq!(
+            join(
+                &Type::Result(Box::new(Type::Int), Box::new(Type::Str)),
+                &Type::Result(Box::new(Type::Int), Box::new(Type::Bool))
+            ),
+            None
+        );
     }
 }
