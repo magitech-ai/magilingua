@@ -675,6 +675,17 @@ impl<'a> Interpreter<'a> {
         self.charge(bytes, span)
     }
 
+    /// Charge a map key about to be cloned by `map_key` conversion
+    /// (insert or lookup): string keys clone their bytes, so they
+    /// charge key bytes at every site, not just at creation.
+    fn charge_key(&mut self, key: &Value, span: Span) -> Result<(), Control> {
+        let bytes = match key {
+            Value::Str(s) => 16 + s.len() as u64,
+            _ => 16,
+        };
+        self.charge(bytes, span)
+    }
+
     fn require_effect(&self, effect: Effect, span: Span) -> Result<(), Trap> {
         if self.policy.allowed_effects.contains(&effect) {
             Ok(())
@@ -868,6 +879,7 @@ impl<'a> Interpreter<'a> {
                         Ok(())
                     }
                     Value::Map(map) => {
+                        self.charge_key(&index_value, index.span)?;
                         let key = map_key(&index_value, index.span)?;
                         map.borrow_mut().insert(key, value);
                         Ok(())
@@ -928,6 +940,7 @@ impl<'a> Interpreter<'a> {
                 let mut map = BTreeMap::new();
                 for (key_expr, value_expr) in entries {
                     let key_value = self.eval(key_expr)?;
+                    self.charge_key(&key_value, key_expr.span)?;
                     let key = map_key(&key_value, key_expr.span)?;
                     let value = self.eval(value_expr)?;
                     map.insert(key, value);
@@ -985,6 +998,7 @@ impl<'a> Interpreter<'a> {
                         Ok(guard[position as usize].clone())
                     }
                     Value::Map(map) => {
+                        self.charge_key(&index_value, index.span)?;
                         let key = map_key(&index_value, index.span)?;
                         let guard = map.borrow();
                         match guard.get(&key) {
@@ -1290,14 +1304,17 @@ impl<'a> Interpreter<'a> {
             match BuiltinCtor::from_single(&name) {
                 Some(BuiltinCtor::Some) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Option(Some(Box::new(value))));
                 }
                 Some(BuiltinCtor::Ok) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Result(true, Box::new(value)));
                 }
                 Some(BuiltinCtor::Err) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Result(false, Box::new(value)));
                 }
                 _ => {}
@@ -1316,6 +1333,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     fields.insert(field, self.eval(&arg.value)?);
                 }
+                self.charge(16 + 32 * fields.len() as u64, span)?;
                 return Ok(Value::Record(Rc::new(RefCell::new(fields))));
             }
             return Err(Control::Trap(Trap::new(
@@ -1329,14 +1347,17 @@ impl<'a> Interpreter<'a> {
                 Some(BuiltinCtor::None) => return Ok(Value::Option(None)),
                 Some(BuiltinCtor::Some) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Option(Some(Box::new(value))));
                 }
                 Some(BuiltinCtor::Ok) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Result(true, Box::new(value)));
                 }
                 Some(BuiltinCtor::Err) => {
                     let value = self.eval_single(args, span)?;
+                    self.charge(16, span)?;
                     return Ok(Value::Result(false, Box::new(value)));
                 }
                 None => {}
@@ -1346,6 +1367,7 @@ impl<'a> Interpreter<'a> {
                 for arg in args {
                     payload.push(self.eval(&arg.value)?);
                 }
+                self.charge(16 + 8 * payload.len() as u64, span)?;
                 return Ok(Value::Enum {
                     enum_name: namespace.to_string(),
                     variant: member.to_string(),
@@ -1569,7 +1591,9 @@ impl<'a> Interpreter<'a> {
         let arg = |index: usize| -> &Value { values.get(index).unwrap_or(&Value::Nil) };
         match builtin {
             Builtin::Print => {
-                self.output.push_str(&arg(0).display());
+                let rendered = arg(0).display();
+                self.charge(16 + rendered.len() as u64, span)?;
+                self.output.push_str(&rendered);
                 self.output.push('\n');
                 Ok(Value::Nil)
             }
@@ -1594,6 +1618,7 @@ impl<'a> Interpreter<'a> {
             },
             Builtin::Get => match arg(0) {
                 Value::Map(map) => {
+                    self.charge_key(arg(1), args[1].value.span)?;
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Option(map.borrow().get(&key).cloned().map(Box::new)))
                 }
@@ -1601,6 +1626,7 @@ impl<'a> Interpreter<'a> {
             },
             Builtin::Set => match arg(0) {
                 Value::Map(map) => {
+                    self.charge_key(arg(1), args[1].value.span)?;
                     let key = map_key(arg(1), args[1].value.span)?;
                     map.borrow_mut().insert(key, arg(2).clone());
                     Ok(Value::Nil)
@@ -1624,6 +1650,7 @@ impl<'a> Interpreter<'a> {
             },
             Builtin::Has => match arg(0) {
                 Value::Map(map) => {
+                    self.charge_key(arg(1), args[1].value.span)?;
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Bool(map.borrow().contains_key(&key)))
                 }
@@ -1748,11 +1775,10 @@ impl<'a> Interpreter<'a> {
                 if values_equal(arg(0), arg(1), span)? {
                     Ok(Value::Nil)
                 } else {
-                    Err(Control::Trap(Trap::new(
-                        E0503,
-                        format!("assertion failed: {} != {}", arg(0).debug(), arg(1).debug()),
-                        span,
-                    )))
+                    let message =
+                        format!("assertion failed: {} != {}", arg(0).debug(), arg(1).debug());
+                    self.charge(message.len() as u64, span)?;
+                    Err(Control::Trap(Trap::new(E0503, message, span)))
                 }
             }
             Builtin::Panic => Err(Control::Trap(Trap::new(
