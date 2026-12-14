@@ -15,7 +15,7 @@ use magilingua::diag::{diagnostics_json, explain};
 use magilingua::fmt::format_program;
 use magilingua::json::Json;
 use magilingua::runtime::{Policy, run_main, run_test};
-use magilingua::{Loaded, describe_json, load, parse_effects, render_diagnostics};
+use magilingua::{Loaded, describe_json, interface_hash, load, parse_effects, render_diagnostics};
 
 const VERSION: &str = "0.1.0";
 
@@ -446,17 +446,23 @@ fn describe_human(checked: &magilingua::types::Checked) -> String {
             out.push_str(&format!("  let {name}: {}\n", ty.render()));
         }
     }
+    if !checked.aliases.is_empty() {
+        out.push_str("aliases:\n");
+        for (name, ty) in &checked.aliases {
+            out.push_str(&format!("  type {name} = {}\n", ty.render()));
+        }
+    }
     if !checked.tests.is_empty() {
         out.push_str("tests:\n");
         for test in &checked.tests {
             out.push_str(&format!("  test \"{}\"\n", test.name));
         }
     }
-    let hash = format!(
-        "{:016x}",
-        magilingua::json::fnv1a64(describe_json(checked).render().as_bytes())
-    );
-    out.push_str(&format!("interface_hash: {hash}\n"));
+    let startup = magilingua::types::Effect::list(&checked.startup_effects);
+    out.push_str(&format!("startup_effects: [{startup}]\n"));
+    let main_effects = magilingua::types::Effect::list(&checked.main_effects);
+    out.push_str(&format!("main_effects: [{main_effects}]\n"));
+    out.push_str(&format!("interface_hash: {}\n", interface_hash(checked)));
     out
 }
 

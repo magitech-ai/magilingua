@@ -470,6 +470,42 @@ fn describe_hash_tracks_interface_only() {
 }
 
 #[test]
+fn describe_human_hash_matches_json_and_covers_aliases() {
+    let dir = TempDir::new("describe-human");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/contracts.magilingua");
+
+    let json_out = run(
+        &["describe", example.to_str().unwrap(), "--json"],
+        dir.path(),
+    );
+    assert!(json_out.status.success());
+    let json_text = stdout(&json_out);
+    let start = json_text.find("\"interface_hash\":\"").unwrap() + "\"interface_hash\":\"".len();
+    let json_hash = &json_text[start..start + 16];
+
+    let human_out = run(&["describe", example.to_str().unwrap()], dir.path());
+    assert!(human_out.status.success());
+    let human = stdout(&human_out);
+    let human_hash_line = human
+        .lines()
+        .find(|line| line.starts_with("interface_hash: "))
+        .expect("human describe must print interface_hash");
+    assert_eq!(
+        &human_hash_line["interface_hash: ".len()..],
+        json_hash,
+        "both renderers must present the same interface hash"
+    );
+    // Sections the JSON form carries must not be missing from the
+    // human form: the Account alias and both effect sets.
+    assert!(
+        human.contains("type Account = { balance: Int }"),
+        "got: {human}"
+    );
+    assert!(human.contains("startup_effects: [io]"), "got: {human}");
+    assert!(human.contains("main_effects: [io]"), "got: {human}");
+}
+
+#[test]
 fn explain_known_and_unknown_codes() {
     let dir = TempDir::new("explain");
     let output = run(&["explain", "E0401"], dir.path());
