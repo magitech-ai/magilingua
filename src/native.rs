@@ -240,6 +240,28 @@ fn expr_is_empty_coll(e: &Expr) -> bool {
 /// scalars, scalar lists/options, records, enums. (Deeper
 /// nesting and maps/results inside containers arrive in
 /// later slices.)
+/// Enum names referenced anywhere inside a subset type.
+fn enum_refs(ty: &STy, out: &mut Vec<String>) {
+    match ty {
+        STy::Enum(name) => out.push(name.clone()),
+        STy::List(e) | STy::Option(e) => enum_refs(e, out),
+        STy::Map(k, v) => {
+            enum_refs(k, out);
+            enum_refs(v, out);
+        }
+        STy::Record(fields) => {
+            for (_, f) in fields {
+                enum_refs(f, out);
+            }
+        }
+        STy::Result(o, e) => {
+            enum_refs(o, out);
+            enum_refs(e, out);
+        }
+        _ => {}
+    }
+}
+
 fn size_fn_name(ty: &STy) -> String {
     format!("mgh_size_{}", helper_tag(ty))
 }
@@ -823,7 +845,9 @@ fn compile_to_rust(
     // Enum registry: payloads must be nested_elem_ok types
     // (scalars and admitted containers).
     let mut enums: BTreeMap<String, Vec<(String, Vec<STy>)>> = BTreeMap::new();
+    let mut enum_spans: BTreeMap<String, Span> = BTreeMap::new();
     for info in checked.enums.values() {
+        enum_spans.insert(info.name.clone(), info.span);
         let mut variants: Vec<(String, Vec<STy>)> = Vec::new();
         for (vname, payload_tys, vspan) in &info.variants {
             let mut payload: Vec<STy> = Vec::new();
@@ -848,6 +872,65 @@ fn compile_to_rust(
             variants.push((vname.clone(), payload));
         }
         enums.insert(info.name.clone(), variants);
+    }
+    // Recursive enum types are outside the subset: codegen
+    // recursion over payload types (equality/size generation)
+    // would not terminate. Fail closed at the cycle member.
+    {
+        fn visit(
+            name: &str,
+            enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+            state: &mut BTreeMap<String, u8>,
+            cyclic: &mut Option<String>,
+        ) {
+            if cyclic.is_some() {
+                return;
+            }
+            match state.get(name) {
+                Some(1) => {
+                    *cyclic = Some(name.to_string());
+                    return;
+                }
+                Some(_) => return,
+                None => {}
+            }
+            state.insert(name.to_string(), 1);
+            if let Some(variants) = enums.get(name) {
+                for (_, payload) in variants {
+                    let mut refs = Vec::new();
+                    for pty in payload {
+                        enum_refs(pty, &mut refs);
+                    }
+                    for r in refs {
+                        if enums.contains_key(&r) {
+                            visit(&r, enums, state, cyclic);
+                            if cyclic.is_some() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            state.insert(name.to_string(), 2);
+        }
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        let mut cyclic: Option<String> = None;
+        for name in enums.keys() {
+            visit(name, &enums, &mut state, &mut cyclic);
+            if cyclic.is_some() {
+                break;
+            }
+        }
+        if let Some(name) = cyclic {
+            let span = enum_spans
+                .get(&name)
+                .copied()
+                .unwrap_or_else(|| Span::point(0));
+            return Err(e0705(
+                format!("native backend does not support recursive enum `{name}`"),
+                span,
+            ));
+        }
     }
     let codegen = Gen {
         checked,
@@ -5041,7 +5124,9 @@ fn value_eq_expr(
         ),
         STy::Enum(name) => match enums.get(name) {
             Some(variants) => {
-                let mut arms = format!("match (&*{a}, &*{b}) {{ ");
+                // `.as_ref()` normalizes owned Rc places and
+                // reference places alike to `&MgEnum_<name>`.
+                let mut arms = format!("match ({a}.as_ref(), {b}.as_ref()) {{ ");
                 for (vname, payload) in variants {
                     let rv = enum_variant_rust(vname);
                     let pbinds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();

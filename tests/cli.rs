@@ -4673,6 +4673,8 @@ fn native_engine_enum_container_payloads() {
             " print(str(a == b))\n",
             " print(str(EF.V([nan]) == EF.V([nan])))\n",
             " assert_eq(a, b)\n",
+            " let lst = [a]\n",
+            " print(str(lst == [b]))\n",
             " print(\"ok\")\n",
             "}\n",
         ),
@@ -4682,7 +4684,61 @@ fn native_engine_enum_container_payloads() {
         dir2.path(),
     );
     assert!(output.status.success(), "got: {}", stdout(&output));
-    assert_eq!(stdout(&output), "true\nfalse\nok\n");
+    assert_eq!(stdout(&output), "true\nfalse\ntrue\nok\n");
+}
+
+#[test]
+fn native_engine_recursive_enum_fail_closed() {
+    // Recursive enum types would loop codegen recursion over
+    // payload types (equality/size generation): the registry
+    // gate rejects the cycle member cleanly at its decl span.
+    // (Tree/VM accept them; documented subset boundary.)
+    let dir = TempDir::new("native-recursive-enum");
+    for (tag, src, needle) in [
+        (
+            "self",
+            "enum E { V(E), N }\nfn main() { print(str(E.V(E.N) == E.V(E.N))) }\n",
+            "recursive enum `E`",
+        ),
+        (
+            "mutual",
+            "enum A { V(B), N }\nenum B { W(A), M }\nfn main() { print(str(A.V(B.M))) }\n",
+            "recursive enum",
+        ),
+        (
+            "container",
+            "enum E { V(List<E>), N }\nfn main() { print(str(E.V([E.N]))) }\n",
+            "recursive enum `E`",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains(needle),
+            "{tag} expected {needle}: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
 }
 
 #[test]
