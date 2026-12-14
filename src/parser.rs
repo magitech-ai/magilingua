@@ -102,7 +102,11 @@ impl Parser {
         self.tokens[self.pos.saturating_sub(1)].span.end
     }
 
-    fn enter(&mut self) -> Result<(), ()> {
+    /// Run `f` under the nesting-depth bound. The increment and
+    /// decrement live here and only here, so leaving cannot be
+    /// forgotten at a recursive entry site — the pairing is
+    /// structural, not a per-caller obligation.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
@@ -113,11 +117,9 @@ impl Parser {
             );
             return Err(());
         }
-        Ok(())
-    }
-
-    fn leave(&mut self) {
+        let result = f(self);
         self.depth -= 1;
+        result
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>, span: Span) -> Diagnostic {
@@ -430,10 +432,7 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, ()> {
-        self.enter()?;
-        let result = self.parse_block_inner();
-        self.leave();
-        result
+        self.guarded(|this| this.parse_block_inner())
     }
 
     fn parse_block_inner(&mut self) -> Result<Block, ()> {
@@ -565,10 +564,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ()> {
-        self.enter()?;
-        let result = self.parse_binary(0);
-        self.leave();
-        result
+        self.guarded(|this| this.parse_binary(0))
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ()> {
@@ -618,10 +614,7 @@ impl Parser {
         match self.peek() {
             TokenKind::Minus => {
                 self.advance();
-                self.enter()?;
-                let operand = self.parse_unary();
-                self.leave();
-                let operand = operand?;
+                let operand = self.guarded(|this| this.parse_unary())?;
                 let span = Span::new(start, operand.span.end);
                 Ok(Expr::new(
                     ExprKind::Unary(UnOp::Neg, Box::new(operand)),
@@ -630,10 +623,7 @@ impl Parser {
             }
             TokenKind::Not => {
                 self.advance();
-                self.enter()?;
-                let operand = self.parse_unary();
-                self.leave();
-                let operand = operand?;
+                let operand = self.guarded(|this| this.parse_unary())?;
                 let span = Span::new(start, operand.span.end);
                 Ok(Expr::new(
                     ExprKind::Unary(UnOp::Not, Box::new(operand)),
@@ -875,10 +865,7 @@ impl Parser {
     fn parse_if(&mut self) -> Result<Expr, ()> {
         // `else if` chains recurse through here directly, bypassing the
         // parse_expr guard, so count them too.
-        self.enter()?;
-        let result = self.parse_if_inner();
-        self.leave();
-        result
+        self.guarded(|this| this.parse_if_inner())
     }
 
     fn parse_if_inner(&mut self) -> Result<Expr, ()> {
@@ -956,10 +943,7 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
-        self.enter()?;
-        let result = self.parse_pattern_inner();
-        self.leave();
-        result
+        self.guarded(|this| this.parse_pattern_inner())
     }
 
     fn parse_pattern_inner(&mut self) -> Result<Pattern, ()> {
@@ -1070,10 +1054,7 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
-        self.enter()?;
-        let result = self.parse_type_inner();
-        self.leave();
-        result
+        self.guarded(|this| this.parse_type_inner())
     }
 
     fn parse_type_inner(&mut self) -> Result<TypeExpr, ()> {

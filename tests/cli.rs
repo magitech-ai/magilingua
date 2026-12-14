@@ -572,6 +572,28 @@ fn explain_known_and_unknown_codes() {
 }
 
 #[test]
+fn long_flat_program_parses_without_depth_leak() {
+    // Pins the parser's scoped depth guard: 250 sequential
+    // statements must not accumulate depth. If the guard's
+    // decrement is ever lost, this fails with a false E0208.
+    let dir = TempDir::new("flat-program");
+    let mut source = String::from("fn main() {\n let mut acc = 0\n");
+    for _ in 0..250 {
+        source.push_str(" acc = acc + 1\n");
+    }
+    source.push_str(" print(str(acc))\n}\n");
+    let file = dir.write("prog.magilingua", &source);
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "250\n");
+}
+
+#[test]
 fn block_scope_shadowing_does_not_leak() {
     // Pins the single executor's scope discipline: bindings made
     // inside a block frame must not leak into the enclosing scope
