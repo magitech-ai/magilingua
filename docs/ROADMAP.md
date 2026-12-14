@@ -42,7 +42,13 @@ ease. Nothing here is implied to exist today.
       startup ⊆ main effects) over corpus + edge snippets; seeded
       generated-expression soundness (400 cases: checker accepts or
       rejects with catalogued codes; accepted programs run or trap
-      with catalogued codes, never panic).
+      with catalogued codes, never panic). Differential engine
+      fuzzing (`differential_engines_agree` in the same harness):
+      corpus + mutated programs run on tree/vm/native under
+      per-engine temp fs roots, comparing output, trap shape, and
+      resulting filesystem snapshots (documented step-tick and
+      native-subset boundaries excepted); 2,000-mutant local
+      campaigns clean at introduction.
 - [x] Add independent recursion guards and fuzz probes for public AST
       consumers (`check::check`, formatter, runtime), including caller-built
       ASTs. `ast::depth_excess_span` validates tree depth iteratively
