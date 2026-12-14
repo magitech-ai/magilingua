@@ -28,6 +28,8 @@ Notes:
 - These numbers exist to catch regressions, not to claim native speed.
   Native codegen remains a longer-term item (see `docs/ROADMAP.md`).
 - Step-budget trap *points* differ by engine (VM ticks per
-  instruction, tree walker per evaluation); allocation charges and
-  trap codes/messages/spans are identical by construction and by
-  differential test.
+  instruction, tree walker per evaluation); very deep recursion
+  under a raised `--max-depth` completes on the VM (heap frames)
+  where the tree walker may overflow the host stack. Allocation
+  charges and trap codes/messages/spans are otherwise identical
+  by construction and by differential test.

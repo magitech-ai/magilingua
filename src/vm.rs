@@ -8,10 +8,13 @@
 //! allocation charges mirror the tree walker's sites, trap
 //! codes/messages/spans are constructed identically, and the
 //! depth validation entry gate is shared. The one documented
-//! divergence class is step-budget trap *points*: the VM ticks
-//! per instruction, the tree walker per expression/statement
-//! evaluation, so E0701 can fire at different (but equivalent)
-//! program points under tight budgets.
+//! divergence classes are step-budget trap *points* (VM ticks
+//! per instruction, tree walker per expression/statement
+//! evaluation, so E0701 can fire at different but equivalent
+//! program points under tight budgets) and very deep recursion
+//! under a raised `--max-depth` (VM frames are heap-allocated
+//! and complete where the tree walker's Rust recursion may
+//! overflow the host stack).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -86,22 +89,34 @@ enum Op {
     Binary(BinOp),
     Unary(UnOp),
     CallBuiltin(Builtin, Vec<Span>),
-    CallFunction(usize, usize),
+    CallFunction(usize, usize, usize),
     BuildEnum {
         namespace: Rc<str>,
         variant: Rc<str>,
         argc: usize,
     },
+    /// Unit-variant path value (`Shape.Dot`): tree eval_path
+    /// constructs it uncharged (only the call form charges).
+    BuildEnumUnit {
+        namespace: Rc<str>,
+        variant: Rc<str>,
+    },
     BuildCtor(BuiltinCtor),
     BuildRecord(Vec<Rc<str>>),
     InterpBuild(Vec<InterpPart>),
     TryJump(usize),
-    TagTest(BuiltinCtor),
+    /// Tag test for builtin-ctor patterns: matches Option/Result
+    /// tags AND enum variants with this name (tree matcher checks
+    /// the value shape first, so `E.Some(x)` matches enums too).
+    TagTestOrVariant {
+        ctor: BuiltinCtor,
+        variant: Rc<str>,
+    },
     /// Variant-name test (any namespace), mirroring the tree
     /// walker's pattern matcher which compares variant only.
     VariantTag(Rc<str>),
     PayloadAt(usize),
-    UnwrapPayload,
+    UnwrapEither,
     AssertTrue {
         code: &'static str,
         message: Rc<String>,
@@ -120,6 +135,10 @@ enum Op {
         target: usize,
     },
     ReturnVal,
+    /// Exit this frame with an escaped value (`?`/`return` from
+    /// contracts): caller resumes at its ensures entry (the
+    /// CallFunction escape target), mirroring Control::Return.
+    ReturnEscape,
 }
 
 #[derive(Clone)]
@@ -158,6 +177,10 @@ struct FnCompiler<'a> {
     loops: Vec<LoopCtx>,
     return_jumps: Vec<usize>,
     try_jumps: Vec<usize>,
+    /// CallFunction instruction indices awaiting escape-target
+    /// patching (to this function's ensures entry, or the boot
+    /// per-global trap).
+    call_sites: Vec<usize>,
 }
 
 type CompileResult<T> = Result<T, String>;
@@ -174,6 +197,7 @@ impl<'a> FnCompiler<'a> {
             loops: Vec::new(),
             return_jumps: Vec::new(),
             try_jumps: Vec::new(),
+            call_sites: Vec::new(),
         }
     }
 
@@ -186,6 +210,7 @@ impl<'a> FnCompiler<'a> {
         match &mut self.instrs[at].op {
             Op::Jump(t) | Op::JumpIfFalse(t) | Op::TryJump(t) => *t = target,
             Op::RangeNext { target: t, .. } => *t = target,
+            Op::CallFunction(_, _, t) => *t = target,
             _ => unreachable!("patch target is not a jump"),
         }
     }
@@ -328,18 +353,30 @@ impl<'a> FnCompiler<'a> {
                 Ok(())
             }
             Stmt::While { cond, body, span } => {
+                // Mark the entry stack height: break/continue from
+                // nested expressions may leave pending operands;
+                // loop exits truncate back to it (tree: operands
+                // simply never existed).
+                let mark_slot = self.alloc_slot();
+                self.emit(Op::MarkStack(mark_slot), *span);
                 let start = self.pc();
                 self.compile_expr(cond)?;
                 let exit_jump = self.emit(Op::JumpIfFalse(usize::MAX), *span);
                 self.loops.push(LoopCtx {
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
-                    continue_target: Some(start),
+                    continue_target: None,
                 });
                 self.compile_block_discard(body)?;
                 let ctx = self.loops.pop().expect("loop ctx");
+                let continue_pc = self.pc();
+                self.emit(Op::TruncateToSlot(mark_slot), *span);
+                for jump in &ctx.continue_jumps {
+                    self.patch(*jump, continue_pc);
+                }
                 self.emit(Op::Jump(start), *span);
                 let end = self.pc();
+                self.emit(Op::TruncateToSlot(mark_slot), *span);
                 self.patch(exit_jump, end);
                 for jump in ctx.break_jumps {
                     self.patch(jump, end);
@@ -356,6 +393,8 @@ impl<'a> FnCompiler<'a> {
                 if let Some((low_slot, high_slot, cur_slot)) = self.try_lazy_range_slots(iter)? {
                     let _ = (low_slot, high_slot);
                     let var_slot = self.alloc_slot();
+                    let mark_slot = self.alloc_slot();
+                    self.emit(Op::MarkStack(mark_slot), iter.span);
                     let loop_start = self.pc();
                     let exit_jump = self.emit(
                         Op::RangeNext {
@@ -380,6 +419,7 @@ impl<'a> FnCompiler<'a> {
                     let ctx = self.loops.pop().expect("loop ctx");
                     self.pop_scope();
                     let increment_pc = self.pc();
+                    self.emit(Op::TruncateToSlot(mark_slot), iter.span);
                     for jump in &ctx.continue_jumps {
                         self.patch(*jump, increment_pc);
                     }
@@ -389,6 +429,7 @@ impl<'a> FnCompiler<'a> {
                     self.emit(Op::StoreLocal(cur_slot), iter.span);
                     self.emit(Op::Jump(loop_start), *span);
                     let end = self.pc();
+                    self.emit(Op::TruncateToSlot(mark_slot), *span);
                     self.patch(exit_jump, end);
                     for jump in ctx.break_jumps {
                         self.patch(jump, end);
@@ -400,6 +441,8 @@ impl<'a> FnCompiler<'a> {
                 let iter_slot = self.alloc_slot();
                 let len_slot = self.alloc_slot();
                 let idx_slot = self.alloc_slot();
+                let mark_slot = self.alloc_slot();
+                self.emit(Op::MarkStack(mark_slot), iter.span);
                 self.compile_expr(iter)?;
                 self.emit(Op::SnapshotForIter, iter.span);
                 self.emit(Op::StoreLocal(iter_slot), iter.span);
@@ -438,6 +481,7 @@ impl<'a> FnCompiler<'a> {
                 let ctx = self.loops.pop().expect("loop ctx");
                 self.pop_scope();
                 let increment_pc = self.pc();
+                self.emit(Op::TruncateToSlot(mark_slot), iter.span);
                 for jump in &ctx.continue_jumps {
                     self.patch(*jump, increment_pc);
                 }
@@ -447,6 +491,7 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Op::StoreLocal(idx_slot), iter.span);
                 self.emit(Op::Jump(loop_start), *span);
                 let end = self.pc();
+                self.emit(Op::TruncateToSlot(mark_slot), *span);
                 self.patch(exit_jump, end);
                 for jump in ctx.break_jumps {
                     self.patch(jump, end);
@@ -693,10 +738,9 @@ impl<'a> FnCompiler<'a> {
                 }
                 if self.checked.enums.contains_key(namespace) {
                     self.emit(
-                        Op::BuildEnum {
+                        Op::BuildEnumUnit {
                             namespace: Rc::from(namespace),
                             variant: Rc::from(member),
-                            argc: 0,
                         },
                         span,
                     );
@@ -746,7 +790,8 @@ impl<'a> FnCompiler<'a> {
                     for arg in args {
                         self.compile_expr(&arg.value)?;
                     }
-                    self.emit(Op::CallFunction(idx, args.len()), span);
+                    let site = self.emit(Op::CallFunction(idx, args.len(), usize::MAX), span);
+                    self.call_sites.push(site);
                     return Ok(());
                 }
                 if let Some(Type::Record(_)) = self.checked.aliases.get(name) {
@@ -938,11 +983,17 @@ impl<'a> FnCompiler<'a> {
                         return Err("pattern arity mismatch".to_string());
                     }
                     self.emit(Op::Dup, span);
-                    self.emit(Op::TagTest(ctor), span);
+                    self.emit(
+                        Op::TagTestOrVariant {
+                            ctor,
+                            variant: Rc::from(last),
+                        },
+                        span,
+                    );
                     let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
                     fail_jumps.push(jf);
                     self.emit(Op::Pop, span);
-                    self.emit(Op::UnwrapPayload, span);
+                    self.emit(Op::UnwrapEither, span);
                     return self.gen_pattern_test(&args[0], fail_jumps);
                 }
                 BuiltinCtor::None => {
@@ -950,7 +1001,13 @@ impl<'a> FnCompiler<'a> {
                         return Err("pattern arity mismatch".to_string());
                     }
                     self.emit(Op::Dup, span);
-                    self.emit(Op::TagTest(BuiltinCtor::None), span);
+                    self.emit(
+                        Op::TagTestOrVariant {
+                            ctor: BuiltinCtor::None,
+                            variant: Rc::from(last),
+                        },
+                        span,
+                    );
                     let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
                     fail_jumps.push(jf);
                     self.emit(Op::Pop, span);
@@ -991,7 +1048,11 @@ fn compile_function(
     }
     compiler.result_slot = compiler.next_slot;
     compiler.next_slot += 1;
-    // Requires.
+    // Requires. A `?`/`return` escape here propagates straight
+    // out of the callee (tree: Control::Return leaves
+    // call_function_inner immediately; body and ensures do not
+    // run), so those jumps land on a dedicated ReturnEscape
+    // trampoline reached by jump only.
     for condition in &decl.requires {
         compiler.compile_expr(condition)?;
         compiler.emit(
@@ -1001,6 +1062,20 @@ fn compile_function(
             },
             condition.span,
         );
+    }
+    let requires_return_jumps: Vec<usize> = std::mem::take(&mut compiler.return_jumps);
+    let requires_try_jumps: Vec<usize> = std::mem::take(&mut compiler.try_jumps);
+    let requires_skip_body = compiler.emit(Op::Jump(usize::MAX), decl.body.span);
+    let requires_propagate_pc = compiler.pc();
+    compiler.emit(Op::ReturnEscape, decl.body.span);
+    let body_start = compiler.pc();
+    compiler.patch(requires_skip_body, body_start);
+    for jump in requires_return_jumps.into_iter().chain(requires_try_jumps) {
+        compiler.patch(jump, requires_propagate_pc);
+    }
+    let requires_call_sites: Vec<usize> = std::mem::take(&mut compiler.call_sites);
+    for site in requires_call_sites {
+        compiler.patch(site, requires_propagate_pc);
     }
     // Body (value on stack), then ensures entry.
     compiler.compile_block_value(&decl.body)?;
@@ -1012,6 +1087,10 @@ fn compile_function(
     let try_jumps: Vec<usize> = std::mem::take(&mut compiler.try_jumps);
     for jump in try_jumps {
         compiler.patch(jump, ensure_start);
+    }
+    let body_call_sites: Vec<usize> = std::mem::take(&mut compiler.call_sites);
+    for site in body_call_sites {
+        compiler.patch(site, ensure_start);
     }
     compiler.emit(Op::StoreLocal(compiler.result_slot), decl.body.span);
     if !decl.ensures.is_empty() {
@@ -1032,6 +1111,24 @@ fn compile_function(
             );
         }
         compiler.pop_scope();
+    }
+    // `?`/`return` escapes from ensures conditions themselves
+    // propagate the escaped value out of the function (remaining
+    // ensures skipped), landing on a ReturnEscape trampoline; the
+    // fallthrough path jumps over it to the final load.
+    let ensures_return_jumps: Vec<usize> = std::mem::take(&mut compiler.return_jumps);
+    let ensures_try_jumps: Vec<usize> = std::mem::take(&mut compiler.try_jumps);
+    let ensures_skip_propagate = compiler.emit(Op::Jump(usize::MAX), decl.body.span);
+    let ensures_propagate_pc = compiler.pc();
+    compiler.emit(Op::ReturnEscape, decl.body.span);
+    let final_load_pc = compiler.pc();
+    compiler.patch(ensures_skip_propagate, final_load_pc);
+    for jump in ensures_return_jumps.into_iter().chain(ensures_try_jumps) {
+        compiler.patch(jump, ensures_propagate_pc);
+    }
+    let ensures_call_sites: Vec<usize> = std::mem::take(&mut compiler.call_sites);
+    for site in ensures_call_sites {
+        compiler.patch(site, ensures_propagate_pc);
     }
     compiler.emit(Op::LoadLocal(compiler.result_slot), decl.body.span);
     compiler.emit(Op::ReturnVal, decl.body.span);
@@ -1069,33 +1166,36 @@ fn compile_program(program: &Program, checked: &Checked) -> CompileResult<Compil
             if let Item::Global(decl) = item {
                 let returns_before = compiler.return_jumps.len();
                 let tries_before = compiler.try_jumps.len();
+                let calls_before = compiler.call_sites.len();
                 compiler.compile_expr(&decl.value)?;
                 let mut escaped: Vec<usize> =
                     compiler.return_jumps.drain(returns_before..).collect();
                 let try_escaped: Vec<usize> = compiler.try_jumps.drain(tries_before..).collect();
                 escaped.extend(try_escaped);
-                if escaped.is_empty() {
-                    compiler.emit(Op::StoreGlobal(Rc::from(decl.name.as_str())), decl.span);
-                } else {
-                    // Success falls through over the trap; `return`
-                    // / `?` escapes land on it (tree: E0608 at the
-                    // declaration span from boot's control collapse).
-                    let ok_jump = compiler.emit(Op::Jump(usize::MAX), decl.span);
-                    let trap_pc = compiler.pc();
-                    compiler.emit(
-                        Op::TrapNow {
-                            code: crate::diag::E0608,
-                            message: Rc::new("return escaped its function".to_string()),
-                        },
-                        decl.span,
-                    );
-                    let store_pc = compiler.pc();
-                    compiler.patch(ok_jump, store_pc);
-                    for jump in escaped {
-                        compiler.patch(jump, trap_pc);
-                    }
-                    compiler.emit(Op::StoreGlobal(Rc::from(decl.name.as_str())), decl.span);
+                let global_call_sites: Vec<usize> =
+                    compiler.call_sites.drain(calls_before..).collect();
+                // Success falls through over the trap; `return` /
+                // `?` escapes and callee escapes land on it (tree:
+                // E0608 at the declaration span from boot's
+                // control collapse).
+                let ok_jump = compiler.emit(Op::Jump(usize::MAX), decl.span);
+                let trap_pc = compiler.pc();
+                compiler.emit(
+                    Op::TrapNow {
+                        code: crate::diag::E0608,
+                        message: Rc::new("return escaped its function".to_string()),
+                    },
+                    decl.span,
+                );
+                let store_pc = compiler.pc();
+                compiler.patch(ok_jump, store_pc);
+                for jump in escaped {
+                    compiler.patch(jump, trap_pc);
                 }
+                for site in global_call_sites {
+                    compiler.patch(site, trap_pc);
+                }
+                compiler.emit(Op::StoreGlobal(Rc::from(decl.name.as_str())), decl.span);
             }
         }
         compiler.emit(Op::ConstNil, Span::point(0));
@@ -1123,6 +1223,10 @@ fn compile_program(program: &Program, checked: &Checked) -> CompileResult<Compil
             for jump in try_jumps {
                 compiler.patch(jump, ensure_start);
             }
+            let body_call_sites: Vec<usize> = std::mem::take(&mut compiler.call_sites);
+            for site in body_call_sites {
+                compiler.patch(site, ensure_start);
+            }
             compiler.emit(Op::StoreLocal(compiler.result_slot), decl.body.span);
             compiler.emit(Op::LoadLocal(compiler.result_slot), decl.body.span);
             compiler.emit(Op::ReturnVal, decl.body.span);
@@ -1147,6 +1251,10 @@ struct Frame {
     pc: usize,
     locals: Vec<Value>,
     stack: Vec<Value>,
+    /// Whether this frame counts against the call-depth budget
+    /// (entry frames — boot chunk, test bodies — do not, mirroring
+    /// the tree walker's depth counter).
+    counted: bool,
 }
 
 struct Vm<'a> {
@@ -1154,6 +1262,7 @@ struct Vm<'a> {
     policy: &'a Policy,
     globals: BTreeMap<String, Value>,
     frames: Vec<Frame>,
+    depth_count: usize,
     output: String,
     alloc_bytes: u64,
     steps: u64,
@@ -1206,6 +1315,7 @@ impl<'a> Vm<'a> {
             policy,
             globals: BTreeMap::new(),
             frames: Vec::new(),
+            depth_count: 0,
             output: String::new(),
             alloc_bytes: 0,
             steps: 0,
@@ -1248,20 +1358,26 @@ impl<'a> Vm<'a> {
         args: Vec<Value>,
         span: Span,
     ) -> Result<(), Control> {
-        if self.frames.len() >= self.policy.max_depth {
+        if self.depth_count >= self.policy.max_depth {
             return Err(Control::Trap(Trap::new(
                 E0702,
                 format!("maximum call depth ({}) exceeded", self.policy.max_depth),
                 span,
             )));
         }
-        self.push_frame(fn_idx, args)
+        self.depth_count += 1;
+        self.push_frame(fn_idx, args, true)
     }
 
     /// Push a frame without the depth check (entry points: boot
     /// chunk and test bodies mirror the tree walker's unchecked
     /// entry paths; `main` entry keeps its check via call_function).
-    fn push_frame(&mut self, fn_idx: usize, args: Vec<Value>) -> Result<(), Control> {
+    fn push_frame(
+        &mut self,
+        fn_idx: usize,
+        args: Vec<Value>,
+        counted: bool,
+    ) -> Result<(), Control> {
         let nslots = self.compiled.fns[fn_idx].nslots;
         let mut locals = vec![Value::Nil; nslots];
         for (index, value) in args.into_iter().enumerate() {
@@ -1274,6 +1390,7 @@ impl<'a> Vm<'a> {
             pc: 0,
             locals,
             stack: Vec::new(),
+            counted,
         });
         Ok(())
     }
@@ -1521,10 +1638,17 @@ impl<'a> Vm<'a> {
                     }
                     self.push(result);
                 }
-                Op::CallFunction(fn_idx, argc) => {
+                Op::CallFunction(fn_idx, argc, _) => {
                     let stack = &mut self.frame_mut().stack;
                     let args = stack.split_off(stack.len() - argc);
                     self.call_function(*fn_idx, args, instr.span)?;
+                }
+                Op::BuildEnumUnit { namespace, variant } => {
+                    self.push(Value::Enum {
+                        enum_name: namespace.clone(),
+                        variant: variant.clone(),
+                        payload: Rc::new(Vec::new()),
+                    });
                 }
                 Op::BuildEnum {
                     namespace,
@@ -1616,7 +1740,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                 }
-                Op::TagTest(ctor) => {
+                Op::TagTestOrVariant { ctor, variant } => {
                     let value = self.frame_mut().stack.last().cloned().ok_or_else(|| {
                         Control::Trap(Trap::new(
                             crate::diag::E0606,
@@ -1624,13 +1748,26 @@ impl<'a> Vm<'a> {
                             instr.span,
                         ))
                     })?;
+                    // Value shape decides (tree matcher order):
+                    // Option/Result tags first, then enum variants
+                    // by name with matching payload arity.
                     let matched = matches!(
                         (&value, ctor),
                         (Value::Option(Some(_)), BuiltinCtor::Some)
                             | (Value::Option(None), BuiltinCtor::None)
                             | (Value::Result(true, _), BuiltinCtor::Ok)
                             | (Value::Result(false, _), BuiltinCtor::Err)
-                    );
+                    ) || match &value {
+                        Value::Enum {
+                            variant: v,
+                            payload,
+                            ..
+                        } if v == variant => match ctor {
+                            BuiltinCtor::None => payload.is_empty(),
+                            _ => payload.len() == 1,
+                        },
+                        _ => false,
+                    };
                     self.push(Value::Bool(matched));
                 }
                 Op::VariantTag(variant) => {
@@ -1666,11 +1803,20 @@ impl<'a> Vm<'a> {
                     };
                     self.push(payload_value);
                 }
-                Op::UnwrapPayload => {
+                Op::UnwrapEither => {
                     let value = self.pop(instr.span)?;
                     let payload = match &value {
                         Value::Option(Some(inner)) => (**inner).clone(),
                         Value::Result(_, inner) => (**inner).clone(),
+                        Value::Enum { payload, .. } => {
+                            payload.first().cloned().ok_or_else(|| {
+                                Control::Trap(Trap::new(
+                                    crate::diag::E0606,
+                                    "unwrap of enum without payload (compiler bug)",
+                                    instr.span,
+                                ))
+                            })?
+                        }
                         _ => {
                             return Err(Control::Trap(Trap::new(
                                 crate::diag::E0606,
@@ -1723,10 +1869,38 @@ impl<'a> Vm<'a> {
                 }
                 Op::ReturnVal => {
                     let value = self.pop(instr.span)?;
-                    self.frames.pop();
+                    let frame = self.frames.pop().expect("frame exists");
+                    if frame.counted {
+                        self.depth_count -= 1;
+                    }
                     match self.frames.last_mut() {
                         None => return Ok(value),
                         Some(caller) => caller.stack.push(value),
+                    }
+                }
+                Op::ReturnEscape => {
+                    let value = self.pop(instr.span)?;
+                    let frame = self.frames.pop().expect("frame exists");
+                    if frame.counted {
+                        self.depth_count -= 1;
+                    }
+                    match self.frames.last_mut() {
+                        // Escaped past the entry frame: the tree
+                        // walker surfaces Control::Return at the
+                        // host boundary (E0608 via control_into_trap).
+                        None => return Err(Control::Return(value)),
+                        Some(caller) => {
+                            caller.stack.push(value);
+                            // Resume at the escape target recorded
+                            // in the CallFunction that invoked us
+                            // (caller.pc points just past it).
+                            let caller_fn = caller.fn_idx;
+                            let call_pc = caller.pc - 1;
+                            caller.pc = match &compiled.fns[caller_fn].instrs[call_pc].op {
+                                Op::CallFunction(_, _, target) => *target,
+                                _ => usize::MAX,
+                            };
+                        }
                     }
                 }
             }
@@ -1996,7 +2170,7 @@ pub fn run_main_vm(program: &Program, checked: &Checked, policy: Policy) -> RunR
     // Boot first (mirroring run_main): global initializers run
     // before the `main` existence check, output preserved.
     let boot_result = (|| -> Result<Value, Control> {
-        vm.push_frame(compiled.boot, Vec::new())?;
+        vm.push_frame(compiled.boot, Vec::new(), false)?;
         vm.execute()
     })();
     if let Err(control) = boot_result {
@@ -2059,7 +2233,7 @@ pub fn run_test_vm(
     let mut vm = Vm::new(Rc::clone(&compiled), &policy);
     // Boot first, then the test-existence check (mirrors run_test).
     let boot_result = (|| -> Result<Value, Control> {
-        vm.push_frame(compiled.boot, Vec::new())?;
+        vm.push_frame(compiled.boot, Vec::new(), false)?;
         vm.execute()
     })();
     if let Err(control) = boot_result {
@@ -2087,7 +2261,7 @@ pub fn run_test_vm(
     };
     let test_result = (|| -> Result<Value, Control> {
         // Test bodies have no entry depth check in the tree walker.
-        vm.push_frame(test_idx, Vec::new())?;
+        vm.push_frame(test_idx, Vec::new(), false)?;
         vm.execute()
     })();
     let output = std::mem::take(&mut vm.output);

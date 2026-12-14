@@ -1365,6 +1365,205 @@ fn vm_engine_test_subcommand() {
 }
 
 #[test]
+fn vm_engine_contract_escapes_propagate() {
+    // `?` inside requires/ensures propagates Control::Return out
+    // through the caller (tree semantics): the caller's body is
+    // abandoned. Both engines print only "before".
+    let dir = TempDir::new("vm-contract-escapes");
+    let requires_src = concat!(
+        "fn inner(x: Int) -> Result<Int, Str> {\n",
+        "    if x == 1 { Ok(x) } else { Err(\"bad\") }\n",
+        "}\n",
+        "fn guarded(x: Int) -> Result<Int, Str>\n",
+        "    requires inner(x)? == 1\n",
+        "{\n",
+        "    Ok(x * 10)\n",
+        "}\n",
+        "fn main() {\n",
+        "    print(\"before\")\n",
+        "    match guarded(2) {\n",
+        "        Result.Ok(v) => print(str(v)),\n",
+        "        Result.Err(e) => print(f\"err {e}\"),\n",
+        "    }\n",
+        "    print(\"after\")\n",
+        "}\n",
+    );
+    let file = dir.write("requires.magilingua", requires_src);
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "before\n", "{engine}");
+    }
+
+    let ensures_src = concat!(
+        "fn probe(x: Int) -> Result<Int, Str> {\n",
+        "    if x >= 0 { Ok(x) } else { Err(\"from-probe\") }\n",
+        "}\n",
+        "fn outer(x: Int) -> Result<Int, Str>\n",
+        "    ensures probe(x)? >= 0\n",
+        "{\n",
+        "    Ok(x)\n",
+        "}\n",
+        "fn main() {\n",
+        "    print(\"before\")\n",
+        "    match outer(-5) {\n",
+        "        Result.Ok(v) => print(f\"ok {v}\"),\n",
+        "        Result.Err(e) => print(f\"err {e}\"),\n",
+        "    }\n",
+        "    print(\"after\")\n",
+        "}\n",
+    );
+    let file = dir.write("ensures.magilingua", ensures_src);
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "before\n", "{engine}");
+    }
+}
+
+#[test]
+fn vm_engine_break_continue_stack_residue() {
+    // break from a nested expression with pending operands must
+    // not corrupt the enclosing expression's stack slots.
+    let dir = TempDir::new("vm-loop-residue");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let v = 500 + {\n",
+            "  let mut i = 0\n",
+            "  while i < 3 {\n",
+            "   let xs = [1, { break }]\n",
+            "   i = i + 1\n",
+            "  }\n",
+            "  42\n",
+            " }\n",
+            " print(str(v))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "542\n", "{engine}");
+    }
+}
+
+#[test]
+fn vm_engine_enum_variants_named_like_ctors() {
+    // Enum variants named Some/None/Ok/Err match by variant name
+    // (tree matcher dispatches on value shape first).
+    let dir = TempDir::new("vm-enum-ctor-names");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum F { None, Ok(Int), Err(Str), Val }\n",
+            "fn g(f: F) -> Str {\n",
+            "    match f {\n",
+            "        F.None => \"none-var\",\n",
+            "        F.Ok(v) => f\"ok-var {v}\",\n",
+            "        F.Err(e) => f\"err-var {e}\",\n",
+            "        F.Val => \"val\",\n",
+            "    }\n",
+            "}\n",
+            "fn main() {\n",
+            "    print(g(F.None))\n",
+            "    print(g(F.Ok(3)))\n",
+            "    print(g(F.Err(\"boom\")))\n",
+            "    print(g(F.Val))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "vm"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "vm: {}", stdout(&output));
+    assert_eq!(stdout(&output), "none-var\nok-var 3\nerr-var boom\nval\n");
+}
+
+#[test]
+fn vm_engine_unit_variant_path_is_uncharged() {
+    // `let s = Shape.Dot` (path form) charges nothing in the tree
+    // walker; the VM must match byte-for-byte in JSON at tiny
+    // budgets.
+    let dir = TempDir::new("vm-unit-variant");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum Shape { Dot, Circle(Int) }\nfn main() {\n let s = Shape.Dot\n print(str(s))\n print(\"dot\")\n}\n",
+    );
+    for budget in ["0", "10", "24", "100"] {
+        let tree = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        let vm = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "vm",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(stdout(&vm), stdout(&tree), "budget {budget}");
+        assert_eq!(
+            vm.status.success(),
+            tree.status.success(),
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn vm_engine_test_depth_not_counted() {
+    // Test bodies do not consume call depth in either engine:
+    // --max-depth 1 still allows a test to call one function.
+    let dir = TempDir::new("vm-test-depth");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn one() -> Int { 1 }\ntest \"t\" {\n assert_eq(one(), 1)\n}\n",
+    );
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &[
+                "test",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--max-depth",
+                "1",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
