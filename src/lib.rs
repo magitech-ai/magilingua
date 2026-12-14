@@ -189,7 +189,7 @@ fn interface_without_hash(checked: &Checked) -> json::Json {
         .map(|test| json::Json::str(test.name.clone()))
         .collect();
 
-    let interface = json::Json::obj(vec![
+    json::Json::obj(vec![
         ("functions", json::Json::arr(functions)),
         ("enums", json::Json::arr(enums)),
         ("globals", json::Json::arr(globals)),
@@ -215,8 +215,7 @@ fn interface_without_hash(checked: &Checked) -> json::Json {
                     .collect(),
             ),
         ),
-    ]);
-    interface
+    ])
 }
 
 /// The interface hash: FNV-1a over the canonical interface JSON
