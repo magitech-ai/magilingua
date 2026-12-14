@@ -15,17 +15,37 @@ pub struct ParseOutput {
 pub fn parse(tokens: Vec<Token>, comments: Vec<Comment>) -> ParseOutput {
     let mut parser = Parser::new(tokens);
     let items = parser.parse_items();
-    let diagnostics = parser.diagnostics;
-    if diagnostics.iter().any(|d| d.is_error()) {
-        ParseOutput {
-            program: None,
-            diagnostics,
-        }
-    } else {
-        ParseOutput {
-            program: Some(Program { items, comments }),
-            diagnostics,
-        }
+    let mut diagnostics = parser.diagnostics;
+    // Exact tree-depth gate: per-sub-parser counters cannot see
+    // compositions across interpolation boundaries (each nested
+    // interpolation parses with fresh counters), so the bound the
+    // later stages rely on is enforced here, once, on the finished
+    // tree with the same iterative walker the entry points use.
+    // This makes "parser-legal => within MAX_AST_DEPTH" true by
+    // construction rather than by counter arithmetic.
+    if diagnostics.iter().all(|d| !d.is_error()) {
+        let program = Program { items, comments };
+        return match depth_excess_span(&program) {
+            Some(span) => {
+                diagnostics.push(Diagnostic::error(
+                    E0208,
+                    format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+                    span,
+                ));
+                ParseOutput {
+                    program: None,
+                    diagnostics,
+                }
+            }
+            None => ParseOutput {
+                program: Some(program),
+                diagnostics,
+            },
+        };
+    }
+    ParseOutput {
+        program: None,
+        diagnostics,
     }
 }
 
@@ -49,41 +69,15 @@ struct Parser {
     pos: usize,
     diagnostics: Vec<Diagnostic>,
     depth: usize,
-    /// Binary/postfix operators already consumed by enclosing
-    /// invocations whose tree is an ancestor of the current
-    /// position. Interpolation sub-parsers inherit these (and
-    /// `depth`) so every bound is cumulative across the seam —
-    /// a fresh sub-parser used to reset all three, letting two
-    /// parser-legal 512-chains compose past the AST depth bound.
-    chain_base: usize,
-    postfix_base: usize,
-    /// Peak chain/postfix consumption anywhere in this parse,
-    /// transferred back to a parent parser after an interpolation
-    /// operand (whose own counters start from the inherited bases).
-    max_chain_seen: usize,
-    max_postfix_seen: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self::with_budgets(tokens, 0, 0, 0)
-    }
-
-    fn with_budgets(
-        tokens: Vec<Token>,
-        depth: usize,
-        chain_base: usize,
-        postfix_base: usize,
-    ) -> Self {
         Parser {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
-            depth,
-            chain_base,
-            postfix_base,
-            max_chain_seen: chain_base,
-            max_postfix_seen: postfix_base,
+            depth: 0,
         }
     }
 
@@ -594,13 +588,8 @@ impl Parser {
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ()> {
-        // chain_base is a path counter: operators already consumed
-        // by ancestors of the current operand. It is saved/restored
-        // around this invocation so sibling subtrees do not leak
-        // into each other, while interpolation operands transfer
-        // their peak consumption back (see parse_primary FStr).
-        let saved_chain_base = self.chain_base;
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 TokenKind::Or => BinOp::Or,
@@ -623,23 +612,20 @@ impl Parser {
                 break;
             }
             self.advance();
-            if self.chain_base + 1 > MAX_CHAIN {
+            chain += 1;
+            if chain > MAX_CHAIN {
                 self.error(
                     E0208,
                     "expression chain too long (limit 512 operators); split it into steps",
                     self.peek_span(),
                 );
-                self.chain_base = saved_chain_base;
                 return Err(());
             }
-            self.chain_base += 1;
-            self.max_chain_seen = self.max_chain_seen.max(self.chain_base);
             self.skip_newlines();
             let rhs = self.parse_binary(prec + 1)?;
             let span = lhs.span.merge(rhs.span);
             lhs = Expr::new(ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span);
         }
-        self.chain_base = saved_chain_base;
         Ok(lhs)
     }
 
@@ -669,11 +655,8 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, ()> {
-        // postfix_base is a path counter like chain_base in
-        // parse_binary: saved/restored around this invocation,
-        // incremented per postfix operator along the spine.
-        let saved_postfix_base = self.postfix_base;
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
             if !matches!(
                 self.peek(),
@@ -681,17 +664,15 @@ impl Parser {
             ) {
                 break;
             }
-            if self.postfix_base + 1 > MAX_POSTFIX_CHAIN {
+            chain += 1;
+            if chain > MAX_POSTFIX_CHAIN {
                 self.error(
                     E0208,
                     "postfix chain too long (limit 100 operations); split it into steps",
                     self.peek_span(),
                 );
-                self.postfix_base = saved_postfix_base;
                 return Err(());
             }
-            self.postfix_base += 1;
-            self.max_postfix_seen = self.max_postfix_seen.max(self.postfix_base);
             match self.peek().clone() {
                 TokenKind::LParen => {
                     let open = self.advance();
@@ -765,7 +746,6 @@ impl Parser {
                 _ => break,
             }
         }
-        self.postfix_base = saved_postfix_base;
         Ok(expr)
     }
 
@@ -807,13 +787,18 @@ impl Parser {
                     match part {
                         FPart::Text(text) => out.push(StrPart::Text(text)),
                         FPart::Expr(tokens) => {
-                            let mut sub = Parser::with_budgets(
-                                tokens,
-                                self.depth,
-                                self.chain_base,
-                                self.postfix_base,
-                            );
-                            let expr = sub.parse_expr()?;
+                            let mut sub = Parser::new(tokens);
+                            let expr = match sub.parse_expr() {
+                                Ok(expr) => expr,
+                                Err(()) => {
+                                    // Sub-parser errors must reach the
+                                    // caller: swallowing them here once
+                                    // silently truncated programs
+                                    // (item dropped, no diagnostics).
+                                    self.diagnostics.extend(sub.diagnostics);
+                                    return Err(());
+                                }
+                            };
                             sub.skip_newlines();
                             if !sub.at_eof() {
                                 let found = sub.peek().describe();
@@ -825,8 +810,6 @@ impl Parser {
                                 self.diagnostics.extend(sub.diagnostics);
                                 return Err(());
                             }
-                            self.chain_base = self.chain_base.max(sub.max_chain_seen);
-                            self.postfix_base = self.postfix_base.max(sub.max_postfix_seen);
                             self.diagnostics.extend(sub.diagnostics);
                             out.push(StrPart::Expr(expr));
                         }

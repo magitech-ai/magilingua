@@ -173,34 +173,70 @@ fn runtime_traps_deep_ast_with_e0208() {
 }
 
 #[test]
-fn interp_boundary_chains_are_cumulative() {
-    // Regression: an interpolation operand must not reset chain
-    // accounting. Outer 512-op Str chain whose leftmost operand is
-    // an interpolation holding an inner 512-op Int chain ending in
-    // a 99-deep postfix — parser-legal before cumulative accounting
-    // (walker depth ≈1127 tripped AST validation instead). Now the
-    // parser itself rejects the composition with its chain limit,
-    // and validation never sees an over-deep tree from source.
+fn interp_composition_trips_parse_depth_gate() {
+    // Regression: interpolation sub-parsers reset the parser's own
+    // depth/chain counters, so compositions (outer 512-op Str chain
+    // whose leftmost operand interpolates an inner 512-op Int chain
+    // over a 99-deep postfix) were parser-legal at tree depth ~1127.
+    // The exact post-parse depth gate now rejects them in parse()
+    // itself — before checking — with the shared E0208 bound.
     let deep_ty = format!("{}Int{}", "List<".repeat(99), ">".repeat(99));
     let postfix = format!("x{}", "[0]".repeat(99));
     let inner = format!("{}{}", postfix, " + 1".repeat(512));
     let outer = format!("f\"{{{inner}}}\"{}", " + \"a\"".repeat(512));
     let source = format!("fn f(x: {deep_ty}) -> Str {{ {outer} }}\nfn main() {{}}\n");
-    let loaded = magilingua::load("interp-chain", &source);
-    let messages: Vec<&str> = loaded
-        .diagnostics()
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
+    let lexed = magilingua::lexer::lex(&source);
+    let output = magilingua::parser::parse(lexed.tokens, lexed.comments);
     assert!(
-        messages.iter().any(|m| m.contains("chain too long")),
-        "expected cumulative parser chain rejection, got: {messages:?}"
+        output.program.is_none(),
+        "over-deep composition must be rejected at parse gate"
     );
     assert!(
-        !messages
+        output
+            .diagnostics
             .iter()
-            .any(|m| m.contains("program nested too deeply")),
-        "validation must not be the rejecting layer for source text: {messages:?}"
+            .any(|d| d.code == magilingua::diag::E0208
+                && d.message.contains("program nested too deeply")),
+        "expected parse-gate E0208, got {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn sibling_interpolations_do_not_accumulate() {
+    // Two moderate interpolations as siblings are legal and must
+    // load cleanly: per-sub-parser counters are not tree depth, and
+    // sibling consumption must not leak into each other.
+    let inner = format!("1{}", " + 1".repeat(300));
+    let source = format!("fn main() {{ print(f\"{{{inner}}}\" + f\"{{{inner}}}\") }}\n");
+    let loaded = magilingua::load("sibling-interp", &source);
+    assert!(
+        loaded.ready().is_some(),
+        "sibling interpolations must load, got diagnostics: {:?}",
+        loaded.diagnostics()
+    );
+}
+
+#[test]
+fn interp_subparser_errors_reach_the_caller() {
+    // Regression: errors inside an interpolation sub-parse were
+    // swallowed (program silently truncated, no diagnostics) when
+    // the sub-parse failed. An over-long inner chain must surface
+    // its chain-limit diagnostic through load().
+    let inner = format!("1{}", " + 1".repeat(513));
+    let source = format!("fn main() {{ print(f\"{{{inner}}}\") }}\n");
+    let loaded = magilingua::load("interp-err", &source);
+    assert!(
+        loaded
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == magilingua::diag::E0208 && d.message.contains("chain too long")),
+        "inner chain error must surface, got: {:?}",
+        loaded.diagnostics()
+    );
+    assert!(
+        loaded.ready().is_none(),
+        "failed parse must not yield a truncated ready program"
     );
 }
 
