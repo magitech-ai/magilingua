@@ -477,3 +477,161 @@ fn symlink_escape_is_denied() {
     assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
     assert!(!text.contains("top secret"), "secret must not leak: {text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn intermediate_symlink_dir_escape_is_denied() {
+    let dir = TempDir::new("symlink-dir");
+    let outside = TempDir::new("outside-dir");
+    let secret = outside.write("secret.txt", "top secret\n");
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+    let _ = &secret;
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let r = read_file(\"linkdir/secret.txt\")\n match r {\n  Result.Ok(_) => print(\"leaked\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
+    assert!(!text.contains("top secret"), "secret must not leak: {text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn final_symlink_write_is_denied_and_target_untouched() {
+    let dir = TempDir::new("symlink-write");
+    let outside = TempDir::new("outside-write");
+    let victim = outside.write("victim.txt", "original\n");
+    std::os::unix::fs::symlink(&victim, dir.path().join("target.txt")).unwrap();
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let w = write_file(\"target.txt\", \"pwned\")\n match w {\n  Result.Ok(_) => print(\"written\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
+    assert!(!text.contains("written"), "write must not succeed: {text}");
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "original\n",
+        "outside-root target must be untouched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_write_is_denied() {
+    let dir = TempDir::new("symlink-dangle");
+    let outside = TempDir::new("outside-dangle");
+    let target = outside.path().join("newfile.txt");
+    std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let w = write_file(\"link.txt\", \"pwned\")\n match w {\n  Result.Ok(_) => print(\"written\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
+    assert!(
+        !target.exists(),
+        "dangling symlink target outside the root must not be created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn intermediate_symlink_write_is_denied() {
+    let dir = TempDir::new("symlink-dir-write");
+    let outside = TempDir::new("outside-dir-write");
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("linkdir")).unwrap();
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let w = write_file(\"linkdir/evil.txt\", \"pwned\")\n match w {\n  Result.Ok(_) => print(\"written\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
+    assert!(
+        !outside.path().join("evil.txt").exists(),
+        "no file may be created outside the root through a symlinked dir"
+    );
+}
+
+#[test]
+fn nested_write_creates_directories_inside_root() {
+    let dir = TempDir::new("nested-write");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let w = write_file(\"a/b/c/out.txt\", \"deep\")\n match w {\n  Result.Ok(_) => {\n   let r = read_file(\"a/b/c/out.txt\")\n   match r {\n    Result.Ok(s) => print(s),\n    Result.Err(e) => print(f\"err {e}\"),\n   }\n  },\n  Result.Err(e) => print(f\"err {e}\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "deep\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a/b/c/out.txt")).unwrap(),
+        "deep"
+    );
+}

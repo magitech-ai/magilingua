@@ -20,7 +20,14 @@ ease. Nothing here is implied to exist today.
       libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
       against the zero-dependency rule; revisit if a consumer named
       nightly toolchain coverage appears.
-- [ ] TOCTOU-safe path resolution (dirfd-relative opens on Linux).
+- [x] TOCTOU-safe path resolution (dirfd-relative opens on Linux):
+      component-by-component walk anchored to open directory fds via
+      `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW` on every component
+      (pure `std`, no new dependencies); any symlink component —
+      final, intermediate, or dangling write target — is denied
+      (`E0703`). Non-Linux keeps canonicalize-then-open (documented
+      residual risk in SECURITY.md). Counterfactual: removing
+      `O_NOFOLLOW` fails all five symlink tests.
 - [ ] Memory accounting: allocation budget alongside the step budget so
       `range`/concat bombs trap with a named code.
 - [ ] Property tests: formatter idempotence over the example corpus;
