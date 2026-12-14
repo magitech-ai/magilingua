@@ -155,6 +155,13 @@ ease. Nothing here is implied to exist today.
       `float()`/`int()` conversions, format_float-exact
       rendering in `str()`/interp/`assert_eq`, float match
       patterns.
+      List slice (2026-12-14): scalar-element lists
+      (`List<Int>`/`List<Str>`/`List<Float>`/`List<Bool>`,
+      `Rc<RefCell<Vec<_>>>` aliasing, snapshot `for`,
+      index/assign, `push`/`pop` (Option of scalars with
+      Some/None match), `range()` as a value, concat,
+      equality, display/`type_of` — with byte-exact charge
+      parity. Nested lists remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the

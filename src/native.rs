@@ -5,10 +5,13 @@
 //!
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
-//! since Magilingua values are shared), user function calls,
+//! since Magilingua values are shared), scalar-element lists
+//! (`Rc<RefCell<Vec<_>>>` mirroring aliasing; snapshot `for`),
+//! `Option` of scalars (from `pop`), user function calls,
 //! while/for-range loops, if/match on scalars, `print`/`str`/
-//! `len`(Str)/`type_of`/`float`/`int`/`assert`/`assert_eq`
-//! builtins, string interpolation, and contracts. Float
+//! `len`/`type_of`/`float`/`int`/`push`/`pop`/`range`/`assert`/
+//! `assert_eq` builtins, string interpolation, and contracts.
+//! Float
 //! rendering is a byte-exact port of the runtime's
 //! `format_float`; NaN ordering traps E0611 like the tree
 //! walker's `compare_values`. The tree walker and VM remain the
@@ -25,14 +28,14 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0611, E0701, E0702,
-    E0704, E0705,
+    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0606, E0611, E0701,
+    E0702, E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
 use crate::types::{Checked, Effect, Type};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum STy {
     Int,
     Float,
@@ -45,28 +48,64 @@ enum STy {
     /// concatenation). Reads clone (generated code is owned;
     /// Magilingua values are shared/immutable).
     Str,
+    /// Shared list (`Rc<RefCell<Vec<_>>>`, mirroring the tree
+    /// walker's aliasing); elements are scalars only.
+    List(Box<STy>),
+    /// `Option` of a scalar (arises from `pop`); matched with
+    /// `Some`/`None` patterns in the subset.
+    Option(Box<STy>),
 }
 
 impl STy {
-    fn rust(self) -> &'static str {
+    fn rust(&self) -> String {
         match self {
-            STy::Int => "i64",
-            STy::Float => "f64",
-            STy::Bool => "bool",
-            STy::Nil => "()",
-            STy::Never => "!",
-            STy::Str => "String",
+            STy::Int => "i64".to_string(),
+            STy::Float => "f64".to_string(),
+            STy::Bool => "bool".to_string(),
+            STy::Nil => "()".to_string(),
+            STy::Never => "!".to_string(),
+            STy::Str => "String".to_string(),
+            STy::List(elem) => {
+                format!("std::rc::Rc<std::cell::RefCell<Vec<{}>>>", elem.rust())
+            }
+            STy::Option(inner) => format!("Option<{}>", inner.rust()),
         }
     }
-    fn default_expr(self) -> &'static str {
+    fn default_expr(&self) -> String {
         match self {
-            STy::Int => "0",
-            STy::Float => "0.0",
-            STy::Str => "String::new()",
-            STy::Bool => "false",
-            STy::Nil | STy::Never => "()",
+            STy::Int => "0".to_string(),
+            STy::Float => "0.0".to_string(),
+            STy::Str => "String::new()".to_string(),
+            STy::Bool => "false".to_string(),
+            STy::Nil | STy::Never => "()".to_string(),
+            STy::List(elem) => format!(
+                "std::rc::Rc::new(std::cell::RefCell::new(Vec::<{}>::new()))",
+                elem.rust()
+            ),
+            STy::Option(_) => "None".to_string(),
         }
     }
+    /// Static label for `type_of` (lists are dynamic: only the
+    /// empty label is static; see TypeOf codegen).
+    fn label(&self) -> &'static str {
+        match self {
+            STy::Int => "Int",
+            STy::Float => "Float",
+            STy::Bool => "Bool",
+            STy::Str => "Str",
+            STy::Nil => "Nil",
+            STy::Never => "Never",
+            STy::Option(_) => "Option",
+            STy::List(_) => "List",
+        }
+    }
+}
+
+/// Values whose generated representation is owned and must be
+/// cloned on read (Magilingua reads share; generated reads of
+/// locals would otherwise move out of the binding).
+fn needs_clone_read(ty: &STy) -> bool {
+    matches!(ty, STy::Str | STy::List(_) | STy::Option(_))
 }
 
 fn subset_ty(ty: &Type) -> Option<STy> {
@@ -76,6 +115,62 @@ fn subset_ty(ty: &Type) -> Option<STy> {
         Type::Bool => Some(STy::Bool),
         Type::Nil => Some(STy::Nil),
         Type::Str => Some(STy::Str),
+        Type::List(elem) => match subset_ty(elem) {
+            Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                Some(STy::List(Box::new(e)))
+            }
+            _ => None,
+        },
+        Type::Option(inner) => match subset_ty(inner) {
+            Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                Some(STy::Option(Box::new(e)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Resolve a declared annotation to a subset type (`List<Int>`
+/// hints for empty literals; aliases resolved via `Checked`).
+fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
+    match te {
+        TypeExpr::Named { name, args, .. } => match name.as_str() {
+            "Int" => Some(STy::Int),
+            "Float" => Some(STy::Float),
+            "Bool" => Some(STy::Bool),
+            "Str" => Some(STy::Str),
+            "Nil" => Some(STy::Nil),
+            "List" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
+                Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                    Some(STy::List(Box::new(e)))
+                }
+                _ => None,
+            },
+            "Option" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
+                Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                    Some(STy::Option(Box::new(e)))
+                }
+                _ => None,
+            },
+            _ => checked.aliases.get(name).and_then(subset_ty),
+        },
+        TypeExpr::Record { .. } => None,
+    }
+}
+
+/// Generated display helper name for List/Option subset types.
+fn str_helper(ty: &STy) -> Option<String> {
+    let tag = |t: &STy| match t {
+        STy::Int => Some("int"),
+        STy::Bool => Some("bool"),
+        STy::Str => Some("str"),
+        STy::Float => Some("float"),
+        _ => None,
+    };
+    match ty {
+        STy::List(elem) => tag(elem).map(|t| format!("mgh_str_list_{t}")),
+        STy::Option(inner) => tag(inner).map(|t| format!("mgh_str_option_{t}")),
         _ => None,
     }
 }
@@ -394,6 +489,9 @@ struct FnGen<'a> {
     // (break label, continue label) per enclosing loop; empty
     // string = bare break/continue (while loops).
     loop_labels: Vec<(String, String)>,
+    /// Expected-type hint for the next expression (empty-list
+    /// literals); set at let/return/call-arg/tail sites.
+    expect: Option<STy>,
     ret: STy,
     counter: usize,
 }
@@ -590,6 +688,30 @@ fn mgh_to_int(a: f64, start: usize, end: usize) -> R<i64> {
         Err(MgTrap::coded(__MG_E0601__, format!("float {a} is outside the Int range"), start, end, None))
     }
 }
+fn mgh_str_list_int(v: &std::rc::Rc<std::cell::RefCell<Vec<i64>>>) -> String {
+    format!("[{}]", v.borrow().iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "))
+}
+fn mgh_str_list_bool(v: &std::rc::Rc<std::cell::RefCell<Vec<bool>>>) -> String {
+    format!("[{}]", v.borrow().iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "))
+}
+fn mgh_str_list_str(v: &std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> String {
+    format!("[{}]", v.borrow().iter().map(|e| format!("\"{e}\"")).collect::<Vec<_>>().join(", "))
+}
+fn mgh_str_list_float(v: &std::rc::Rc<std::cell::RefCell<Vec<f64>>>) -> String {
+    format!("[{}]", v.borrow().iter().map(|e| mgh_str_float(*e)).collect::<Vec<_>>().join(", "))
+}
+fn mgh_str_option_int(v: &Option<i64>) -> String {
+    match v { Some(e) => format!("Option.Some({e})"), None => "Option.None".to_string() }
+}
+fn mgh_str_option_bool(v: &Option<bool>) -> String {
+    match v { Some(e) => format!("Option.Some({e})"), None => "Option.None".to_string() }
+}
+fn mgh_str_option_str(v: &Option<String>) -> String {
+    match v { Some(e) => format!("Option.Some(\"{e}\")"), None => "Option.None".to_string() }
+}
+fn mgh_str_option_float(v: &Option<f64>) -> String {
+    match v { Some(e) => format!("Option.Some({})", mgh_str_float(*e)), None => "Option.None".to_string() }
+}
 fn mgh_str_int(v: i64) -> String { v.to_string() }
 fn mgh_str_bool(v: bool) -> String { v.to_string() }
 fn mgh_escape_field(s: &str) -> String {
@@ -615,7 +737,7 @@ impl<'a> Gen<'a> {
         let mut out = String::new();
         out.push_str(PRELUDE_HEAD);
         for name in &self.globals_order {
-            let ty = self.globals_ty[name];
+            let ty = self.globals_ty[name].clone();
             out.push_str(&format!("    g_{name}: {},\n", ty.rust()));
         }
         let prelude_tail = PRELUDE_TAIL
@@ -675,11 +797,13 @@ impl<'a> Gen<'a> {
                 g: self,
                 scopes: vec![BTreeMap::new()],
                 loop_labels: Vec::new(),
+                expect: None,
                 ret: STy::Nil,
                 counter: 0,
             };
             for item in &program.items {
                 if let Item::Global(decl) = item {
+                    fg.expect = self.globals_ty.get(&decl.name).cloned();
                     let (expr, _ty) = fg.gen_expr(
                         &decl.value,
                         Ctx {
@@ -688,6 +812,7 @@ impl<'a> Gen<'a> {
                             in_contract: false,
                         },
                     )?;
+                    fg.expect = None;
                     out.push_str(&format!("    st.g_{} = {};\n", decl.name, expr));
                 }
             }
@@ -756,7 +881,7 @@ impl<'a> Gen<'a> {
         ));
         out.push_str("        out: BufWriter::new(std::io::stdout()),\n");
         for name in &self.globals_order {
-            let ty = self.globals_ty[name];
+            let ty = self.globals_ty[name].clone();
             out.push_str(&format!("        g_{name}: {},\n", ty.default_expr()));
         }
         out.push_str("    };\n");
@@ -793,14 +918,15 @@ impl<'a> Gen<'a> {
         let mut fg = FnGen {
             g: self,
             scopes: vec![BTreeMap::new()],
-            ret,
+            ret: ret.clone(),
             loop_labels: Vec::new(),
+            expect: None,
             counter: 0,
         };
         let mut params = String::from("st: &mut State");
         for (pname, pty, _) in &sig.params {
             let sty = subset_ty(pty).expect("validated above");
-            fg.bind(pname, sty);
+            fg.bind(pname, sty.clone());
             params.push_str(&format!(", v_{pname}: {}", sty.rust()));
         }
         let mut out = format!(
@@ -859,6 +985,7 @@ impl<'a> Gen<'a> {
         out.push_str(&body_stmts);
         match &decl.body.tail {
             Some(tail) => {
+                fg.expect = Some(ret.clone());
                 let (e, ty) = fg.gen_expr(
                     tail,
                     Ctx {
@@ -937,6 +1064,7 @@ impl<'a> Gen<'a> {
             scopes: vec![BTreeMap::new()],
             ret: STy::Nil,
             loop_labels: Vec::new(),
+            expect: None,
             counter: 0,
         };
         let mut out = format!("fn mgf_test_{idx}(st: &mut State) -> R<()> {{\n");
@@ -971,7 +1099,7 @@ impl<'a> FnGen<'a> {
     fn lookup(&self, name: &str) -> Option<STy> {
         for scope in self.scopes.iter().rev() {
             if let Some(ty) = scope.get(name) {
-                return Some(*ty);
+                return Some(ty.clone());
             }
         }
         None
@@ -1074,9 +1202,18 @@ impl<'a> FnGen<'a> {
         };
         match stmt {
             Stmt::Let {
-                name, value, span, ..
+                name,
+                value,
+                span,
+                ty: decl_ty,
+                ..
             } => {
+                let saved_expect = self.expect.take();
+                if let Some(ann) = decl_ty {
+                    self.expect = typeexpr_to_sty(ann, self.g.checked);
+                }
                 let (e, ty) = self.gen_expr(value, operand_ctx)?;
+                self.expect = saved_expect;
                 let out = if ty == STy::Never {
                     format!("let mut v_{name} = {e};")
                 } else {
@@ -1091,9 +1228,47 @@ impl<'a> FnGen<'a> {
                 value,
                 span,
             } => {
-                let (e, ty) = self.gen_expr(value, operand_ctx)?;
+                // Empty-list values borrow the target's type as
+                // their element hint (compile-time only; the
+                // emitted evaluation order is unchanged).
+                let saved_expect = self.expect.take();
+                if let ExprKind::Path(path) = &target.kind
+                    && path.len() == 1
+                {
+                    self.expect = self
+                        .lookup(&path[0])
+                        .or_else(|| self.g.globals_ty.get(&path[0]).cloned());
+                }
+                let guided = self.gen_expr(value, operand_ctx);
+                self.expect = saved_expect;
+                let (e, ty) = guided?;
+                if let ExprKind::Index(base, index) = &target.kind {
+                    let (be, bt) = self.gen_expr(base, operand_ctx)?;
+                    let elem = match &bt {
+                        STy::List(elem) => (**elem).clone(),
+                        _ => {
+                            return Err(
+                                self.unsupported("index assignment to a non-list value", base.span)
+                            );
+                        }
+                    };
+                    if ty != elem && ty != STy::Never {
+                        return Err(self.unsupported("assignment of a mismatched type", *span));
+                    }
+                    let (ie, ity) = self.gen_expr(index, operand_ctx)?;
+                    if ity != STy::Int {
+                        return Err(self.unsupported("non-Int list index", index.span));
+                    }
+                    let vt = self.fresh("v");
+                    let bt2 = self.fresh("b");
+                    let it2 = self.fresh("i");
+                    return Ok(format!(
+                        "{{ let {vt} = {e}; let {bt2} = {be}; let {it2} = {ie}; if {it2} < 0i64 || {it2} as usize >= {bt2}.borrow().len() {{ return Err(MgTrap::coded({E0603:?}, format!(\"list index {{}} out of bounds (length {{}})\", {it2}, {bt2}.borrow().len()), {}, {}, None)); }} {bt2}.borrow_mut()[{it2} as usize] = {vt}; }}",
+                        target.span.start, target.span.end
+                    ));
+                }
                 let ExprKind::Path(path) = &target.kind else {
-                    return Err(self.unsupported("index assignment", target.span));
+                    return Err(self.unsupported("field assignment", target.span));
                 };
                 if path.len() != 1 {
                     return Err(self.unsupported("field assignment", target.span));
@@ -1117,7 +1292,13 @@ impl<'a> FnGen<'a> {
                 Ok(format!("{place} = {e};"))
             }
             Stmt::Expr(expr) => {
-                let (e, _ty) = self.gen_expr(expr, ctx)?;
+                let saved_expect = self.expect.clone();
+                if Self::is_empty_list(expr) {
+                    self.expect = Some(STy::List(Box::new(STy::Int)));
+                }
+                let guided = self.gen_expr(expr, ctx);
+                self.expect = saved_expect;
+                let (e, _ty) = guided?;
                 Ok(format!("{e};"))
             }
             Stmt::Return { value, span } => {
@@ -1126,7 +1307,10 @@ impl<'a> FnGen<'a> {
                 }
                 match value {
                     Some(expr) => {
-                        let (e, ty) = self.gen_expr(expr, operand_ctx)?;
+                        let saved_expect = self.expect.replace(self.ret.clone());
+                        let guided = self.gen_expr(expr, operand_ctx);
+                        self.expect = saved_expect;
+                        let (e, ty) = guided?;
                         if ty != self.ret && ty != STy::Never {
                             return Err(self.unsupported(
                                 "returning a value outside the native subset types",
@@ -1171,6 +1355,9 @@ impl<'a> FnGen<'a> {
             Stmt::For {
                 name, iter, body, ..
             } => {
+                if !Self::is_lazy_range_call(iter) {
+                    return self.gen_for_materialized(name, iter, body, ctx);
+                }
                 let (low, high) = self.lazy_range_bounds(iter)?;
                 let n = self.counter;
                 self.counter += 1;
@@ -1246,6 +1433,70 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    fn is_lazy_range_call(iter: &Expr) -> bool {
+        let ExprKind::Call(callee, args) = &iter.kind else {
+            return false;
+        };
+        let ExprKind::Path(path) = &callee.kind else {
+            return false;
+        };
+        path.len() == 1
+            && Builtin::lookup(&path[0]) == Some(Builtin::Range)
+            && args.len() == 2
+            && args.iter().all(|a| a.name.is_none())
+    }
+
+    fn gen_for_materialized(
+        &mut self,
+        name: &str,
+        iter: &Expr,
+        body: &Block,
+        ctx: Ctx,
+    ) -> Result<String, Trap> {
+        let operand_ctx = Ctx {
+            stmt_pos: false,
+            breakable: false,
+            in_contract: ctx.in_contract,
+        };
+        let (ie, ity) = self.gen_expr(iter, operand_ctx)?;
+        let elem = match &ity {
+            STy::List(elem) => (**elem).clone(),
+            _ => {
+                return Err(
+                    self.unsupported("`for` over a non-list iterable (native subset)", iter.span)
+                );
+            }
+        };
+        let n = self.counter;
+        self.counter += 1;
+        let snap = self.fresh("snap");
+        let idx = self.fresh("idx");
+        self.scopes.push(BTreeMap::new());
+        self.bind(name, elem);
+        self.loop_labels
+            .push((format!("'mg_outer_{n}"), format!("'mg_body_{n}")));
+        let body_stmts = self.gen_block_stmts(
+            body,
+            Ctx {
+                stmt_pos: true,
+                breakable: true,
+                in_contract: ctx.in_contract,
+            },
+            true,
+        );
+        self.loop_labels.pop();
+        self.scopes.pop();
+        let body_stmts = body_stmts?;
+        Ok(format!(
+            "{{ let {snap} = {ie}.borrow().clone(); let mut {idx}: usize = 0; \
+             'mg_outer_{n}: loop {{ mgh_tick(st, {}, {})?; if {idx} >= {snap}.len() {{ break; }} \
+             let mut v_{name} = {snap}[{idx}].clone(); \
+             'mg_body_{n}: loop {{ {body_stmts} break 'mg_body_{n}; }} \
+             {idx} += 1; }} }}",
+            iter.span.start, iter.span.end
+        ))
+    }
+
     fn lazy_range_bounds(&mut self, iter: &Expr) -> Result<(String, String), Trap> {
         let operand_ctx = Ctx {
             stmt_pos: false,
@@ -1299,25 +1550,103 @@ impl<'a> FnGen<'a> {
                 STy::Str,
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
+            ExprKind::List(items) => {
+                let mut temps: Vec<String> = Vec::new();
+                let mut elem_ty: Option<STy> = None;
+                let mut stmts = String::new();
+                for item in items {
+                    let (e, ty) = self.gen_expr(item, operand_ctx)?;
+                    match &elem_ty {
+                        None => elem_ty = Some(ty),
+                        Some(prev) if *prev == ty || ty == STy::Never => {}
+                        Some(_) => {
+                            return Err(self
+                                .unsupported("list literal with mixed element types", item.span));
+                        }
+                    }
+                    let tmp = self.fresh("e");
+                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                    temps.push(tmp);
+                }
+                // No element evidence: borrow the expect hint if
+                // any, else an Int placeholder (only sound where
+                // the element type is unobservable — len/type_of/
+                // display of empty, eq of empties; real uses are
+                // still type-checked against it downstream).
+                let elem_ty = match elem_ty {
+                    Some(STy::Never) | None => match &self.expect {
+                        Some(STy::List(elem)) => (**elem).clone(),
+                        _ => STy::Int,
+                    },
+                    Some(ty) => ty,
+                };
+                if elem_ty == STy::Never {
+                    return Err(self.unsupported("list literal with diverging elements", expr.span));
+                }
+                if !matches!(elem_ty, STy::Int | STy::Float | STy::Bool | STy::Str) {
+                    return Err(self.unsupported(
+                        "list literal with non-scalar elements (native subset)",
+                        expr.span,
+                    ));
+                }
+                let vec_ty = elem_ty.rust();
+                let vec_expr = if temps.is_empty() {
+                    format!("Vec::<{vec_ty}>::new()")
+                } else {
+                    format!("Vec::from([{}])", temps.join(", "))
+                };
+                Ok((
+                    format!(
+                        "{{ {stmts}mgh_charge(st, {}, {}, {})?; std::rc::Rc::new(std::cell::RefCell::new({vec_expr})) }}",
+                        16 + 8 * items.len() as u64,
+                        expr.span.start,
+                        expr.span.end
+                    ),
+                    STy::List(Box::new(elem_ty)),
+                ))
+            }
+            ExprKind::Index(base, index) => {
+                let (b, bt) = self.gen_expr(base, operand_ctx)?;
+                let elem = match &bt {
+                    STy::List(elem) => (**elem).clone(),
+                    _ => {
+                        return Err(self.unsupported("indexing a non-list value", base.span));
+                    }
+                };
+                let (i, ity) = self.gen_expr(index, operand_ctx)?;
+                if ity != STy::Int {
+                    return Err(self.unsupported("non-Int list index", index.span));
+                }
+                let bt2 = self.fresh("b");
+                let it2 = self.fresh("i");
+                let vt2 = self.fresh("v");
+                Ok((
+                    format!(
+                        "{{ let {bt2} = {b}; let {it2} = {i}; if {it2} < 0i64 || {it2} as usize >= {bt2}.borrow().len() {{ return Err(MgTrap::coded({E0603:?}, format!(\"list index {{}} out of bounds (length {{}})\", {it2}, {bt2}.borrow().len()), {}, {}, None)); }} let {vt2} = {bt2}.borrow()[{it2} as usize].clone(); {vt2} }}",
+                        expr.span.start, expr.span.end
+                    ),
+                    elem,
+                ))
+            }
             ExprKind::Path(path) => {
                 if path.len() != 1 {
                     return Err(self.unsupported("dotted paths", expr.span));
                 }
                 let name = &path[0];
                 if let Some(ty) = self.lookup(name) {
-                    let place = if ty == STy::Str {
+                    let place = if needs_clone_read(&ty) {
                         format!("v_{name}.clone()")
                     } else {
                         format!("v_{name}")
                     };
                     Ok((place, ty))
                 } else if let Some(ty) = self.g.globals_ty.get(name) {
-                    let place = if *ty == STy::Str {
+                    let place = if needs_clone_read(ty) {
                         format!("st.g_{name}.clone()")
                     } else {
                         format!("st.g_{name}")
                     };
-                    Ok((place, *ty))
+                    Ok((place, ty.clone()))
                 } else {
                     Err(self.unsupported(
                         &format!("resolving the name `{name}` as a value"),
@@ -1376,7 +1705,13 @@ impl<'a> FnGen<'a> {
                             fmt.push_str(&text.replace('{', "{{").replace('}', "}}"));
                         }
                         StrPart::Expr(inner) => {
-                            let (e, ty) = self.gen_expr(inner, operand_ctx)?;
+                            let saved_expect = self.expect.clone();
+                            if Self::is_empty_list(inner) {
+                                self.expect = Some(STy::List(Box::new(STy::Int)));
+                            }
+                            let guided = self.gen_expr(inner, operand_ctx);
+                            self.expect = saved_expect;
+                            let (e, ty) = guided?;
                             match ty {
                                 STy::Nil => {
                                     // Still evaluates the part
@@ -1395,12 +1730,24 @@ impl<'a> FnGen<'a> {
                                     stmts.push_str(&format!("let {tmp} = {e}; "));
                                     fmt.push_str("{}");
                                     // Floats render via the
-                                    // format_float port, not Display.
-                                    temps.push(if ty == STy::Float {
-                                        format!("mgh_str_float({tmp})")
+                                    // format_float port, not Display;
+                                    // lists render NOW (a later part
+                                    // may mutate the shared cell —
+                                    // tree renders each part as it
+                                    // evaluates); options are owned
+                                    // temps, rendered at format time.
+                                    if matches!(ty, STy::List(_)) {
+                                        let helper = str_helper(&ty).expect("list helper");
+                                        let rtmp = self.fresh("p");
+                                        stmts.push_str(&format!("let {rtmp} = {helper}(&{tmp}); "));
+                                        temps.push(rtmp);
+                                    } else if ty == STy::Float {
+                                        temps.push(format!("mgh_str_float({tmp})"));
+                                    } else if let Some(helper) = str_helper(&ty) {
+                                        temps.push(format!("{helper}(&{tmp})"));
                                     } else {
-                                        tmp
-                                    });
+                                        temps.push(tmp);
+                                    }
                                 }
                             }
                         }
@@ -1433,6 +1780,21 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Runtime expression computing total charged size of the
+    /// elements produced by `iter_expr` (an iterator expression).
+    fn elem_charge_expr(elem: &STy, iter_expr: &str) -> String {
+        match elem {
+            STy::Str => {
+                format!("{iter_expr}.map(|e| 16 + e.len() as u64).sum::<u64>()")
+            }
+            _ => format!("16 * ({iter_expr}.count() as u64)"),
+        }
+    }
+
+    fn is_empty_list(expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::List(items) if items.is_empty())
+    }
+
     fn gen_binary(
         &mut self,
         op: BinOp,
@@ -1441,8 +1803,28 @@ impl<'a> FnGen<'a> {
         span: Span,
         operand_ctx: Ctx,
     ) -> Result<(String, STy), Trap> {
-        let (l, lt) = self.gen_expr(lhs, operand_ctx)?;
-        let (r, rt) = self.gen_expr(rhs, operand_ctx)?;
+        // Empty-list operands borrow the other side's type as
+        // their element hint (compile-time gen order only; the
+        // emitted temps still evaluate left-to-right).
+        let (l, lt, r, rt) = if Self::is_empty_list(lhs) && !Self::is_empty_list(rhs) {
+            let (r0, rt0) = self.gen_expr(rhs, operand_ctx)?;
+            let saved = self.expect.replace(rt0.clone());
+            let lhs_gen = self.gen_expr(lhs, operand_ctx);
+            self.expect = saved;
+            let (l0, lt0) = lhs_gen?;
+            (l0, lt0, r0, rt0)
+        } else if Self::is_empty_list(rhs) {
+            let (l0, lt0) = self.gen_expr(lhs, operand_ctx)?;
+            let saved = self.expect.replace(lt0.clone());
+            let rhs_gen = self.gen_expr(rhs, operand_ctx);
+            self.expect = saved;
+            let (r0, rt0) = rhs_gen?;
+            (l0, lt0, r0, rt0)
+        } else {
+            let (l0, lt0) = self.gen_expr(lhs, operand_ctx)?;
+            let (r0, rt0) = self.gen_expr(rhs, operand_ctx)?;
+            (l0, lt0, r0, rt0)
+        };
         let (s, e) = (span.start, span.end);
         match op {
             BinOp::And | BinOp::Or => {
@@ -1453,6 +1835,36 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
+                if matches!(lt, STy::List(_) | STy::Option(_)) && lt == rt {
+                    // Borrow-compare through the cells (Rc eq is
+                    // pointer equality only).
+                    let lt2 = self.fresh("l");
+                    let rt2 = self.fresh("r");
+                    let sym = if op == BinOp::Eq { "==" } else { "!=" };
+                    let cmp = match &lt {
+                        // Tree values_equal short-circuits ptr_eq
+                        // lists (a NaN-containing list equals
+                        // itself); mirror before element compare.
+                        STy::List(_) => {
+                            format!(
+                                "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2}.borrow() == *{rt2}.borrow()"
+                            )
+                        }
+                        _ => format!("{lt2} {sym} {rt2}"),
+                    };
+                    let cmp = if matches!(&lt, STy::List(_)) && op == BinOp::Ne {
+                        format!("!({cmp})")
+                    } else {
+                        cmp
+                    };
+                    // Bind before the tail: Ref temporaries in
+                    // tail position outlive block locals (E0597).
+                    let ct = self.fresh("c");
+                    return Ok((
+                        format!("{{ let {lt2} = {l}; let {rt2} = {r}; let {ct} = {cmp}; {ct} }}"),
+                        STy::Bool,
+                    ));
+                }
                 if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float) {
                     return Err(self.unsupported("comparison of these types", span));
                 }
@@ -1460,7 +1872,7 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if (lt, rt) == (STy::Float, STy::Float) {
+                if lt == STy::Float && rt == STy::Float {
                     let lt2 = self.fresh("l");
                     let rt2 = self.fresh("r");
                     let kind = match op {
@@ -1477,7 +1889,7 @@ impl<'a> FnGen<'a> {
                         STy::Bool,
                     ));
                 }
-                if (lt, rt) != (STy::Int, STy::Int) && (lt, rt) != (STy::Str, STy::Str) {
+                if !((lt == STy::Int && rt == STy::Int) || (lt == STy::Str && rt == STy::Str)) {
                     return Err(self.unsupported("ordering of these operands", span));
                 }
                 let sym = match op {
@@ -1487,6 +1899,22 @@ impl<'a> FnGen<'a> {
                     _ => ">=",
                 };
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
+            }
+            BinOp::Add if matches!((&lt, &rt), (STy::List(a), STy::List(b)) if a == b) => {
+                let elem = match &lt {
+                    STy::List(e) => (**e).clone(),
+                    _ => unreachable!("guarded above"),
+                };
+                let lt2 = self.fresh("l");
+                let rt2 = self.fresh("r");
+                let mt = self.fresh("s");
+                let charge = Self::elem_charge_expr(&elem, &format!("{mt}.iter()"));
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {l}; let {rt2} = {r}; let mut {mt} = {lt2}.borrow().clone(); {mt}.extend({rt2}.borrow().iter().cloned()); mgh_charge(st, 16 + 8 * {mt}.len() as u64 + ({charge}), {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({mt})) }}"
+                    ),
+                    STy::List(Box::new(elem)),
+                ))
             }
             BinOp::Add if lt == STy::Str && rt == STy::Str => {
                 // Concatenation: operands eval left-to-right into
@@ -1578,8 +2006,12 @@ impl<'a> FnGen<'a> {
         self.counter += 1;
         let mut out = format!("{{ mgh_tick(st, {s}, {e})?; ");
         let mut temps = Vec::new();
+        let outer_expect = self.expect.clone();
         for (i, arg) in args.iter().enumerate() {
-            let (ae, aty) = self.gen_expr(&arg.value, operand_ctx)?;
+            self.expect = subset_ty(&sig.params[i].1);
+            let guided = self.gen_expr(&arg.value, operand_ctx);
+            self.expect = outer_expect.clone();
+            let (ae, aty) = guided?;
             let expected = subset_ty(&sig.params[i].1).expect("validated above");
             if aty != expected && aty != STy::Never {
                 return Err(self.unsupported(
@@ -1645,12 +2077,18 @@ impl<'a> FnGen<'a> {
                 // builtin-result charge.
                 let at = self.fresh("a");
                 let st2 = self.fresh("s");
-                let rendered = match aty {
+                let rendered = match &aty {
                     STy::Int => format!("mgh_str_int({at})"),
                     STy::Float => format!("mgh_str_float({at})"),
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
                     STy::Str => format!("{at}.to_string()"),
+                    STy::List(_) | STy::Option(_) => {
+                        let helper = str_helper(&aty).ok_or_else(|| {
+                            self.unsupported("this type (native subset)", args[0].value.span)
+                        })?;
+                        format!("{helper}(&{at})")
+                    }
                 };
                 Ok((
                     format!(
@@ -1675,9 +2113,34 @@ impl<'a> FnGen<'a> {
                 if args.len() != 2 {
                     return Err(self.unsupported("`assert_eq` with this arity", span));
                 }
-                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
-                let (re, rt) = self.gen_expr(&args[1].value, operand_ctx)?;
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float) {
+                let (le, lt, re, rt) = if Self::is_empty_list(&args[0].value)
+                    && !Self::is_empty_list(&args[1].value)
+                {
+                    let (re0, rt0) = self.gen_expr(&args[1].value, operand_ctx)?;
+                    let saved = self.expect.replace(rt0.clone());
+                    let lhs_gen = self.gen_expr(&args[0].value, operand_ctx);
+                    self.expect = saved;
+                    let (le0, lt0) = lhs_gen?;
+                    (le0, lt0, re0, rt0)
+                } else {
+                    let (le0, lt0) = self.gen_expr(&args[0].value, operand_ctx)?;
+                    let saved = self.expect.replace(lt0.clone());
+                    let rhs_gen = self.gen_expr(&args[1].value, operand_ctx);
+                    self.expect = saved;
+                    let (re0, rt0) = rhs_gen?;
+                    (le0, lt0, re0, rt0)
+                };
+                if lt != rt
+                    || !matches!(
+                        lt,
+                        STy::Int
+                            | STy::Bool
+                            | STy::Str
+                            | STy::Float
+                            | STy::List(_)
+                            | STy::Option(_)
+                    )
+                {
                     return Err(self.unsupported("`assert_eq` on these types", span));
                 }
                 // Tree messages render operands with debug():
@@ -1689,48 +2152,75 @@ impl<'a> FnGen<'a> {
                 } else {
                     ("{}", "{}")
                 };
-                let (fa, fb) = if lt == STy::Float {
-                    ("mgh_str_float(mg_a)", "mgh_str_float(mg_b)")
+                let (fa, fb): (String, String) = if lt == STy::Float {
+                    (
+                        "mgh_str_float(mg_a)".to_string(),
+                        "mgh_str_float(mg_b)".to_string(),
+                    )
+                } else if let Some(helper) = str_helper(&lt) {
+                    (format!("{helper}(&mg_a)"), format!("{helper}(&mg_b)"))
                 } else {
-                    ("mg_a", "mg_b")
+                    ("mg_a".to_string(), "mg_b".to_string())
+                };
+                // Lists compare with the tree walker's ptr_eq
+                // shortcut (NaN self-equality); other types use
+                // plain inequality on the temps.
+                let cond = if matches!(lt, STy::List(_)) {
+                    "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a.borrow() == *mg_b.borrow())"
+                        .to_string()
+                } else {
+                    "mg_a != mg_b".to_string()
                 };
                 Ok((
                     format!(
-                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {oa} != {ob}\", {fa}, {fb}); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
+                        "{{ let mg_a = {le}; let mg_b = {re}; if {cond} {{ let mg_m = format!(\"assertion failed: {oa} != {ob}\", {fa}, {fb}); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
                 ))
             }
             Builtin::Len => {
-                let (ae, aty) = one_arg(self)?;
-                if aty != STy::Str {
-                    return Err(
-                        self.unsupported("`len` of a non-Str (native subset)", args[0].value.span)
-                    );
+                let saved_expect = self.expect.clone();
+                if args.len() == 1 && Self::is_empty_list(&args[0].value) {
+                    self.expect = Some(STy::List(Box::new(STy::Int)));
                 }
+                let guided = one_arg(self);
+                self.expect = saved_expect;
+                let (ae, aty) = guided?;
                 let at = self.fresh("a");
+                let lt2 = self.fresh("l");
+                let len_expr = match &aty {
+                    STy::Str => format!("{at}.chars().count() as i64"),
+                    STy::List(_) => format!("{{ let {lt2} = {at}.borrow().len(); {lt2} as i64 }}"),
+                    _ => {
+                        return Err(self.unsupported(
+                            "`len` of a non-Str/non-List (native subset)",
+                            args[0].value.span,
+                        ));
+                    }
+                };
                 Ok((
-                    format!(
-                        "{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; {at}.chars().count() as i64 }}"
-                    ),
+                    format!("{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; {len_expr} }}"),
                     STy::Int,
                 ))
             }
             Builtin::TypeOf => {
                 let (ae, aty) = one_arg(self)?;
-                let label = match aty {
-                    STy::Int => "Int",
-                    STy::Float => "Float",
-                    STy::Bool => "Bool",
-                    STy::Nil => "Nil",
-                    STy::Str => "Str",
-                    STy::Never => "Never",
-                };
                 let at = self.fresh("a");
+                let lt = self.fresh("s");
+                // Labels are static except lists (dynamic on
+                // emptiness, mirroring value_type_label).
+                let label_expr = match &aty {
+                    STy::List(elem) => {
+                        let elabel = elem.label();
+                        format!(
+                            "if {at}.borrow().is_empty() {{ \"List\".to_string() }} else {{ format!(\"List<{elabel}>\") }}"
+                        )
+                    }
+                    other => format!("{:?}.to_string()", other.label()),
+                };
                 Ok((
                     format!(
-                        "{{ let {at} = {ae}; mgh_charge(st, {}, {s}, {e})?; {label:?}.to_string() }}",
-                        16 + label.len()
+                        "{{ let {at} = {ae}; let {lt} = {label_expr}; mgh_charge(st, 16 + {lt}.len() as u64, {s}, {e})?; {lt} }}"
                     ),
                     STy::Str,
                 ))
@@ -1767,6 +2257,72 @@ impl<'a> FnGen<'a> {
                 };
                 Ok((expr, STy::Int))
             }
+            Builtin::Push => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`push` with this arity", span));
+                }
+                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let elem = match &lt {
+                    STy::List(elem) => (**elem).clone(),
+                    _ => return Err(self.unsupported("`push` on a non-List", args[0].value.span)),
+                };
+                let (ee, et) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if et != elem && et != STy::Never {
+                    return Err(
+                        self.unsupported("`push` of a mismatched element type", args[1].value.span)
+                    );
+                }
+                let lt2 = self.fresh("l");
+                let et2 = self.fresh("e");
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {le}; let {et2} = {ee}; {lt2}.borrow_mut().push({et2}); mgh_charge(st, 16, {s}, {e})?; mgh_charge(st, 8, {s}, {e})?; () }}"
+                    ),
+                    STy::Nil,
+                ))
+            }
+            Builtin::Pop => {
+                let (ae, aty) = one_arg(self)?;
+                let elem = match &aty {
+                    STy::List(elem) => (**elem).clone(),
+                    _ => return Err(self.unsupported("`pop` on a non-List", args[0].value.span)),
+                };
+                let at = self.fresh("a");
+                let vt = self.fresh("v");
+                let size_expr = match &elem {
+                    STy::Str => format!("16 + {vt}.len() as u64"),
+                    _ => "16".to_string(),
+                };
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {ot} = {at}.borrow_mut().pop(); match {ot} {{ Some({vt}) => {{ mgh_charge(st, 16 + ({size_expr}), {s}, {e})?; Some({vt}) }} None => {{ mgh_charge(st, 16, {s}, {e})?; None }} }} }}"
+                    ),
+                    STy::Option(Box::new(elem)),
+                ))
+            }
+            Builtin::Range => {
+                if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                    return Err(
+                        self.unsupported("`range` with these arguments (native subset)", span)
+                    );
+                }
+                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (he, ht) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if lt != STy::Int || ht != STy::Int {
+                    return Err(self.unsupported("`range` with non-Int bounds", span));
+                }
+                let lot = self.fresh("lo");
+                let hit = self.fresh("hi");
+                let vt = self.fresh("v");
+                let ct = self.fresh("c");
+                Ok((
+                    format!(
+                        "{{ let {lot} = {le}; let {hit} = {he}; let mut {vt}: Vec<i64> = Vec::new(); let mut {ct} = {lot}; while {ct} < {hit} {{ mgh_tick(st, {s}, {e})?; {vt}.push({ct}); match {ct}.checked_add(1i64) {{ Some(mg_n) => {ct} = mg_n, None => break }} }} mgh_charge(st, 16 + 24 * {vt}.len() as u64, {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({vt})) }}"
+                    ),
+                    STy::List(Box::new(STy::Int)),
+                ))
+            }
             other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
         }
     }
@@ -1784,7 +2340,10 @@ impl<'a> FnGen<'a> {
             in_contract: ctx.in_contract,
         };
         let (se, sty) = self.gen_expr(scrutinee, operand_ctx)?;
-        if !matches!(sty, STy::Int | STy::Bool | STy::Str | STy::Float) {
+        if !matches!(
+            sty,
+            STy::Int | STy::Bool | STy::Str | STy::Float | STy::List(_) | STy::Option(_)
+        ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
         let tmp = self.fresh("scrut");
@@ -1792,7 +2351,7 @@ impl<'a> FnGen<'a> {
         let mut rust_arms = String::new();
         for arm in arms {
             self.scopes.push(BTreeMap::new());
-            let pat = self.gen_pattern(&arm.pattern, sty);
+            let pat = self.gen_pattern(&arm.pattern, sty.clone());
             let pat = match pat {
                 Ok(p) => p,
                 Err(trap) => {
@@ -1879,6 +2438,19 @@ impl<'a> FnGen<'a> {
             Pattern::Bind(name, _) => {
                 self.bind(name, scrut_ty);
                 Ok(format!("v_{name}"))
+            }
+            Pattern::Variant { path, args, .. } => {
+                let last = path.last().map(String::as_str).unwrap_or("");
+                if let STy::Option(inner) = &scrut_ty {
+                    if last == "Some" && args.len() == 1 {
+                        let inner_pat = self.gen_pattern(&args[0], (**inner).clone())?;
+                        return Ok(format!("Some({inner_pat})"));
+                    }
+                    if last == "None" && args.is_empty() {
+                        return Ok("None".to_string());
+                    }
+                }
+                Err(self.unsupported("this pattern (native subset)", pattern.span()))
             }
             Pattern::Wild(_) => Ok("_".to_string()),
             other => Err(self.unsupported(
