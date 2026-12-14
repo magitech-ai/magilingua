@@ -29,6 +29,50 @@ of Python, rebuilt around three ideas no human-first language needed:
    effects, contracts, docs — plus a hash that changes iff the interface
    changes. `mica explain E0401` explains any code without a network.
 
+## Why Mica exists: the self-governing software ecosystem
+
+Nobody writes most production code by hand anymore — agents do. Yet every
+language agents write in was designed for human hands: memory-unsafe
+defaults, ambient authority, prose compilers, and safety enforced by
+convention and code review. Mica exists to close that gap at the deepest
+level: the medium itself.
+
+The overarching goal it serves is a **self-governing software ecosystem** —
+software written, run, verified, and evolved entirely by AI agents, inside
+a constitution of capabilities and contracts that makes whole classes of
+failure impossible. Humans move up permanently: from writing code to
+writing the *laws* code must obey — effect policies, contracts, invariants
+— while agents generate and evolve everything inside those laws.
+
+That goal demands four things that have never existed, and Mica is the
+wedge for the first of them:
+
+1. **Code safer than human code has ever been** — not fewer bugs, but
+   bug *classes* made unrepresentable: no memory corruption, no
+   unauthorized capability, no silent overflow. Safety lives in the
+   semantics and is re-checked at runtime, so carelessness by the author
+   (human or model) cannot become someone else's incident.
+2. **Radical auditability.** No human can read a million lines of
+   agent-written code, but a human *can* read a constitution: declared
+   effects, contracts, interface hashes. Trust shifts from "I reviewed
+   this code" to "this system is incapable of doing X — here is the
+   machine-checkable evidence."
+3. **Reversible evolution.** Agents may change software — even their own
+   toolchain — under gates: contracts checked before and after, effects
+   that unwind, every change attributable and rollback-able.
+4. **Meta-circularity.** The endgame proof: Mica's compiler written in
+   Mica, verified by this toolchain, running as components in a kernel
+   designed for reversible effects (see "Relationship to Animas" below).
+   When the tools that built the system are products of the system, the
+   loop is closed.
+
+Winning looks like this: a production system written entirely by agents —
+including improvements to its own toolchain — running unattended for a
+year, read line-by-line by no human, with a complete safety case a human
+can verify in an afternoon. Mica v0.1.0 proves the first claim on that
+list at interpreter scale; the rest is the roadmap, stated plainly so
+every future step can be judged against it.
+
 <!-- annotation: example output below is produced by `mica run examples/hello.mica` -->
 
 ```mica
