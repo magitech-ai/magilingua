@@ -186,8 +186,10 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
     // The single home for capability-policy defaults: start from
     // Policy::default() (io-only, cwd root, budgets, seed), then apply
     // the mode choice (test grants every effect) and CLI overrides.
-    let mut policy = Policy::default();
-    policy.fs_root = fs_root;
+    let mut policy = Policy {
+        fs_root,
+        ..Policy::default()
+    };
     if is_test {
         policy.allowed_effects = magilingua::types::Effect::ALL.iter().copied().collect();
     }
