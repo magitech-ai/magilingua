@@ -663,6 +663,180 @@ fn nested_loop_tail_break_only_breaks_inner() {
 }
 
 #[test]
+fn allocation_budget_traps_string_doubling() {
+    let dir = TempDir::new("alloc-doubling");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut s = \"x\"\n let mut i = 0\n while i < 40 {\n  s = s + s\n  i = i + 1\n }\n print(str(len(s)))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "100000",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0704\""), "got: {text}");
+}
+
+#[test]
+fn allocation_budget_charges_printed_output() {
+    // B1 regression: retained print output is charged by rendered
+    // bytes — 300 prints of a 64KiB string must trap, not retain
+    // ~19MB under a 140KB budget.
+    let dir = TempDir::new("alloc-print");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut s = \"x\"\n let mut i = 0\n while i < 16 {\n  s = s + s\n  i = i + 1\n }\n let mut j = 0\n while j < 300 {\n  print(s)\n  j = j + 1\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "140000",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(
+        text.contains("\"code\":\"E0704\""),
+        "got: {}",
+        &text[..300.min(text.len())]
+    );
+}
+
+#[test]
+fn allocation_budget_charges_map_key_clones() {
+    // B2 regression: string-key clones at insert sites charge key
+    // bytes — 200 sets with a 64KiB key must trap, not allocate
+    // ~13MB charged at 16/set.
+    let dir = TempDir::new("alloc-key");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut s = \"x\"\n let mut i = 0\n while i < 16 {\n  s = s + s\n  i = i + 1\n }\n let mut m: Map<Str, Int> = [:]\n let mut j = 0\n while j < 200 {\n  set(m, s, j)\n  j = j + 1\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "1000000",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(
+        text.contains("\"code\":\"E0704\""),
+        "got: {}",
+        &text[..300.min(text.len())]
+    );
+}
+
+#[test]
+fn allocation_budget_charges_record_and_enum_constructors() {
+    // B3: constructor containers charge overhead. Budget 40: the
+    // record constructor charges 16 + 32 = 48 > 40 and must trap
+    // AT the constructor (line 3). Without the ctor charge the
+    // run traps later at print (line 4) — the span distinguishes.
+    let dir = TempDir::new("alloc-ctor");
+    let file = dir.write(
+        "prog.magilingua",
+        "type P = { x: Int }\nfn main() {\n let p = P(x: 1)\n print(str(p.x))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "40",
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0704\""), "got: {text}");
+    assert!(
+        text.contains("\"line\":3"),
+        "trap must be at the constructor (line 3), got: {text}"
+    );
+
+    let file = dir.write(
+        "prog2.magilingua",
+        "enum T { Leaf(Int) }\nfn main() { print(str(T.Leaf(1))) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--json", "--max-memory", "0"],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0704\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn enum_clone_push_loop_completes_under_budget() {
+    // B4 regression: enum clones are Rc bumps, so pushing the same
+    // enum 5,000 times retains pointer bumps (~24 charged/push),
+    // not a deep payload copy per push. Completes under 1MB.
+    let dir = TempDir::new("alloc-enum-push");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { V(List<Int>) }\nfn main() {\n let e = T.V(range(0, 200))\n let mut xs = [e]\n let mut j = 0\n while j < 5000 {\n  push(xs, e)\n  j = j + 1\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--max-memory",
+            "1000000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("\"ok\":true"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn allocation_budget_traps_range_materialization() {
+    let dir = TempDir::new("alloc-range");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { print(str(len(range(0, 1000000)))) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--json", "--max-memory=1000"],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0704\""), "got: {text}");
+}
+
+#[test]
 fn deep_equality_traps_e0607() {
     let dir = TempDir::new("deep-eq");
     let file = dir.write(

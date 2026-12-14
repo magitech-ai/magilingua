@@ -36,6 +36,7 @@ run/test options:
                                         test default: the source file's directory)
   --max-steps <n>                       step budget before trapping (default 5000000)
   --max-depth <n>                       call-depth cap (default 256)
+  --max-memory <bytes>                  cumulative allocation budget (default 268435456)
   --seed <n>                            deterministic rand seed
   --filter <text>                       test only names containing <text> (test)
 
@@ -49,6 +50,7 @@ struct Options {
     fs_root: Option<PathBuf>,
     max_steps: Option<u64>,
     max_depth: Option<usize>,
+    max_memory: Option<u64>,
     seed: Option<u64>,
     filter: Option<String>,
     check_only: bool,
@@ -129,6 +131,11 @@ fn parse_options(args: &[String], start: usize) -> Result<(PathBuf, Options), St
             opts.max_depth = Some(parse_usize(
                 args.get(i).ok_or("--max-depth needs a value")?,
             )?);
+        } else if let Some(value) = inline_value("--max-memory") {
+            opts.max_memory = Some(parse_u64(&value)?);
+        } else if arg == "--max-memory" {
+            i += 1;
+            opts.max_memory = Some(parse_u64(args.get(i).ok_or("--max-memory needs a value")?)?);
         } else if let Some(value) = inline_value("--seed") {
             opts.seed = Some(parse_u64(&value)?);
         } else if arg == "--seed" {
@@ -201,6 +208,9 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
     }
     if let Some(depth) = opts.max_depth {
         policy.max_depth = depth;
+    }
+    if let Some(bytes) = opts.max_memory {
+        policy.max_alloc_bytes = bytes;
     }
     if let Some(seed) = opts.seed {
         policy.seed = seed;

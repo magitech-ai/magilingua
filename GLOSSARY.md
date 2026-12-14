@@ -70,5 +70,7 @@ _Avoid_: checksum (of source), fingerprint (unless qualified).
 The deterministic bound on interpreter work per run (`--max-steps`,
 default 5,000,000 ticks), trapping with `E0701` when spent. The
 **call-depth cap** (`--max-depth`, default 256) bounds recursion the
-same way (`E0702`).
+same way (`E0702`), and the **allocation budget** (`--max-memory`,
+default 268,435,456 cumulative charged bytes for strings and
+containers) bounds allocation (`E0704`).
 _Avoid_: timeout (wall-clock limits are a host concern, not the budget).

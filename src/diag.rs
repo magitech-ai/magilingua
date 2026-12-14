@@ -181,6 +181,7 @@ pub const E0607: &str = "E0607";
 pub const E0701: &str = "E0701";
 pub const E0702: &str = "E0702";
 pub const E0703: &str = "E0703";
+pub const E0704: &str = "E0704";
 pub const W0001: &str = "W0001";
 pub const W0401: &str = "W0401";
 
@@ -189,7 +190,7 @@ pub const ALL_CODES: &[&str] = &[
     E0101, E0102, E0103, E0104, E0105, E0201, E0202, E0203, E0204, E0205, E0206, E0207, E0208,
     E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310, E0311, E0312, E0313,
     E0314, E0315, E0401, E0402, E0403, E0404, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
-    E0605, E0606, E0607, E0701, E0702, E0703, W0001, W0401,
+    E0605, E0606, E0607, E0701, E0702, E0703, E0704, W0001, W0401,
 ];
 
 const CODE_TABLE: &[(&str, &str)] = &[
@@ -342,6 +343,10 @@ const CODE_TABLE: &[(&str, &str)] = &[
     (
         E0703,
         "A filesystem operation was denied by the run policy.",
+    ),
+    (
+        E0704,
+        "The program exceeded its allocation budget (cumulative charged bytes for strings and containers). Raise --max-memory or allocate less.",
     ),
     (
         W0001,
