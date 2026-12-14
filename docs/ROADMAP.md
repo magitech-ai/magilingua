@@ -177,7 +177,8 @@ ease. Nothing here is implied to exist today.
       `type_of` = "Record"). Records are immutable in the
       language (no field assignment), so the struct
       representation is observationally exact. List/Map/
-      nested-record fields remain E0705.
+      nested-record fields remain E0705 at this slice;
+      container fields follow below.
       Enum/Result slice (2026-12-14): enums with scalar payloads
       as generated enums behind `Rc` (`Shape.Circle(3)` display,
       `type_of` = enum name, ctor charges `16+len(ns)+len(var)
@@ -209,6 +210,15 @@ ease. Nothing here is implied to exist today.
       guards; user guards run after them. Nil patterns (`nil`
       on Nil scrutinees) likewise compile to the unit pattern,
       and Nil equality/`assert_eq` compile like other scalars.
+      Record-container-fields slice (2026-12-14): record fields
+      may be any subset type — scalar lists/maps, nested
+      records, enums, `Option`/`Result` — with recursive shape
+      registration, per-field-type display via the existing
+      helpers, and recursive fieldwise equality mirroring
+      `values_equal_at` (shared containers shortcut on
+      `ptr_eq`). Ctor charges unchanged (`16+32*fields`).
+      Containers *inside* containers (nested lists, records in
+      lists/maps, non-scalar enum payloads) remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the

@@ -2244,8 +2244,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn main() {\n let xs = [[1]]\n print(str(xs))\n}\n",
         ),
         (
-            "record-list-field",
-            "type P = { xs: List<Int> }\nfn main() {\n let p = P(xs: [1])\n print(str(p))\n}\n",
+            "record-nested-list-field",
+            "type P = { xs: List<List<Int>> }\nfn main() {\n let p = P(xs: [[1]])\n print(str(p))\n}\n",
         ),
         (
             "record-in-list",
@@ -4081,6 +4081,109 @@ fn native_engine_nil_equality() {
     );
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(stdout(&output), "a\nb\ntrue\nfalse\nok\n");
+}
+
+#[test]
+fn native_engine_record_container_fields() {
+    // List/Map/nested-record (and Enum/Option/Result) fields:
+    // display via the field type's helper, fieldwise equality
+    // mirroring values_equal_at (shared containers shortcut on
+    // ptr_eq, so NaN list/record payloads self-equal).
+    let dir = TempDir::new("native-record-fields");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type Inner = { x: Int }\n",
+            "type P = { xs: List<Int>, m: Map<Str, Int>, inner: Inner, name: Str }\n",
+            "enum E { A(Int), B }\n",
+            "type Q = { e: E, o: Option<Int>, r: Result<Str, Int> }\n",
+            "type PF = { xs: List<Float> }\n",
+            "enum EF { V(Float) }\n",
+            "type PE = { e: EF }\n",
+            "type R = { x: Nil, n: Int }\n",
+            "fn main() {\n",
+            " let p = P(xs: [1, 2], m: [\"a\": 1], inner: Inner(x: 7), name: \"n\")\n",
+            " print(str(p))\n",
+            " print(str(p.xs))\n",
+            " print(str(p.inner.x))\n",
+            " let q = P(xs: [1, 2], m: [\"a\": 1], inner: Inner(x: 7), name: \"n\")\n",
+            " print(str(p == q))\n",
+            " let nan = 0.0 / 0.0\n",
+            " let np = PF(xs: [nan])\n",
+            " print(str(np == np))\n",
+            " print(str(PF(xs: [nan]) == np))\n",
+            " assert_eq(np, np)\n",
+            " let shared = [nan]\n",
+            " let sa = PF(xs: shared)\n",
+            " let sb = PF(xs: shared)\n",
+            " print(str(sa == sb))\n",
+            " assert_eq(sa, sb)\n",
+            " let w = Q(e: E.A(3), o: Some(4), r: Err(9))\n",
+            " print(str(w))\n",
+            " let r = R(x: print(\"hi\"), n: 3)\n",
+            " print(str(r))\n",
+            " let se = EF.V(nan)\n",
+            " let ea = PE(e: se)\n",
+            " let eb = PE(e: se)\n",
+            " print(str(ea == eb))\n",
+            " assert_eq(ea, eb)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "{ inner: { x: 7 }, m: [\"a\": 1], name: \"n\", xs: [1, 2] }\n[1, 2]\n7\ntrue\ntrue\nfalse\ntrue\n{ e: E.A(3), o: Option.Some(4), r: Result.Err(9) }\nhi\n{ n: 3, x: nil }\ntrue\nok\n"
+    );
+}
+
+#[test]
+fn native_engine_record_container_charge_boundary() {
+    // List literal 32 + ctor 80 + str() 36 + print 52 = 200,
+    // identical on both engines (ctor charge is field-count
+    // based, field values charge at their own sites).
+    let dir = TempDir::new("native-record-fields-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "type P = { xs: List<Int>, n: Int }\nfn main() { print(str(P(xs: [1, 2], n: 3))) }\n",
+    );
+    for (budget, ok) in [("199", false), ("200", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("200 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
 }
 
 #[test]
