@@ -422,7 +422,17 @@ pub(crate) fn format_float(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e16 {
         format!("{v:.1}")
     } else {
-        format!("{v}")
+        // Integral values at/above 1e16 render via Display with no
+        // '.' or exponent; appending ".0" keeps the rendering a
+        // float literal on reparse (the formatter round-trips
+        // through this function), so 1e16 formats as a Float,
+        // not as the Int 10000000000000000.
+        let rendered = format!("{v}");
+        if rendered.contains('.') || rendered.contains('e') || rendered.contains('E') {
+            rendered
+        } else {
+            format!("{rendered}.0")
+        }
     }
 }
 
@@ -1826,7 +1836,8 @@ mod tests {
         assert_eq!(format_float(-2.5), "-2.5");
         assert_eq!(format_float(f64::INFINITY), "0.0");
         assert_eq!(format_float(f64::NAN), "0.0");
-        assert_eq!(format_float(1e17), "100000000000000000");
+        assert_eq!(format_float(1e17), "100000000000000000.0");
+        assert_eq!(format_float(1e16), "10000000000000000.0");
     }
 
     #[test]
@@ -1935,6 +1946,27 @@ mod render_tests {
         assert!(
             !text.contains('0'),
             "leaf past the bound must be elided: {text:.80}"
+        );
+    }
+
+    #[test]
+    fn shared_dag_rendering_stops_at_node_budget() {
+        // Doubling through shared Rc lists: naive rendering would
+        // expand 2^20 leaves; the node budget elides past 10,000
+        // nodes so output stays bounded.
+        let mut dag = Value::list(vec![Value::Int(1)]);
+        for _ in 0..20 {
+            dag = Value::list(vec![dag.clone(), dag.clone()]);
+        }
+        let text = dag.display();
+        assert!(
+            text.contains('…'),
+            "DAG render must elide at the node budget"
+        );
+        assert!(
+            text.len() < 100_000,
+            "render must stay bounded, got {} bytes",
+            text.len()
         );
     }
 
