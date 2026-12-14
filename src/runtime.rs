@@ -915,6 +915,36 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// If `iter` is a positional `range(low, high)` call, evaluate
+    /// its bounds once and return them for lazy iteration; anything
+    /// else falls through to the materializing path. Bounds are
+    /// evaluated exactly once, in order, mirroring builtin `range`
+    /// (including its wrong-type trap code).
+    fn try_eval_lazy_range(&mut self, iter: &Expr) -> Result<Option<(i64, i64)>, Control> {
+        let ExprKind::Call(callee, args) = &iter.kind else {
+            return Ok(None);
+        };
+        let ExprKind::Path(path) = &callee.kind else {
+            return Ok(None);
+        };
+        if path.len() != 1
+            || Builtin::lookup(&path[0]) != Some(Builtin::Range)
+            || args.len() != 2
+            || args.iter().any(|arg| arg.name.is_some())
+        {
+            return Ok(None);
+        }
+        let low_value = self.eval(&args[0].value)?;
+        let high_value = self.eval(&args[1].value)?;
+        match (&low_value, &high_value) {
+            (Value::Int(low), Value::Int(high)) => Ok(Some((*low, *high))),
+            (other, _) if !matches!(other, Value::Int(_)) => {
+                Err(Control::Trap(builtin_type_trap("range", other, iter.span)))
+            }
+            (_, other) => Err(Control::Trap(builtin_type_trap("range", other, iter.span))),
+        }
+    }
+
     fn exec_stmt(&mut self, stmt: &Stmt) -> StmtResult {
         self.tick(stmt.span())?;
         match stmt {
@@ -957,6 +987,30 @@ impl<'a> Interpreter<'a> {
             Stmt::For {
                 name, iter, body, ..
             } => {
+                if let Some((low, high)) = self.try_eval_lazy_range(iter)? {
+                    // Lazy range: no materialized list (and no
+                    // allocation charge for it); one tick per
+                    // iteration mirrors the range builtin's
+                    // per-element tick accounting.
+                    let mut current = low;
+                    while current < high {
+                        self.tick(iter.span)?;
+                        self.push_scope();
+                        self.bind(name, Value::Int(current));
+                        let result = self.exec_block(body, true);
+                        self.pop_scope();
+                        match result {
+                            Ok(_) | Err(Control::Continue) => {}
+                            Err(Control::Break) => break,
+                            Err(control) => return Err(control),
+                        }
+                        match current.checked_add(1) {
+                            Some(next) => current = next,
+                            None => break,
+                        }
+                    }
+                    return Ok(());
+                }
                 let iterable = self.eval(iter)?;
                 let items = match &iterable {
                     Value::List(items) => items.borrow().clone(),

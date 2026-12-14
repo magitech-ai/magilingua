@@ -85,8 +85,11 @@ ease. Nothing here is implied to exist today.
 - [ ] Bytecode VM behind the same checker/policy, benchmarked against
       the interpreter numbers in `bench/README.md`; the interpreter
       remains as the reference oracle for differential tests.
-- [ ] Lazy `range` in `for` (no materialization), then re-measure
-      `bench/sum.magilingua`.
+- [x] Lazy `range` in `for` (no materialization): `for i in
+      range(a, b)` evaluates bounds once and iterates directly
+      (one tick per iteration, no allocation charge), while the
+      `range()` builtin still materializes. `bench/sum` re-measured:
+      0.51 s → 0.28 s release (2026-12-14).
 
 ## v0.4 — expressiveness, only with named consumers
 
