@@ -4098,6 +4098,9 @@ fn native_engine_record_container_fields() {
             "enum E { A(Int), B }\n",
             "type Q = { e: E, o: Option<Int>, r: Result<Str, Int> }\n",
             "type PF = { xs: List<Float> }\n",
+            "enum EF { V(Float) }\n",
+            "type PE = { e: EF }\n",
+            "type R = { x: Nil, n: Int }\n",
             "fn main() {\n",
             " let p = P(xs: [1, 2], m: [\"a\": 1], inner: Inner(x: 7), name: \"n\")\n",
             " print(str(p))\n",
@@ -4117,6 +4120,13 @@ fn native_engine_record_container_fields() {
             " assert_eq(sa, sb)\n",
             " let w = Q(e: E.A(3), o: Some(4), r: Err(9))\n",
             " print(str(w))\n",
+            " let r = R(x: print(\"hi\"), n: 3)\n",
+            " print(str(r))\n",
+            " let se = EF.V(nan)\n",
+            " let ea = PE(e: se)\n",
+            " let eb = PE(e: se)\n",
+            " print(str(ea == eb))\n",
+            " assert_eq(ea, eb)\n",
             " print(\"ok\")\n",
             "}\n",
         ),
@@ -4128,7 +4138,7 @@ fn native_engine_record_container_fields() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "{ inner: { x: 7 }, m: [\"a\": 1], name: \"n\", xs: [1, 2] }\n[1, 2]\n7\ntrue\ntrue\nfalse\ntrue\n{ e: E.A(3), o: Option.Some(4), r: Result.Err(9) }\nok\n"
+        "{ inner: { x: 7 }, m: [\"a\": 1], name: \"n\", xs: [1, 2] }\n[1, 2]\n7\ntrue\ntrue\nfalse\ntrue\n{ e: E.A(3), o: Option.Some(4), r: Result.Err(9) }\nhi\n{ n: 3, x: nil }\ntrue\nok\n"
     );
 }
 

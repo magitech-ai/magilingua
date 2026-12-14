@@ -1146,6 +1146,9 @@ impl<'a> Gen<'a> {
                     .map(|(n, ty)| match ty {
                         STy::Str => format!("format!(\"{n}: \\\"{{}}\\\"\", v.f_{n})"),
                         STy::Float => format!("format!(\"{n}: {{}}\", mgh_str_float(v.f_{n}))"),
+                        // () has no Display and no helper; tree
+                        // renders Nil fields as `nil`.
+                        STy::Nil => format!("\"{n}: nil\".to_string()"),
                         _ => match str_helper(ty) {
                             Some(helper) => {
                                 format!("format!(\"{n}: {{}}\", {helper}(&v.f_{n}))")
