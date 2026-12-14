@@ -2248,8 +2248,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "type P = { xs: List<List<List<Int>>> }\nfn main() {\n let p = P(xs: [[[1]]])\n print(str(p))\n}\n",
         ),
         (
-            "list-of-results",
-            "fn main() {\n let xs = [Ok(1)]\n print(str(xs))\n}\n",
+            "list-of-deep-results",
+            "fn main() {\n let xs = [Ok([[1]])]\n print(str(xs))\n}\n",
         ),
         (
             "map-list-key-sig",
@@ -2264,8 +2264,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn f() -> Result<List<List<Int>>, Str> { Ok([[1]]) }\nfn main() { print(str(f())) }\n",
         ),
         (
-            "option-result-sig",
-            "fn f() -> Option<Result<Int, Str>> { Some(Ok(1)) }\nfn main() { print(str(f())) }\n",
+            "option-deep-result-sig",
+            "fn f() -> Option<Result<List<List<Int>>, Str>> { Some(Ok([[1]])) }\nfn main() { print(str(f())) }\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
@@ -4514,6 +4514,106 @@ fn native_engine_result_container_sides() {
         stdout(&output),
         "Result.Ok([1, 2])\nResult.Err([\"a\"])\nResult.Ok({ x: 3 })\nResult.Ok([1])\nResult.Err(\"no\")\nerr neg\ntrue\nfalse\n{ r: Result.Ok([1]) }\nok\n"
     );
+}
+
+#[test]
+fn native_engine_result_in_containers() {
+    // Result values as list elements, map values, record
+    // fields, and nested Result sides — display/size/equality
+    // all recurse through the Result arm.
+    let dir = TempDir::new("native-result-contents");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn f() -> Result<Result<List<Int>, Str>, Str> { Ok(Ok([1])) }\n",
+            "fn main() {\n",
+            " let xs = [Ok(1), Err(\"x\")]\n",
+            " print(str(xs))\n",
+            " print(type_of(xs))\n",
+            " let mut ys = [Ok([1, 2]), Err(\"x\")]\n",
+            " print(str(pop(ys)))\n",
+            " let m = [\"a\": Ok(1), \"b\": Err(\"x\")]\n",
+            " print(str(m))\n",
+            " print(str(f()))\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = Ok([nan])\n",
+            " let a = [shared]\n",
+            " let b = [shared]\n",
+            " print(str(a == b))\n",
+            " print(str([Ok([nan])] == [Ok([nan])]))\n",
+            " assert_eq(a, b)\n",
+            " print(str([Ok(1)] == [Err(\"x\")]))\n",
+            " print(str([Ok(1)] == [Ok(1)]))\n",
+            " let sel = match true {\n",
+            "  true => [Ok(1)],\n",
+            "  false => [Err(\"x\")],\n",
+            " }\n",
+            " print(str(sel))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[Result.Ok(1), Result.Err(\"x\")]\nList<Result>\nOption.Some(Result.Err(\"x\"))\n[\"a\": Result.Ok(1), \"b\": Result.Err(\"x\")]\nResult.Ok(Result.Ok([1]))\ntrue\nfalse\nfalse\ntrue\n[Result.Ok(1)]\nok\n"
+    );
+}
+
+#[test]
+fn native_engine_never_sided_var_fail_closed() {
+    // Guidance cannot retype a variable carrying a Never-sided
+    // literal type ([Ok(1)] binds Result<Int, Never>): mixing
+    // it with concrete-sided counterparts at Eq/assert_eq/
+    // match/if sites must fail closed with a clean spanned
+    // E0705 — never a rustc dump. (Tree runs these; the subset
+    // boundary is documented in docs/ROADMAP.md.)
+    let dir = TempDir::new("native-never-var");
+    for (tag, src) in [
+        (
+            "eq",
+            "fn main() {\n let a = [Ok(1)]\n print(str(a == [Err(\"x\")]))\n}\n",
+        ),
+        (
+            "assert-eq",
+            "fn main() {\n let a = [Ok(1)]\n assert_eq(a, [Err(\"x\")])\n print(\"ok\")\n}\n",
+        ),
+        (
+            "match",
+            "fn f(s: Str) -> List<Result<Int, Str>> {\n let a = [Ok(1)]\n match s { \"x\" => a, _ => [Err(\"e\")] }\n}\nfn main() { print(str(f(\"x\"))) }\n",
+        ),
+        (
+            "if",
+            "fn main() {\n let a = [Ok(1)]\n let m = if true { a } else { [Err(\"e\")] }\n print(str(m))\n}\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected clean E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
 }
 
 #[test]

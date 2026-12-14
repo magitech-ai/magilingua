@@ -15,7 +15,7 @@
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
 //! payload sharing), and `Result` with scalar/container/
-//! `Never` sides plus container `Option`
+//! `Never`/nested sides plus container `Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
 //! aliasing; snapshot `for`), user function calls,
 //! while/for-range loops, if/match on scalars (including
@@ -265,6 +265,12 @@ fn nested_elem_ok(ty: &STy) -> bool {
         // themselves nested_elem_ok types).
         STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
         STy::Record(_) | STy::Enum(_) => true,
+        // Results nest as contents when both sides are
+        // themselves admissible contents (or `Never`).
+        STy::Result(ok, err) => {
+            let side = |t: &STy| *t == STy::Never || nested_elem_ok(t);
+            side(ok) && side(err)
+        }
         _ => false,
     }
 }
@@ -2836,6 +2842,14 @@ impl<'a> FnGen<'a> {
                         },
                     }
                 }
+                // An outer Map expect unifies into the value
+                // type (Eq-regen guidance), mirroring ListLit.
+                if let Some(STy::Map(_, ev)) = &self.expect {
+                    vt_unified = match vt_unified {
+                        Some(u) => unify_ty(u, (**ev).clone()),
+                        None => Some((**ev).clone()),
+                    };
+                }
                 let map_tmp = self.fresh("map");
                 let mut kt_opt: Option<STy> = None;
                 let mut chunks: Vec<String> = Vec::new();
@@ -2953,12 +2967,21 @@ impl<'a> FnGen<'a> {
                 // consensus — the placeholder is only sound
                 // where the element type is unobservable
                 // downstream, as before.
-                let guided: Option<STy> = match &elem_ty {
-                    Some(t) if *t != STy::Never => Some(t.clone()),
-                    _ => match &self.expect {
-                        Some(STy::List(elem)) => Some((**elem).clone()),
-                        _ => None,
-                    },
+                // Fold evidence unifies with an outer List
+                // expect when present (e.g. Eq-regenerated
+                // `[Ok(1)]` against `List<Result<Int, Str>>`),
+                // so item regenerations line up in Rust types.
+                let expect_elem: Option<STy> = match &self.expect {
+                    Some(STy::List(elem)) => Some((**elem).clone()),
+                    _ => None,
+                };
+                let guided: Option<STy> = match (&elem_ty, &expect_elem) {
+                    (Some(t), Some(e)) if *t != STy::Never => {
+                        Some(unify_ty(t.clone(), e.clone()).unwrap_or_else(|| t.clone()))
+                    }
+                    (Some(t), _) if *t != STy::Never => Some(t.clone()),
+                    (_, Some(e)) => Some(e.clone()),
+                    _ => None,
                 };
                 if let Some(et) = &guided {
                     if *et == STy::Never {
@@ -3302,6 +3325,17 @@ impl<'a> FnGen<'a> {
                     Some(block) => self.gen_branch_guided(block, ctx, &evidence)?,
                     None => ("{ () }".to_string(), STy::Nil),
                 };
+                // Guidance cannot retpye branches that ignore
+                // expect (variables carrying Never-sided types):
+                // fail closed rather than emit mismatched Rust
+                // branch types the componentwise unify would
+                // otherwise paper over.
+                if let Some(ev) = &evidence
+                    && ((then_ty != *ev && then_ty != STy::Never)
+                        || (else_block.is_some() && else_ty != *ev && else_ty != STy::Never))
+                {
+                    return Err(self.unsupported("`if` branches of different types", expr.span));
+                }
                 let ty = unify_ty(then_ty, else_ty).ok_or_else(|| {
                     self.unsupported("`if` branches of different types", expr.span)
                 })?;
@@ -3567,8 +3601,15 @@ impl<'a> FnGen<'a> {
                     let lg = self.gen_expr(lhs, operand_ctx);
                     let rg = self.gen_expr(rhs, operand_ctx);
                     self.expect = saved;
-                    let (l2, _) = lg?;
-                    let (r2, _) = rg?;
+                    let (l2, lt2) = lg?;
+                    let (r2, rt2) = rg?;
+                    // Guidance cannot retype expect-ignoring
+                    // operands (variables carrying Never-sided
+                    // types): fail closed instead of emitting
+                    // mismatched Rust comparands.
+                    if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
+                        return Err(self.unsupported("comparison of these types", span));
+                    }
                     (l2, u.clone(), r2, u)
                 }
                 None => (l, lt, r, rt),
@@ -4181,8 +4222,11 @@ impl<'a> FnGen<'a> {
                             let lg = self.gen_expr(&args[0].value, operand_ctx);
                             let rg = self.gen_expr(&args[1].value, operand_ctx);
                             self.expect = saved;
-                            let (le2, _) = lg?;
-                            let (re2, _) = rg?;
+                            let (le2, lt2) = lg?;
+                            let (re2, rt2) = rg?;
+                            if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
+                                return Err(self.unsupported("`assert_eq` on these types", span));
+                            }
                             (le2, u.clone(), re2, u)
                         }
                         None => (le, lt, re, rt),
@@ -4756,13 +4800,43 @@ impl<'a> FnGen<'a> {
             } else {
                 self.gen_expr(&arm.body, body_ctx)
             };
-            let (body_s, body_ty) = match body {
+            let (mut body_s, mut body_ty) = match body {
                 Ok(v) => v,
                 Err(trap) => {
                     self.scopes.pop();
                     return Err(trap);
                 }
             };
+            // Bodies whose inferred type differs from the
+            // evidence type (e.g. `[Ok(1)]` beside `[Err("x")]`)
+            // regenerate guided by it so arm Rust types line
+            // up (codegen only; the discarded generation emits
+            // nothing).
+            if let Some(ev) = &match_evidence
+                && body_ty != *ev
+                && body_ty != STy::Never
+            {
+                let saved = self.expect.replace(ev.clone());
+                let regen = self.gen_expr(&arm.body, body_ctx);
+                self.expect = saved;
+                match regen {
+                    Ok((s2, t2)) if t2 == *ev || t2 == STy::Never => {
+                        body_s = s2;
+                        body_ty = t2;
+                    }
+                    Ok(_) => {
+                        // Guidance cannot retype this body
+                        // (e.g. a variable carrying a Never-sided
+                        // type): fail closed cleanly.
+                        self.scopes.pop();
+                        return Err(self.unsupported("match arms of different types", arm.span));
+                    }
+                    Err(trap) => {
+                        self.scopes.pop();
+                        return Err(trap);
+                    }
+                }
+            }
             self.scopes.pop();
             result_ty = Some(match result_ty {
                 None => body_ty,
@@ -4974,6 +5048,7 @@ fn unify_ty(a: STy, b: STy) -> Option<STy> {
                 _ => None,
             }
         }
+        (STy::List(a), STy::List(b)) => unify_ty(*a, *b).map(|u| STy::List(Box::new(u))),
         _ => None,
     }
 }

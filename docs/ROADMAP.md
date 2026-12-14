@@ -251,7 +251,16 @@ ease. Nothing here is implied to exist today.
       enums, options) or `Never`; display helpers for
       container sides generate on demand, and equality
       recurses per payload (shared NaN payloads self-equal).
-      `Result` values inside lists/maps remain E0705.
+      `Result` values inside lists/maps remain E0705 at this
+      slice. Mixing a variable that carries an inferred
+      Never-sided literal type with concrete-sided counterparts
+      at Eq/`assert_eq`/`if`/match sites fails closed E0705
+      (guidance cannot retype already-bound values); literal
+      counterparts unify and run.
+      Result-contents slice (2026-12-14): `Result` values nest
+      as list elements, map values, record fields, and
+      `Option`/nested-`Result` sides via the same predicate
+      recursion. Deep list sides remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
