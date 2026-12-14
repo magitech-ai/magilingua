@@ -20,7 +20,8 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0701, E0702, E0705,
+    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0701, E0702, E0704,
+    E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
@@ -149,12 +150,19 @@ fn run_native(program: &Program, checked: &Checked, policy: &Policy, entry: &Ent
 }
 
 fn run_native_source(source: &str) -> RunResult {
+    // Unique temp dir per invocation: pid + timestamp + a
+    // process-local counter (parallel test threads share a pid
+    // and can share a coarse clock tick).
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("magilingua-native-{}-{nanos}", std::process::id()));
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "magilingua-native-{}-{nanos}-{n}",
+        std::process::id()
+    ));
     let finish = |result: RunResult| -> RunResult {
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -183,11 +191,25 @@ fn run_native_source(source: &str) -> RunResult {
             )),
         });
     }
-    let compiled = Command::new("rustc")
+    // One retry: parallel hosts (test suites invoking many
+    // native runs at once) can transiently fail rustc's linker
+    // step under resource contention; deterministic codegen
+    // errors simply fail twice.
+    let mut compiled = Command::new("rustc")
         .args(["-O", "--edition", "2021", "-o"])
         .arg(&bin_path)
         .arg(&src_path)
         .output();
+    if let Ok(out) = &compiled {
+        if !out.status.success() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            compiled = Command::new("rustc")
+                .args(["-O", "--edition", "2021", "-o"])
+                .arg(&bin_path)
+                .arg(&src_path)
+                .output();
+        }
+    }
     let compiled = match compiled {
         Ok(out) if out.status.success() => out,
         Ok(out) => {
@@ -287,17 +309,14 @@ fn run_native_source(source: &str) -> RunResult {
             });
         }
     }
+    let message = match ran.status.code() {
+        Some(code) => format!("native binary ended without a result report (exit {code})"),
+        None => "native binary terminated by a signal without a result report".to_string(),
+    };
     finish(RunResult {
         output: stdout,
         value: None,
-        trap: Some(Trap::new(
-            E0705,
-            format!(
-                "native binary ended without a result report (exit {})",
-                ran.status.code().unwrap_or(-1)
-            ),
-            Span::point(0),
-        )),
+        trap: Some(Trap::new(E0705, message, Span::point(0))),
     })
 }
 
@@ -319,6 +338,9 @@ struct Ctx {
 struct FnGen<'a> {
     g: &'a Gen<'a>,
     scopes: Vec<BTreeMap<String, STy>>,
+    // (break label, continue label) per enclosing loop; empty
+    // string = bare break/continue (while loops).
+    loop_labels: Vec<(String, String)>,
     ret: STy,
     counter: usize,
 }
@@ -395,6 +417,8 @@ struct State {
     depth: usize,
     max_steps: u64,
     max_depth: usize,
+    alloc_bytes: u64,
+    max_alloc_bytes: u64,
     allow_io: bool,
     out: BufWriter<std::io::Stdout>,
 "#;
@@ -447,14 +471,20 @@ fn mgh_enter(st: &mut State, start: usize, end: usize) -> R<()> {
     st.depth += 1;
     Ok(())
 }
+fn mgh_charge(st: &mut State, bytes: u64, start: usize, end: usize) -> R<()> {
+    st.alloc_bytes = st.alloc_bytes.saturating_add(bytes);
+    if st.alloc_bytes > st.max_alloc_bytes {
+        return Err(MgTrap::coded(__MG_E0704__, format!("allocation budget exceeded ({} bytes charged, limit {})", st.alloc_bytes, st.max_alloc_bytes), start, end, Some("Raise --max-memory or reduce string/container allocation.".to_string())));
+    }
+    Ok(())
+}
 fn mgh_gate_io(st: &mut State, start: usize, end: usize) -> R<()> {
     if !st.allow_io {
         return Err(MgTrap::coded(__MG_E0401__, "effect `io` is denied by the run policy", start, end, Some("Re-run with `--allow io` only if this program should be trusted with it.".to_string())));
     }
     Ok(())
 }
-fn mgh_print(st: &mut State, s: &str, start: usize, end: usize) -> R<()> {
-    mgh_gate_io(st, start, end)?;
+fn mgh_write(st: &mut State, s: &str) -> R<()> {
     let _ = writeln!(st.out, "{}", s);
     Ok(())
 }
@@ -478,7 +508,8 @@ impl<'a> Gen<'a> {
             .replace("__MG_E0601__", &format!("\"{E0601}\""))
             .replace("__MG_E0602__", &format!("\"{E0602}\""))
             .replace("__MG_E0702__", &format!("\"{E0702}\""))
-            .replace("__MG_E0401__", &format!("\"{E0401}\""));
+            .replace("__MG_E0401__", &format!("\"{E0401}\""))
+            .replace("__MG_E0704__", &format!("\"{E0704}\""));
         out.push_str(&prelude_tail);
         // User functions.
         for item in &program.items {
@@ -526,6 +557,7 @@ impl<'a> Gen<'a> {
             let mut fg = FnGen {
                 g: self,
                 scopes: vec![BTreeMap::new()],
+                loop_labels: Vec::new(),
                 ret: STy::Nil,
                 counter: 0,
             };
@@ -565,8 +597,23 @@ impl<'a> Gen<'a> {
                 message,
                 help,
             } => {
+                // Protocol fields are \x1f-separated: sanitize any
+                // caller-controlled text (e.g. a library test name)
+                // so it cannot forge or break protocol fields.
+                let clean = |s: &str| -> String {
+                    s.chars()
+                        .map(|c| {
+                            if c == '\u{1f}' || c == '\n' || c == '\r' {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect()
+                };
+                let message = clean(message);
                 let help_expr = match help {
-                    Some(h) => format!("Some({h:?}.to_string())"),
+                    Some(h) => format!("Some({:?}.to_string())", clean(h)),
                     None => "None".to_string(),
                 };
                 out.push_str(&format!(
@@ -581,6 +628,11 @@ impl<'a> Gen<'a> {
         out.push_str("        steps: 0,\n        depth: 0,\n");
         out.push_str(&format!("        max_steps: {},\n", policy.max_steps));
         out.push_str(&format!("        max_depth: {},\n", policy.max_depth));
+        out.push_str("        alloc_bytes: 0,\n");
+        out.push_str(&format!(
+            "        max_alloc_bytes: {},\n",
+            policy.max_alloc_bytes
+        ));
         out.push_str(&format!(
             "        allow_io: {},\n",
             policy.allowed_effects.contains(&Effect::Io)
@@ -611,12 +663,21 @@ impl<'a> Gen<'a> {
     }
 
     fn gen_function(&self, decl: &FnDecl) -> Result<String, Trap> {
-        let sig = &self.checked.functions[&decl.name];
+        let sig = self.checked.functions.get(&decl.name).ok_or_else(|| {
+            e0705(
+                format!(
+                    "native backend: missing checked signature for `{}`",
+                    decl.name
+                ),
+                decl.span,
+            )
+        })?;
         let ret = subset_ty(&sig.ret).expect("validated above");
         let mut fg = FnGen {
             g: self,
             scopes: vec![BTreeMap::new()],
             ret,
+            loop_labels: Vec::new(),
             counter: 0,
         };
         let mut params = String::from("st: &mut State");
@@ -758,6 +819,7 @@ impl<'a> Gen<'a> {
             g: self,
             scopes: vec![BTreeMap::new()],
             ret: STy::Nil,
+            loop_labels: Vec::new(),
             counter: 0,
         };
         let mut out = format!("fn mgf_test_{idx}(st: &mut State) -> R<()> {{\n");
@@ -842,7 +904,11 @@ impl<'a> FnGen<'a> {
                     .iter()
                     .any(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_)));
                 (
-                    "()".to_string(),
+                    if diverging {
+                        String::new()
+                    } else {
+                        "()".to_string()
+                    },
                     if diverging { STy::Never } else { STy::Nil },
                 )
             }
@@ -931,29 +997,37 @@ impl<'a> FnGen<'a> {
                 let (e, _ty) = self.gen_expr(expr, ctx)?;
                 Ok(format!("{e};"))
             }
-            Stmt::Return { value, span } => match value {
-                Some(expr) => {
-                    let (e, ty) = self.gen_expr(expr, operand_ctx)?;
-                    if ty != self.ret && ty != STy::Never {
-                        return Err(self.unsupported(
-                            "returning a value outside the native subset types",
-                            *span,
-                        ));
-                    }
-                    Ok(format!("return Ok({e});"))
+            Stmt::Return { value, span } => {
+                if ctx.in_contract {
+                    return Err(self.unsupported("`return` in a contract condition", *span));
                 }
-                None => {
-                    if self.ret != STy::Nil {
-                        return Err(self.unsupported("bare return in a non-Nil function", *span));
+                match value {
+                    Some(expr) => {
+                        let (e, ty) = self.gen_expr(expr, operand_ctx)?;
+                        if ty != self.ret && ty != STy::Never {
+                            return Err(self.unsupported(
+                                "returning a value outside the native subset types",
+                                *span,
+                            ));
+                        }
+                        Ok(format!("return Ok({e});"))
                     }
-                    Ok("return Ok(());".to_string())
+                    None => {
+                        if self.ret != STy::Nil {
+                            return Err(
+                                self.unsupported("bare return in a non-Nil function", *span)
+                            );
+                        }
+                        Ok("return Ok(());".to_string())
+                    }
                 }
-            },
+            }
             Stmt::While { cond, body, span } => {
                 let (c, cty) = self.gen_expr(cond, operand_ctx)?;
                 if cty != STy::Bool {
                     return Err(self.unsupported("non-Bool while condition", cond.span));
                 }
+                self.loop_labels.push((String::new(), String::new()));
                 let body_stmts = self.gen_block_stmts(
                     body,
                     Ctx {
@@ -962,7 +1036,9 @@ impl<'a> FnGen<'a> {
                         in_contract: ctx.in_contract,
                     },
                     true,
-                )?;
+                );
+                self.loop_labels.pop();
+                let body_stmts = body_stmts?;
                 let _ = span;
                 Ok(format!(
                     "loop {{ mgh_tick(st, {}, {})?; if !({c}) {{ break; }} {body_stmts} }}",
@@ -977,6 +1053,8 @@ impl<'a> FnGen<'a> {
                 self.counter += 1;
                 self.scopes.push(BTreeMap::new());
                 self.bind(name, STy::Int);
+                self.loop_labels
+                    .push((format!("'mg_outer_{n}"), format!("'mg_body_{n}")));
                 let body_stmts = self.gen_block_stmts(
                     body,
                     Ctx {
@@ -986,31 +1064,61 @@ impl<'a> FnGen<'a> {
                     },
                     true,
                 );
+                self.loop_labels.pop();
                 self.scopes.pop();
                 let body_stmts = body_stmts?;
                 Ok(format!(
                     "let mut mg_cur_{n}: i64 = {low}; let mg_high_{n}: i64 = {high}; \
-                     loop {{ mgh_tick(st, {}, {})?; if !(mg_cur_{n} < mg_high_{n}) {{ break; }} \
-                     let mut v_{name}: i64 = mg_cur_{n}; {body_stmts} \
+                     'mg_outer_{n}: loop {{ mgh_tick(st, {}, {})?; if !(mg_cur_{n} < mg_high_{n}) {{ break; }} \
+                     let mut v_{name}: i64 = mg_cur_{n}; \
+                     'mg_body_{n}: loop {{ {body_stmts} break 'mg_body_{n}; }} \
                      mg_cur_{n} = mgh_add(st, mg_cur_{n}, 1i64, {}, {})?; }}",
                     iter.span.start, iter.span.end, iter.span.start, iter.span.end,
                 ))
             }
             Stmt::Break(span) => {
+                if ctx.in_contract {
+                    return Err(self.unsupported("`break` in a contract condition", *span));
+                }
                 if !ctx.breakable {
                     return Err(self
                         .unsupported("`break` inside a nested expression (native subset)", *span));
                 }
-                Ok("break;".to_string())
+                let label = self
+                    .loop_labels
+                    .last()
+                    .map(|(b, _)| b.as_str())
+                    .unwrap_or("");
+                Ok(if label.is_empty() {
+                    "break;".to_string()
+                } else {
+                    format!("break {label};")
+                })
             }
             Stmt::Continue(span) => {
+                if ctx.in_contract {
+                    return Err(self.unsupported("`continue` in a contract condition", *span));
+                }
                 if !ctx.breakable {
                     return Err(self.unsupported(
                         "`continue` inside a nested expression (native subset)",
                         *span,
                     ));
                 }
-                Ok("continue;".to_string())
+                let label = self
+                    .loop_labels
+                    .last()
+                    .map(|(_, c)| c.as_str())
+                    .unwrap_or("");
+                // For-range bodies run inside a labeled inner
+                // loop whose fallthrough is the increment:
+                // `continue` must BREAK that inner loop (not
+                // continue it, which would spin without ticking).
+                Ok(if label.is_empty() {
+                    "continue;".to_string()
+                } else {
+                    format!("break {label};")
+                })
             }
         }
     }
@@ -1057,7 +1165,15 @@ impl<'a> FnGen<'a> {
         match &expr.kind {
             ExprKind::Int(v) => Ok((Self::int_lit(*v), STy::Int)),
             ExprKind::Bool(v) => Ok((v.to_string(), STy::Bool)),
-            ExprKind::Str(s) => Ok((format!("{s:?}"), STy::StrLit)),
+            ExprKind::Str(s) => Ok((
+                format!(
+                    "{{ mgh_charge(st, {}, {}, {})?; {s:?} }}",
+                    16 + s.len(),
+                    expr.span.start,
+                    expr.span.end
+                ),
+                STy::StrLit,
+            )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
             ExprKind::Path(path) => {
                 if path.len() != 1 {
@@ -1275,20 +1391,31 @@ impl<'a> FnGen<'a> {
                 let at = self.fresh("a");
                 Ok((
                     format!(
-                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_io(st, {s}, {e})?; let {at} = {ae}; mgh_print(st, &{at}, {s}, {e})?; () }}"
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_io(st, {s}, {e})?; let {at} = {ae}; mgh_charge(st, 16 + {at}.len() as u64, {s}, {e})?; mgh_write(st, &{at})?; mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
                 ))
             }
             Builtin::Str => {
                 let (ae, aty) = one_arg(self)?;
-                let expr = match aty {
-                    STy::Int => format!("mgh_str_int({ae})"),
-                    STy::Bool => format!("mgh_str_bool({ae})"),
+                // The argument always evaluates (side effects and
+                // traps preserved, incl. Nil/Never args); the
+                // result string is charged like the tree walker's
+                // builtin-result charge.
+                let at = self.fresh("a");
+                let st2 = self.fresh("s");
+                let rendered = match aty {
+                    STy::Int => format!("mgh_str_int({at})"),
+                    STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
-                    STy::StrLit => format!("({ae}).to_string()"),
+                    STy::StrLit => format!("{at}.to_string()"),
                 };
-                Ok((expr, STy::StrLit))
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {st2} = {rendered}; mgh_charge(st, 16 + {st2}.len() as u64, {s}, {e})?; {st2} }}"
+                    ),
+                    STy::StrLit,
+                ))
             }
             Builtin::Assert => {
                 let (ae, aty) = one_arg(self)?;
@@ -1297,7 +1424,7 @@ impl<'a> FnGen<'a> {
                 }
                 Ok((
                     format!(
-                        "{{ if !({ae}) {{ return Err(MgTrap::coded({E0503:?}, \"assertion failed\", {s}, {e}, None)); }} () }}"
+                        "{{ if !({ae}) {{ return Err(MgTrap::coded({E0503:?}, \"assertion failed\", {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
                 ))
@@ -1313,7 +1440,7 @@ impl<'a> FnGen<'a> {
                 }
                 Ok((
                     format!(
-                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ return Err(MgTrap::coded({E0503:?}, format!(\"assertion failed: {{}} != {{}}\", mg_a, mg_b), {s}, {e}, None)); }} () }}"
+                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {{}} != {{}}\", mg_a, mg_b); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
                 ))

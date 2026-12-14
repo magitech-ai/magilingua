@@ -2296,6 +2296,103 @@ fn native_engine_test_subcommand() {
 }
 
 #[test]
+fn native_engine_for_continue_increments() {
+    // `continue` in a for-range loop must run the increment
+    // (labeled body loop in generated code), not spin.
+    let dir = TempDir::new("native-for-continue");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n for i in range(0, 5) {\n  if i == 2 { continue }\n  print(str(i))\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "0\n1\n3\n4\ndone\n");
+}
+
+#[test]
+fn native_engine_str_nil_arg_evaluates() {
+    // str() of a Nil/Never argument still evaluates it
+    // (side effects and traps preserved).
+    let dir = TempDir::new("native-str-nil");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn noop() {\n print(\"side\")\n}\nfn main() { print(str(noop())) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "side\nnil\n");
+
+    let file = dir.write(
+        "trap.magilingua",
+        "fn boom() {\n print(\"before\")\n assert(false)\n}\nfn main() { print(str(boom())) }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0503"), "got: {out}");
+    assert!(out.contains("before"), "got: {out}");
+}
+
+#[test]
+fn native_engine_memory_budget_enforced() {
+    let dir = TempDir::new("native-mem");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { print(\"hello world hello\") }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+            "--max-memory",
+            "10",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0704"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_return_in_match_arm() {
+    // Diverging match arms (return inside an arm block) unify
+    // with value arms in generated code.
+    let dir = TempDir::new("native-match-return");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn pick(n: Int) -> Int {\n match n {\n  1 => { return 42 },\n  _ => 7,\n }\n}\nfn main() { print(str(pick(1) + pick(2))) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "49\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
