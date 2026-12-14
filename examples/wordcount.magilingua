@@ -1,0 +1,43 @@
+## Word frequency over a few lines, with named helpers only.
+## This is the supported pattern in place of closures/callbacks:
+## small top-level functions with declared types and contracts,
+## composed with loops (see docs/DESIGN.md, "No first-class
+## functions"). Run it with:
+##   magilingua run examples/wordcount.magilingua
+fn count_words(lines: List<Str>) -> Map<Str, Int> {
+    let mut counts: Map<Str, Int> = [:]
+    for line in lines {
+        for word in split(line, " ") {
+            if word != "" {
+                match get(counts, word) {
+                    Option.Some(n) => set(counts, word, n + 1),
+                    Option.None => set(counts, word, 1),
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn top_word(counts: Map<Str, Int>) -> Str {
+    let mut best = ""
+    let mut best_count = 0
+    for word in keys(counts) {
+        let n = match get(counts, word) {
+            Option.Some(v) => v,
+            Option.None => 0,
+        }
+        if n > best_count {
+            best = word
+            best_count = n
+        }
+    }
+    best
+}
+
+fn main() {
+    let lines = ["the agent wrote the code", "the code passed the gate", "the gate held"]
+    let counts = count_words(lines)
+    print(f"top: {top_word(counts)}")
+    print(f"distinct: {len(counts)}")
+}

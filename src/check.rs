@@ -1785,6 +1785,15 @@ impl<'a> Checker<'a> {
                     );
                     return Type::Never;
                 }
+                if Builtin::lookup(name).is_some() {
+                    self.error_help(
+                        E0304,
+                        format!("builtin `{name}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    return Type::Never;
+                }
                 match BuiltinCtor::from_single(name) {
                     Some(BuiltinCtor::None) => {
                         return Type::Option(Box::new(Type::Never));
@@ -2002,6 +2011,23 @@ impl<'a> Checker<'a> {
                     format!("enum constructor `{name}` must be qualified"),
                     span,
                     format!("Write `{name}.Variant(...)`."),
+                );
+                return Type::Never;
+            }
+            // A known value that is not a function: this is the
+            // documented no-function-values rejection, not an
+            // unknown name (lookup_var also marks the binding
+            // used, so no spurious unused warning follows).
+            let value_ty = match self.lookup_var(name) {
+                Some((ty, _)) => Some(ty),
+                None => self.globals.get(name).cloned(),
+            };
+            if let Some(ty) = value_ty {
+                self.error_help(
+                    E0304,
+                    format!("`{name}` has type {}, not a function", ty.render()),
+                    span,
+                    "Magilingua has no function values; call a top-level function by name.",
                 );
                 return Type::Never;
             }

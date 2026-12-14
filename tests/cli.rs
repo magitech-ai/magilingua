@@ -2008,6 +2008,97 @@ fn import_fifo_rejected_without_hanging() {
 }
 
 #[test]
+fn fn_value_rejected_e0304() {
+    // Documented rejection: named functions are not values.
+    let (_dir, output) = run_src(
+        "fn-value",
+        "fn helper(x: Int) -> Int { x + 1 }\nfn main() {\n let f = helper\n print(str(f))\n}\n",
+        &[],
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0304"), "got: {out}");
+    assert!(out.contains("not a first-class value"), "got: {out}");
+}
+
+#[test]
+fn builtin_value_rejected_e0304() {
+    let (_dir, output) = run_src(
+        "builtin-value",
+        "fn main() {\n let f = len\n print(str(f))\n}\n",
+        &[],
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0304"), "got: {out}");
+    assert!(out.contains("builtin `len`"), "got: {out}");
+}
+
+#[test]
+fn call_non_function_value_rejected_e0304() {
+    // Calling a typed local/param/global is a clear E0304 (not
+    // E0301 unknown function), and the binding counts as used.
+    for (tag, src) in [
+        (
+            "call-local",
+            "fn main() {\n let x = 5\n print(str(x(1)))\n}\n",
+        ),
+        (
+            "call-param",
+            "fn apply(g: Int) -> Int { g(1) }\nfn main() { print(str(apply(3))) }\n",
+        ),
+        ("call-global", "let g = 5\nfn main() { print(str(g())) }\n"),
+    ] {
+        let (_dir, output) = run_src(tag, src, &[]);
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        let out = stdout(&output);
+        assert!(out.contains("E0304"), "{tag}: {out}");
+        assert!(out.contains("not a function"), "{tag}: {out}");
+        assert!(!out.contains("E0301"), "{tag}: {out}");
+        assert!(!out.contains("unused binding"), "{tag}: {out}");
+    }
+}
+
+#[test]
+fn anonymous_and_nested_fn_syntax_rejected() {
+    for (tag, src) in [
+        (
+            "anon-fn",
+            "fn main() {\n let f = fn(x: Int) -> Int { x + 1 }\n print(str(f(1)))\n}\n",
+        ),
+        (
+            "nested-fn",
+            "fn main() {\n fn inner(x: Int) -> Int { x + 1 }\n print(str(inner(1)))\n}\n",
+        ),
+    ] {
+        let (_dir, output) = run_src(tag, src, &[]);
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        let out = stdout(&output);
+        assert!(out.contains("E0203"), "{tag}: {out}");
+        assert!(
+            out.contains("anonymous functions are not supported"),
+            "{tag}: {out}"
+        );
+    }
+}
+
+#[test]
+fn wordcount_example_runs_both_engines() {
+    // The documented supported pattern (named helpers + loops)
+    // on a realistic workload, identical across engines.
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordcount.magilingua");
+    let dir = TempDir::new("wordcount-example");
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", example.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "top: the\ndistinct: 7\n", "{engine}");
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

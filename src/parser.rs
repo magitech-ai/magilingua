@@ -918,6 +918,14 @@ impl Parser {
                 let span = block.span;
                 Ok(Expr::new(ExprKind::Block(block), span))
             }
+            TokenKind::Fn => {
+                self.error(
+                    E0203,
+                    "expected an expression, found `fn` (anonymous functions are not supported; declare a named top-level function)",
+                    token.span,
+                );
+                Err(())
+            }
             other => {
                 self.error(
                     E0203,
