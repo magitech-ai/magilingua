@@ -452,36 +452,6 @@ fn diff_iterations() -> usize {
     requested
 }
 
-/// Collapse long digit runs (wall-clock `clock_ms` readings)
-/// so engine outputs compare on shape, not the current time.
-fn normalize_digits(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut run = 0usize;
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            run += 1;
-        } else {
-            if run >= 9 {
-                out.push('#');
-            } else {
-                for _ in 0..run {
-                    out.push('0');
-                }
-            }
-            run = 0;
-            out.push(c);
-        }
-    }
-    if run >= 9 {
-        out.push('#');
-    } else {
-        for _ in 0..run {
-            out.push('0');
-        }
-    }
-    out
-}
-
 type Outcome = (String, String, Vec<(String, u64, Vec<u8>)>);
 
 fn engine_outcome(
@@ -519,7 +489,7 @@ fn engine_outcome(
     let output = if result.trap.as_ref().is_some_and(|t| t.code == "E0701") {
         String::new()
     } else {
-        normalize_digits(&result.output)
+        result.output.clone()
     };
     (output, trap_key, snapshot(fs_root))
 }
@@ -575,16 +545,22 @@ fn differential_engines_agree() {
             std::process::id(),
             seed
         ));
-        let run_one = |input: &str, label: &str| {
+        let run_one = |input: &str, label: &str| -> bool {
+            // Wall-clock readings differ between sequential
+            // engine runs even when derived values are small;
+            // clock-using programs are outside the oracle.
+            if input.contains("clock_ms") {
+                return false;
+            }
             let loaded = magilingua::load("fuzz", input);
             if loaded.has_errors() {
-                return;
+                return false;
             }
             let Some((program, checked)) = loaded.ready() else {
-                return;
+                return false;
             };
             if !checked.functions.contains_key("main") {
-                return;
+                return false;
             }
             let mut outcomes: Vec<(String, Outcome)> = Vec::new();
             for engine in [
@@ -612,19 +588,27 @@ fn differential_engines_agree() {
             // class: when tree and vm both trap E0701, native
             // completing (or trapping E0701 at its own point)
             // is acceptable; any other native trap is not.
+            // Note: fs snapshots are also excepted here —
+            // different step-trap points legitimately leave
+            // different writes completed (pathological only
+            // under the generous budget).
             if outcomes[0].1.1 == "E0701" && outcomes[1].1.1 == "E0701" {
                 assert!(
                     outcomes[2].1.1.is_empty() || outcomes[2].1.1 == "E0701",
                     "native diverged non-step-wise on {label}: {:?}",
                     outcomes[2].1.1
                 );
-                return;
+                return true;
             }
             // Native subset boundaries (E0705) are acceptable
             // when tree/vm agree with each other.
-            let native_boundary = outcomes[2].1.1.starts_with("E0705");
+            // Rustc-dump traps are leaks, never boundaries:
+            // they surface as E0705 with a "rustc failed"
+            // message and must fail the test.
+            let native_boundary =
+                outcomes[2].1.1.starts_with("E0705") && !outcomes[2].1.1.contains("rustc failed");
             if native_boundary && outcomes[0].1 == outcomes[1].1 {
-                return;
+                return true;
             }
             assert_eq!(
                 outcomes[0].1,
@@ -638,11 +622,13 @@ fn differential_engines_agree() {
                 "vm/native disagree on {label}; input_hex={}",
                 hex_dump(input)
             );
+            true
         };
         let mut runnable = 0usize;
         for (i, input) in corpus.iter().enumerate() {
-            run_one(input, &format!("corpus{i}"));
-            runnable += 1;
+            if run_one(input, &format!("corpus{i}")) {
+                runnable += 1;
+            }
         }
         for iter in 0..iters {
             let base = &corpus[rng.below(corpus.len())];
