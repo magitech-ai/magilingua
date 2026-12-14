@@ -230,7 +230,15 @@ ease. Nothing here is implied to exist today.
       list equality is zipwise with per-element `ptr_eq`
       shortcuts; `type_of` labels recurse on first elements.
       Maps/results inside containers, triple-nested lists,
-      and non-scalar enum payloads remain E0705.
+      and non-scalar enum payloads remain E0705 at this slice.
+      Map-values slice (2026-12-14): map values may be scalar
+      lists, records, enums, or options (incl. pop results;
+      `Option` inners now recurse through the same element
+      predicate, admitting `Option<Record>` signatures).
+      Display helpers for container values are generated on
+      demand; map equality is entrywise zipwise with
+      per-value `ptr_eq` shortcuts. Maps inside containers
+      and non-scalar keys remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
