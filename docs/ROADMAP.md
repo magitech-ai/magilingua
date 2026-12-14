@@ -71,11 +71,14 @@ ease. Nothing here is implied to exist today.
       container replacement).
       Caller-built AST drop remains caller-owned (documented in
       `ast::depth_excess_span`).
-- [ ] Split catch-all `E0606` into granular runtime codes (loop
-      control outside a loop, invalid assignment target, unknown name
-      at runtime, ...). Deferred from the diagnostic-catalogue
-      deepening, which reworded `E0606` honestly instead of
-      renumbering in the same change.
+- [x] Split catch-all `E0606` into granular runtime codes: `E0608`
+      loop-control/return escape, `E0609` `?` on a non-Result/Option,
+      `E0610` match with no arm at runtime, `E0611` wrong runtime
+      operand/index/iteration/comparison type, `E0612` unknown
+      name/function/path/field at runtime. `E0606` remains for
+      genuine internal invariants (invalid assignment target,
+      non-callable expression, constructor arity). Pinned per-code
+      by unit tests through `run_main` with hand-built ASTs.
 
 ## v0.3 — performance
 

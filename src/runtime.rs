@@ -20,7 +20,7 @@ use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
-    E0605, E0606, E0607, E0701, E0702, E0704,
+    E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701, E0702, E0704,
 };
 use crate::fs_sandbox::{FsOpenError, open_under_root};
 use crate::span::Span;
@@ -73,9 +73,9 @@ impl From<Trap> for Control {
 fn control_into_trap(control: Control, span: Span) -> Trap {
     match control {
         Control::Trap(trap) => trap,
-        Control::Return(_) => Trap::new(E0606, "return escaped its function", span),
-        Control::Break => Trap::new(E0606, "`break` outside a loop", span),
-        Control::Continue => Trap::new(E0606, "`continue` outside a loop", span),
+        Control::Return(_) => Trap::new(E0608, "return escaped its function", span),
+        Control::Break => Trap::new(E0608, "`break` outside a loop", span),
+        Control::Continue => Trap::new(E0608, "`continue` outside a loop", span),
     }
 }
 
@@ -962,7 +962,7 @@ impl<'a> Interpreter<'a> {
                     Value::List(items) => items.borrow().clone(),
                     other => {
                         return Err(Control::Trap(Trap::new(
-                            E0606,
+                            E0611,
                             format!("`for` cannot iterate over {}", other.type_name()),
                             iter.span,
                         )));
@@ -993,7 +993,7 @@ impl<'a> Interpreter<'a> {
                     Ok(())
                 } else {
                     Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0612,
                         format!("cannot assign to unknown name `{}`", path[0]),
                         target.span,
                     )))
@@ -1008,7 +1008,7 @@ impl<'a> Interpreter<'a> {
                             Value::Int(v) => v,
                             _ => {
                                 return Err(Control::Trap(Trap::new(
-                                    E0606,
+                                    E0611,
                                     "list index must be Int",
                                     index.span,
                                 )));
@@ -1035,7 +1035,7 @@ impl<'a> Interpreter<'a> {
                         Ok(())
                     }
                     other => Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0611,
                         format!("cannot index a {}", other.type_name()),
                         base.span,
                     ))),
@@ -1106,14 +1106,14 @@ impl<'a> Interpreter<'a> {
                         match guard.get(field) {
                             Some(value) => Ok(value.clone()),
                             None => Err(Control::Trap(Trap::new(
-                                E0606,
+                                E0612,
                                 format!("record has no field `{field}`"),
                                 *field_span,
                             ))),
                         }
                     }
                     other => Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0611,
                         format!("type `{}` has no field `{field}`", other.type_name()),
                         *field_span,
                     ))),
@@ -1128,7 +1128,7 @@ impl<'a> Interpreter<'a> {
                             Value::Int(v) => v,
                             _ => {
                                 return Err(Control::Trap(Trap::new(
-                                    E0606,
+                                    E0611,
                                     "list index must be Int",
                                     index.span,
                                 )));
@@ -1164,7 +1164,7 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     other => Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0611,
                         format!("cannot index a {}", other.type_name()),
                         base.span,
                     ))),
@@ -1181,7 +1181,7 @@ impl<'a> Interpreter<'a> {
                         .ok_or_else(|| Control::Trap(overflow_trap(expr.span))),
                     (UnOp::Neg, Value::Float(v)) => Ok(Value::Float(-v)),
                     (_, other) => Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0611,
                         format!("operator cannot be applied to {}", other.type_name()),
                         expr.span,
                     ))),
@@ -1227,7 +1227,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Err(Control::Trap(Trap::new(
-                    E0606,
+                    E0610,
                     "no match arm matched at runtime (checker should have caught this)",
                     expr.span,
                 )))
@@ -1241,7 +1241,7 @@ impl<'a> Interpreter<'a> {
                     Value::Option(Some(payload)) => Ok((**payload).clone()),
                     Value::Option(None) => Err(Control::Return(value.clone())),
                     _ => Err(Control::Trap(Trap::new(
-                        E0606,
+                        E0609,
                         "`?` applied to a non-Result/Option value",
                         expr.span,
                     ))),
@@ -1276,7 +1276,7 @@ impl<'a> Interpreter<'a> {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let ordering = compare_values(&left, &right).ok_or_else(|| {
                     Trap::new(
-                        E0606,
+                        E0611,
                         format!(
                             "cannot order `{}` and `{}`",
                             left.type_name(),
@@ -1371,7 +1371,7 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::Option(None));
                 }
                 Err(Control::Trap(Trap::new(
-                    E0606,
+                    E0612,
                     format!("unknown name `{name}` at runtime"),
                     span,
                 )))
@@ -1392,7 +1392,7 @@ impl<'a> Interpreter<'a> {
                                     Some(inner) => inner.clone(),
                                     None => {
                                         return Err(Control::Trap(Trap::new(
-                                            E0606,
+                                            E0612,
                                             format!("record has no field `{field}`"),
                                             span,
                                         )));
@@ -1401,7 +1401,7 @@ impl<'a> Interpreter<'a> {
                             }
                             other => {
                                 return Err(Control::Trap(Trap::new(
-                                    E0606,
+                                    E0611,
                                     format!("type `{}` has no field `{field}`", other.type_name()),
                                     span,
                                 )));
@@ -1423,7 +1423,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Err(Control::Trap(Trap::new(
-                    E0606,
+                    E0612,
                     format!("unknown path `{}` at runtime", path.join(".")),
                     span,
                 )))
@@ -1487,7 +1487,7 @@ impl<'a> Interpreter<'a> {
                 return Ok(Value::Record(Rc::new(RefCell::new(fields))));
             }
             return Err(Control::Trap(Trap::new(
-                E0606,
+                E0612,
                 format!("unknown function `{name}` at runtime"),
                 span,
             )));
@@ -1529,7 +1529,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         Err(Control::Trap(Trap::new(
-            E0606,
+            E0612,
             format!("unknown callable `{}` at runtime", path.join(".")),
             span,
         )))
@@ -1550,7 +1550,7 @@ impl<'a> Interpreter<'a> {
         let decl = *self
             .functions
             .get(name)
-            .ok_or_else(|| Trap::new(E0606, format!("unknown function `{name}`"), span))?;
+            .ok_or_else(|| Trap::new(E0612, format!("unknown function `{name}`"), span))?;
         if self.depth >= self.policy.max_depth {
             return Err(Control::Trap(Trap::new(
                 E0702,
@@ -1602,7 +1602,7 @@ impl<'a> Interpreter<'a> {
             Err(Control::Break) | Err(Control::Continue) => {
                 self.pop_scope();
                 return Err(Control::Trap(Trap::new(
-                    E0606,
+                    E0608,
                     "loop control escaped its function",
                     span,
                 )));
@@ -1890,7 +1890,7 @@ impl<'a> Interpreter<'a> {
             Builtin::Min | Builtin::Max => {
                 let order = compare_values(arg(0), arg(1)).ok_or_else(|| {
                     Trap::new(
-                        E0606,
+                        E0611,
                         format!("`{name}` cannot compare its arguments"),
                         span,
                     )
@@ -1978,7 +1978,7 @@ impl<'a> Interpreter<'a> {
                 (Value::Int(low), Value::Int(high)) => {
                     if high <= low {
                         return Err(Control::Trap(Trap::new(
-                            E0606,
+                            E0611,
                             format!("`rand_int` requires low < high, found [{low}, {high})"),
                             span,
                         )));
@@ -2098,7 +2098,7 @@ fn div_zero_trap(span: Span) -> Trap {
 
 fn binop_type_trap(op: BinOp, left: &Value, right: &Value, span: Span) -> Trap {
     Trap::new(
-        E0606,
+        E0611,
         format!(
             "operator `{}` cannot combine `{}` and `{}`",
             op.symbol(),
@@ -2111,7 +2111,7 @@ fn binop_type_trap(op: BinOp, left: &Value, right: &Value, span: Span) -> Trap {
 
 fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
     Trap::new(
-        E0606,
+        E0611,
         format!("`{name}` cannot be applied to a {}", value.type_name()),
         span,
     )
@@ -2337,5 +2337,125 @@ mod teardown_tests {
             items.borrow_mut().push(cyclic.clone());
         }
         teardown_owned_values(vec![cyclic]);
+    }
+}
+
+#[cfg(test)]
+mod granular_code_tests {
+    use super::*;
+
+    fn empty_checked() -> Checked {
+        Checked {
+            enums: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            tests: Vec::new(),
+            docs: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            startup_effects: BTreeSet::new(),
+            main_effects: BTreeSet::new(),
+        }
+    }
+
+    fn trap_code_for(stmt: Stmt) -> String {
+        let program = Program {
+            items: vec![Item::Fn(FnDecl {
+                name: "main".to_string(),
+                name_span: Span::point(0),
+                params: Vec::new(),
+                ret: None,
+                effects: None,
+                effect_spans: Vec::new(),
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                body: Block {
+                    stmts: vec![stmt],
+                    tail: None,
+                    span: Span::point(0),
+                },
+                span: Span::point(0),
+            })],
+            comments: Vec::new(),
+        };
+        let checked = empty_checked();
+        run_main(&program, &checked, Policy::default())
+            .trap
+            .expect("statement must trap")
+            .code
+    }
+
+    fn expr_stmt(expr: Expr) -> Stmt {
+        Stmt::Expr(expr)
+    }
+
+    #[test]
+    fn loop_control_escape_traps_e0608() {
+        assert_eq!(
+            trap_code_for(Stmt::Break(Span::point(0))),
+            crate::diag::E0608
+        );
+        assert_eq!(
+            trap_code_for(Stmt::Continue(Span::point(0))),
+            crate::diag::E0608
+        );
+    }
+
+    #[test]
+    fn try_on_non_result_traps_e0609() {
+        let expr = Expr::new(
+            ExprKind::Try(Box::new(Expr::new(ExprKind::Int(1), Span::point(0)))),
+            Span::point(0),
+        );
+        assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0609);
+    }
+
+    #[test]
+    fn unmatched_match_traps_e0610() {
+        let arm = MatchArm {
+            pattern: Pattern::Int(2, Span::point(0)),
+            guard: None,
+            body: Box::new(Expr::new(ExprKind::Int(3), Span::point(0))),
+            span: Span::point(0),
+        };
+        let expr = Expr::new(
+            ExprKind::Match(
+                Box::new(Expr::new(ExprKind::Int(1), Span::point(0))),
+                vec![arm],
+            ),
+            Span::point(0),
+        );
+        assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0610);
+    }
+
+    #[test]
+    fn wrong_operand_type_traps_e0611() {
+        let expr = Expr::new(
+            ExprKind::Binary(
+                BinOp::Add,
+                Box::new(Expr::new(ExprKind::Int(1), Span::point(0))),
+                Box::new(Expr::new(ExprKind::Str("a".to_string()), Span::point(0))),
+            ),
+            Span::point(0),
+        );
+        assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0611);
+    }
+
+    #[test]
+    fn unknown_name_traps_e0612() {
+        let expr = Expr::new(ExprKind::Path(vec!["missing".to_string()]), Span::point(0));
+        assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0612);
+    }
+
+    #[test]
+    fn non_callable_still_traps_e0606() {
+        let expr = Expr::new(
+            ExprKind::Call(
+                Box::new(Expr::new(ExprKind::Int(1), Span::point(0))),
+                Vec::new(),
+            ),
+            Span::point(0),
+        );
+        assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0606);
     }
 }
