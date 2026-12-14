@@ -1357,7 +1357,7 @@ impl<'a> Gen<'a> {
                     );
                     out.push_str("    let mg_b = v.borrow();\n");
                     out.push_str(&format!(
-                        "    16 + mg_b.iter().map(|(mg_k, mg_v)| (match mg_k {{ MgKey::Str(s) => 16 + s.len() as u64, _ => 16 }}) + {vsize}).sum::<u64>()\n"
+                        "    16 + mg_b.iter().map(|(mg_k, mg_v)| (match mg_k {{ MgKey::S(s) => 16 + s.len() as u64, _ => 16 }}) + {vsize}).sum::<u64>()\n"
                     ));
                 }
                 STy::Record(fields) => {
