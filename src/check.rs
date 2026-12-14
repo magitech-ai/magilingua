@@ -1917,6 +1917,22 @@ impl<'a> Checker<'a> {
                             Type::Never
                         }
                     }
+                } else if self.functions.contains_key(root) {
+                    self.error_help(
+                        E0304,
+                        format!("function `{root}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    Type::Never
+                } else if Builtin::lookup(root).is_some() {
+                    self.error_help(
+                        E0304,
+                        format!("builtin `{root}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    Type::Never
                 } else {
                     self.error(E0301, format!("unknown name `{root}`"), span);
                     Type::Never
@@ -2102,6 +2118,43 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Dotted calls whose root is a known value (chain) or a
+        // known function/builtin are the same documented
+        // rejection as the single-segment shapes, not unknowns.
+        let root: &str = match classify_path(path) {
+            PathClass::Pair(namespace, _) => namespace,
+            PathClass::Chain(segments) => &segments[0],
+            PathClass::Single(_) => unreachable!("handled above"),
+        };
+        if self.functions.contains_key(root) {
+            self.error_help(
+                E0304,
+                format!("function `{root}` is not a first-class value"),
+                span,
+                "Call it directly, or pass its result as an argument.",
+            );
+            return Type::Never;
+        }
+        if Builtin::lookup(root).is_some() {
+            self.error_help(
+                E0304,
+                format!("builtin `{root}` is not a first-class value"),
+                span,
+                "Call it directly, or pass its result as an argument.",
+            );
+            return Type::Never;
+        }
+        if matches!(classify_path(path), PathClass::Chain(_))
+            && (self.lookup_var(root).is_some() || self.globals.contains_key(root))
+        {
+            self.error_help(
+                E0304,
+                format!("method call `{}` is not supported", path.join(".")),
+                span,
+                "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
+            );
+            return Type::Never;
+        }
         self.error(
             E0301,
             format!("unknown function `{}`", path.join(".")),

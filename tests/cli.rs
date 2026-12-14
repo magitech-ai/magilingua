@@ -2060,6 +2060,35 @@ fn call_non_function_value_rejected_e0304() {
 }
 
 #[test]
+fn dotted_path_fn_value_rejections() {
+    // Totality across path shapes: chain calls on values and
+    // fn/builtin-rooted dotted paths reject as E0304 (never
+    // E0301), with no spurious unused-binding warning.
+    for (tag, src) in [
+        (
+            "chain-call",
+            "type Inner = { f: Int }\ntype Outer = { r: Inner }\nfn main() {\n let s = Outer(r: Inner(f: 1))\n print(str(s.r.f()))\n}\n",
+        ),
+        (
+            "fn-rooted-value",
+            "fn helper() -> Int { 1 }\nfn main() { print(str(helper.x)) }\n",
+        ),
+        ("builtin-rooted-value", "fn main() { print(str(len.x)) }\n"),
+        (
+            "fn-rooted-call",
+            "fn helper() -> Int { 1 }\nfn main() { print(str(helper.x())) }\n",
+        ),
+    ] {
+        let (_dir, output) = run_src(tag, src, &[]);
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        let out = stdout(&output);
+        assert!(out.contains("E0304"), "{tag}: {out}");
+        assert!(!out.contains("E0301"), "{tag}: {out}");
+        assert!(!out.contains("unused binding"), "{tag}: {out}");
+    }
+}
+
+#[test]
 fn anonymous_and_nested_fn_syntax_rejected() {
     for (tag, src) in [
         (
