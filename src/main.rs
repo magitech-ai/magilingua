@@ -183,11 +183,16 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         }
     });
-    let mut policy = if is_test {
-        magilingua::default_test_policy(fs_root)
-    } else {
-        magilingua::default_run_policy(fs_root)
+    // The single home for capability-policy defaults: start from
+    // Policy::default() (io-only, cwd root, budgets, seed), then apply
+    // the mode choice (test grants every effect) and CLI overrides.
+    let mut policy = Policy {
+        fs_root,
+        ..Policy::default()
     };
+    if is_test {
+        policy.allowed_effects = magilingua::types::Effect::ALL.iter().copied().collect();
+    }
     if let Some(raw) = &opts.allow {
         policy.allowed_effects = parse_effects(raw)?;
     }

@@ -435,6 +435,31 @@ fn rand_is_deterministic_per_seed() {
 }
 
 #[test]
+fn test_command_grants_all_effects_by_default() {
+    // Policy defaults have one home (main::build_policy over
+    // Policy::default): run grants io only (pinned by
+    // runtime_policy_denies_effects), test grants every effect —
+    // here the time and rand effects, which run mode would deny.
+    let dir = TempDir::new("test-policy");
+    let file = dir.write(
+        "prog.magilingua",
+        "test \"effects granted\" {\n assert(clock_ms() >= 0)\n assert(rand_int(0, 10) >= 0)\n}\n",
+    );
+    let output = run(&["test", file.to_str().unwrap(), "--json"], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("\"ok\":true"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn test_command_reports_results() {
     let dir = TempDir::new("tests");
     let file = dir.write(

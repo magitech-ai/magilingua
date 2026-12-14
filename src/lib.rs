@@ -18,7 +18,6 @@ pub mod token;
 pub mod types;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use diag::Diagnostic;
 use span::Source;
@@ -263,19 +262,4 @@ pub fn parse_effects(raw: &str) -> Result<BTreeSet<Effect>, String> {
         set.insert(effect);
     }
     Ok(set)
-}
-
-pub fn default_run_policy(fs_root: PathBuf) -> runtime::Policy {
-    runtime::Policy {
-        fs_root,
-        ..runtime::Policy::default()
-    }
-}
-
-pub fn default_test_policy(fs_root: PathBuf) -> runtime::Policy {
-    runtime::Policy {
-        allowed_effects: Effect::ALL.iter().copied().collect(),
-        fs_root,
-        ..runtime::Policy::default()
-    }
 }
