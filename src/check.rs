@@ -1011,7 +1011,7 @@ impl<'a> Checker<'a> {
 
     fn infer_place(&mut self, expr: &Expr) -> (Type, bool) {
         match &expr.kind {
-            ExprKind::Path(path) if path.len() == 1 => {
+            ExprKind::Path(path) if matches!(classify_path(path), PathClass::Single(_)) => {
                 if let Some((ty, mutable)) = self.lookup_var(&path[0]) {
                     (ty, mutable)
                 } else if let Some(ty) = self.globals.get(&path[0]).cloned() {
@@ -1064,7 +1064,7 @@ impl<'a> Checker<'a> {
 
     fn is_mutable_place(&mut self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Path(path) if path.len() == 1 => {
+            ExprKind::Path(path) if matches!(classify_path(path), PathClass::Single(_)) => {
                 self.var_mutable(&path[0]).unwrap_or_default()
             }
             ExprKind::Index(base, _) => self.is_mutable_place(base),
@@ -1486,9 +1486,13 @@ impl<'a> Checker<'a> {
     ) -> Vec<Type> {
         let last = path.last().map(String::as_str).unwrap_or("");
         match expected {
-            Type::Option(inner) => match last {
-                "Some" if path.len() <= 2 => vec![(**inner).clone()],
-                "None" if path.len() <= 2 => Vec::new(),
+            Type::Option(inner) => match BuiltinCtor::from_single(last) {
+                Some(BuiltinCtor::Some) if !matches!(classify_path(path), PathClass::Chain(_)) => {
+                    vec![(**inner).clone()]
+                }
+                Some(BuiltinCtor::None) if !matches!(classify_path(path), PathClass::Chain(_)) => {
+                    Vec::new()
+                }
                 _ => {
                     self.error(
                         E0302,
@@ -1498,9 +1502,13 @@ impl<'a> Checker<'a> {
                     Vec::new()
                 }
             },
-            Type::Result(ok, err) => match last {
-                "Ok" if path.len() <= 2 => vec![(**ok).clone()],
-                "Err" if path.len() <= 2 => vec![(**err).clone()],
+            Type::Result(ok, err) => match BuiltinCtor::from_single(last) {
+                Some(BuiltinCtor::Ok) if !matches!(classify_path(path), PathClass::Chain(_)) => {
+                    vec![(**ok).clone()]
+                }
+                Some(BuiltinCtor::Err) if !matches!(classify_path(path), PathClass::Chain(_)) => {
+                    vec![(**err).clone()]
+                }
                 _ => {
                     self.error(
                         E0302,
@@ -1511,7 +1519,7 @@ impl<'a> Checker<'a> {
                 }
             },
             Type::Enum(name) => {
-                if path.len() == 1 {
+                if matches!(classify_path(path), PathClass::Single(_)) {
                     self.error_help(
                         E0301,
                         format!(
@@ -1523,7 +1531,7 @@ impl<'a> Checker<'a> {
                     );
                     return Vec::new();
                 }
-                if path.len() != 2 || path[0] != *name {
+                if !matches!(classify_path(path), PathClass::Pair(ns, _) if ns == name.as_str()) {
                     self.error(
                         E0302,
                         format!(
@@ -1589,14 +1597,20 @@ impl<'a> Checker<'a> {
                 Pattern::Nil(_) => cover.nil = true,
                 Pattern::Variant { path, .. } => {
                     let last = path.last().map(String::as_str).unwrap_or("");
+                    let ctor = BuiltinCtor::from_single(last);
                     match scrutinee {
-                        Type::Enum(name) if path.len() == 2 && path[0] == *name => {
+                        Type::Enum(name)
+                            if matches!(
+                                classify_path(path),
+                                PathClass::Pair(ns, _) if ns == name.as_str()
+                            ) =>
+                        {
                             cover.variants.insert(last.to_string());
                         }
-                        Type::Option(_) if last == "Some" => cover.some = true,
-                        Type::Option(_) if last == "None" => cover.none = true,
-                        Type::Result(_, _) if last == "Ok" => cover.ok = true,
-                        Type::Result(_, _) if last == "Err" => cover.err = true,
+                        Type::Option(_) if ctor == Some(BuiltinCtor::Some) => cover.some = true,
+                        Type::Option(_) if ctor == Some(BuiltinCtor::None) => cover.none = true,
+                        Type::Result(_, _) if ctor == Some(BuiltinCtor::Ok) => cover.ok = true,
+                        Type::Result(_, _) if ctor == Some(BuiltinCtor::Err) => cover.err = true,
                         _ => {}
                     }
                 }
@@ -1681,134 +1695,151 @@ impl<'a> Checker<'a> {
         if path.is_empty() {
             return Type::Never;
         }
-        if path.len() == 1 {
-            let name = &path[0];
-            if let Some((ty, _)) = self.lookup_var(name) {
-                return ty;
-            }
-            if let Some(ty) = self.globals.get(name).cloned() {
-                return ty;
-            }
-            if self.functions.contains_key(name) {
-                self.error_help(
-                    E0304,
-                    format!("function `{name}` is not a first-class value"),
-                    span,
-                    "Call it directly, or pass its result as an argument.",
-                );
-                return Type::Never;
-            }
-            match name.as_str() {
-                "None" => return Type::Option(Box::new(Type::Never)),
-                "Some" | "Ok" | "Err" => {
-                    self.error(
-                        E0303,
-                        format!("constructor `{name}` requires an argument"),
+        match classify_path(path) {
+            PathClass::Single(name) => {
+                if let Some((ty, _)) = self.lookup_var(name) {
+                    return ty;
+                }
+                if let Some(ty) = self.globals.get(name).cloned() {
+                    return ty;
+                }
+                if self.functions.contains_key(name) {
+                    self.error_help(
+                        E0304,
+                        format!("function `{name}` is not a first-class value"),
                         span,
+                        "Call it directly, or pass its result as an argument.",
                     );
                     return Type::Never;
                 }
-                _ => {}
-            }
-            if let Some(info) = self.enums.values().find(|e| e.variant(name).is_some()) {
-                self.error_help(
-                    E0301,
-                    format!(
-                        "enum variant `{name}` must be qualified as `{}.{}`",
-                        info.name, name
-                    ),
-                    span,
-                    "Qualified variants avoid ambiguity when two enums share a variant name.",
-                );
-                return Type::Never;
-            }
-            self.error(E0301, format!("unknown name `{name}`"), span);
-            return Type::Never;
-        }
-
-        // First segment may be a value with fields, an enum namespace, or a
-        // built-in Option/Result namespace.
-        if let Some((mut ty, _)) = self.lookup_var(&path[0]) {
-            for segment in &path[1..] {
-                ty = self.field_type(&ty, segment, span);
-            }
-            return ty;
-        }
-        if let Some(mut ty) = self.globals.get(&path[0]).cloned() {
-            for segment in &path[1..] {
-                ty = self.field_type(&ty, segment, span);
-            }
-            return ty;
-        }
-        match path[0].as_str() {
-            "Option" if path.len() == 2 => {
-                return match path[1].as_str() {
-                    "None" => Type::Option(Box::new(Type::Never)),
-                    "Some" => {
+                match BuiltinCtor::from_single(name) {
+                    Some(BuiltinCtor::None) => {
+                        return Type::Option(Box::new(Type::Never));
+                    }
+                    Some(ctor) => {
                         self.error(
                             E0303,
-                            "constructor `Option.Some` requires an argument",
+                            format!("constructor `{name}` requires an argument"),
                             span,
                         );
-                        Type::Never
+                        let _ = ctor;
+                        return Type::Never;
                     }
-                    _ => {
-                        self.error(
-                            E0305,
-                            format!("Option has no constructor `{}`", path[1]),
-                            span,
-                        );
-                        Type::Never
-                    }
-                };
-            }
-            "Result" if path.len() == 2 => {
-                self.error(
-                    E0303,
-                    format!("constructor `Result.{}` requires an argument", path[1]),
-                    span,
-                );
-                return Type::Never;
-            }
-            _ => {}
-        }
-        if let Some(info) = self.enums.get(&path[0]) {
-            if path.len() != 2 {
-                self.error(
-                    E0305,
-                    format!("`{}` has no nested variant path", path[0]),
-                    span,
-                );
-                return Type::Never;
-            }
-            let variant = &path[1];
-            match info.variant(variant) {
-                Some((_, payload, _)) if payload.is_empty() => Type::Enum(info.name.clone()),
-                Some((_, payload, _)) => {
-                    self.error(
-                        E0303,
+                    None => {}
+                }
+                if let Some(info) = self.enums.values().find(|e| e.variant(name).is_some()) {
+                    self.error_help(
+                        E0301,
                         format!(
-                            "constructor `{}.{}` requires {} argument(s)",
-                            info.name,
-                            variant,
-                            payload.len()
+                            "enum variant `{name}` must be qualified as `{}.{}`",
+                            info.name, name
                         ),
                         span,
+                        "Qualified variants avoid ambiguity when two enums share a variant name.",
                     );
-                    Type::Never
+                    return Type::Never;
                 }
-                None => {
-                    self.error(
-                        E0305,
-                        format!("enum `{}` has no variant `{variant}`", info.name),
-                        span,
-                    );
+                self.error(E0301, format!("unknown name `{name}`"), span);
+                Type::Never
+            }
+            class => {
+                // First segment may be a value with fields, an enum
+                // namespace, or a built-in Option/Result namespace.
+                let root: &str = match class {
+                    PathClass::Pair(namespace, _) => namespace,
+                    PathClass::Chain(segments) => &segments[0],
+                    PathClass::Single(_) => unreachable!("handled above"),
+                };
+                if let Some((mut ty, _)) = self.lookup_var(root) {
+                    for segment in &path[1..] {
+                        ty = self.field_type(&ty, segment, span);
+                    }
+                    return ty;
+                }
+                if let Some(mut ty) = self.globals.get(root).cloned() {
+                    for segment in &path[1..] {
+                        ty = self.field_type(&ty, segment, span);
+                    }
+                    return ty;
+                }
+                if let PathClass::Pair(namespace, member) = class {
+                    match BuiltinCtor::from_qualified(namespace, member) {
+                        Some(BuiltinCtor::None) => {
+                            return Type::Option(Box::new(Type::Never));
+                        }
+                        Some(BuiltinCtor::Some) => {
+                            self.error(
+                                E0303,
+                                "constructor `Option.Some` requires an argument",
+                                span,
+                            );
+                            return Type::Never;
+                        }
+                        Some(BuiltinCtor::Ok) | Some(BuiltinCtor::Err) => {
+                            self.error(
+                                E0303,
+                                format!("constructor `Result.{member}` requires an argument"),
+                                span,
+                            );
+                            return Type::Never;
+                        }
+                        None if namespace == "Option" => {
+                            self.error(
+                                E0305,
+                                format!("Option has no constructor `{member}`"),
+                                span,
+                            );
+                            return Type::Never;
+                        }
+                        None if namespace == "Result" => {
+                            self.error(
+                                E0303,
+                                format!("constructor `Result.{member}` requires an argument"),
+                                span,
+                            );
+                            return Type::Never;
+                        }
+                        None => {}
+                    }
+                }
+                if let Some(info) = self.enums.get(root) {
+                    match class {
+                        PathClass::Pair(_, variant) => match info.variant(variant) {
+                            Some((_, payload, _)) if payload.is_empty() => {
+                                Type::Enum(info.name.clone())
+                            }
+                            Some((_, payload, _)) => {
+                                self.error(
+                                    E0303,
+                                    format!(
+                                        "constructor `{}.{}` requires {} argument(s)",
+                                        info.name,
+                                        variant,
+                                        payload.len()
+                                    ),
+                                    span,
+                                );
+                                Type::Never
+                            }
+                            None => {
+                                self.error(
+                                    E0305,
+                                    format!("enum `{}` has no variant `{variant}`", info.name),
+                                    span,
+                                );
+                                Type::Never
+                            }
+                        },
+                        _ => {
+                            self.error(E0305, format!("`{root}` has no nested variant path"), span);
+                            Type::Never
+                        }
+                    }
+                } else {
+                    self.error(E0301, format!("unknown name `{root}`"), span);
                     Type::Never
                 }
             }
-        } else {
-            self.error(E0301, format!("unknown name `{}`", path[0]), span);
-            Type::Never
         }
     }
 
@@ -1846,7 +1877,7 @@ impl<'a> Checker<'a> {
             return Type::Never;
         };
 
-        if path.len() == 1 {
+        if matches!(classify_path(path), PathClass::Single(_)) {
             let name = &path[0];
             if let Some(builtin) = Builtin::lookup(name) {
                 return self.check_builtin(builtin, args, span);
@@ -1874,20 +1905,20 @@ impl<'a> Checker<'a> {
                 );
                 return Type::Never;
             }
-            match name.as_str() {
-                "Some" => {
-                    self.require_positional(args, "Some", span);
-                    let inner = self.single_arg_type(args, "Some", span);
+            match BuiltinCtor::from_single(name) {
+                Some(BuiltinCtor::Some) => {
+                    self.require_positional(args, BuiltinCtor::Some.name(), span);
+                    let inner = self.single_arg_type(args, BuiltinCtor::Some.name(), span);
                     return Type::Option(Box::new(inner));
                 }
-                "Ok" => {
-                    self.require_positional(args, "Ok", span);
-                    let inner = self.single_arg_type(args, "Ok", span);
+                Some(BuiltinCtor::Ok) => {
+                    self.require_positional(args, BuiltinCtor::Ok.name(), span);
+                    let inner = self.single_arg_type(args, BuiltinCtor::Ok.name(), span);
                     return Type::Result(Box::new(inner), Box::new(Type::Never));
                 }
-                "Err" => {
-                    self.require_positional(args, "Err", span);
-                    let inner = self.single_arg_type(args, "Err", span);
+                Some(BuiltinCtor::Err) => {
+                    self.require_positional(args, BuiltinCtor::Err.name(), span);
+                    let inner = self.single_arg_type(args, BuiltinCtor::Err.name(), span);
                     return Type::Result(Box::new(Type::Never), Box::new(inner));
                 }
                 _ => {}
@@ -1905,9 +1936,9 @@ impl<'a> Checker<'a> {
             return Type::Never;
         }
 
-        if path.len() == 2 {
-            if let Some(info) = self.enums.get(&path[0]).cloned() {
-                let variant = &path[1];
+        if let PathClass::Pair(namespace, member) = classify_path(path) {
+            if let Some(info) = self.enums.get(namespace).cloned() {
+                let variant = member;
                 let Some((_, payload, _)) = info.variant(variant) else {
                     self.error(
                         E0305,
@@ -1936,34 +1967,35 @@ impl<'a> Checker<'a> {
                 }
                 return Type::Enum(info.name.clone());
             }
-            match (path[0].as_str(), path[1].as_str()) {
-                ("Option", "None") => {
+            match BuiltinCtor::from_qualified(namespace, member) {
+                Some(BuiltinCtor::None) => {
                     if !args.is_empty() {
                         self.error(E0303, "`Option.None` takes no arguments", span);
                     }
                     return Type::Option(Box::new(Type::Never));
                 }
-                ("Option", "Some") => {
-                    self.require_positional(args, "Option.Some", span);
-                    let inner = self.single_arg_type(args, "Option.Some", span);
+                Some(BuiltinCtor::Some) => {
+                    self.require_positional(args, BuiltinCtor::Some.qualified_name(), span);
+                    let inner =
+                        self.single_arg_type(args, BuiltinCtor::Some.qualified_name(), span);
                     return Type::Option(Box::new(inner));
                 }
-                ("Result", "Ok") => {
-                    self.require_positional(args, "Result.Ok", span);
-                    let inner = self.single_arg_type(args, "Result.Ok", span);
+                Some(BuiltinCtor::Ok) => {
+                    self.require_positional(args, BuiltinCtor::Ok.qualified_name(), span);
+                    let inner = self.single_arg_type(args, BuiltinCtor::Ok.qualified_name(), span);
                     return Type::Result(Box::new(inner), Box::new(Type::Never));
                 }
-                ("Result", "Err") => {
-                    self.require_positional(args, "Result.Err", span);
-                    let inner = self.single_arg_type(args, "Result.Err", span);
+                Some(BuiltinCtor::Err) => {
+                    self.require_positional(args, BuiltinCtor::Err.qualified_name(), span);
+                    let inner = self.single_arg_type(args, BuiltinCtor::Err.qualified_name(), span);
                     return Type::Result(Box::new(Type::Never), Box::new(inner));
                 }
-                _ => {}
+                None => {}
             }
-            if self.lookup_var(&path[0]).is_some() || self.globals.contains_key(&path[0]) {
+            if self.lookup_var(namespace).is_some() || self.globals.contains_key(namespace) {
                 self.error_help(
                     E0304,
-                    format!("method call `{}.{}` is not supported", path[0], path[1]),
+                    format!("method call `{namespace}.{member}` is not supported"),
                     span,
                     "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
                 );
