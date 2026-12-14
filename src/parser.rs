@@ -15,17 +15,37 @@ pub struct ParseOutput {
 pub fn parse(tokens: Vec<Token>, comments: Vec<Comment>) -> ParseOutput {
     let mut parser = Parser::new(tokens);
     let items = parser.parse_items();
-    let diagnostics = parser.diagnostics;
-    if diagnostics.iter().any(|d| d.is_error()) {
-        ParseOutput {
-            program: None,
-            diagnostics,
-        }
-    } else {
-        ParseOutput {
-            program: Some(Program { items, comments }),
-            diagnostics,
-        }
+    let mut diagnostics = parser.diagnostics;
+    // Exact tree-depth gate: per-sub-parser counters cannot see
+    // compositions across interpolation boundaries (each nested
+    // interpolation parses with fresh counters), so the bound the
+    // later stages rely on is enforced here, once, on the finished
+    // tree with the same iterative walker the entry points use.
+    // This makes "parser-legal => within MAX_AST_DEPTH" true by
+    // construction rather than by counter arithmetic.
+    if diagnostics.iter().all(|d| !d.is_error()) {
+        let program = Program { items, comments };
+        return match depth_excess_span(&program) {
+            Some(span) => {
+                diagnostics.push(Diagnostic::error(
+                    E0208,
+                    format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+                    span,
+                ));
+                ParseOutput {
+                    program: None,
+                    diagnostics,
+                }
+            }
+            None => ParseOutput {
+                program: Some(program),
+                diagnostics,
+            },
+        };
+    }
+    ParseOutput {
+        program: None,
+        diagnostics,
     }
 }
 
@@ -768,7 +788,17 @@ impl Parser {
                         FPart::Text(text) => out.push(StrPart::Text(text)),
                         FPart::Expr(tokens) => {
                             let mut sub = Parser::new(tokens);
-                            let expr = sub.parse_expr()?;
+                            let expr = match sub.parse_expr() {
+                                Ok(expr) => expr,
+                                Err(()) => {
+                                    // Sub-parser errors must reach the
+                                    // caller: swallowing them here once
+                                    // silently truncated programs
+                                    // (item dropped, no diagnostics).
+                                    self.diagnostics.extend(sub.diagnostics);
+                                    return Err(());
+                                }
+                            };
                             sub.skip_newlines();
                             if !sub.at_eof() {
                                 let found = sub.peek().describe();

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    Diagnostic, E0204, E0205, E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310,
-    E0311, E0312, E0313, E0314, E0315, E0402, E0403, E0404, W0001, W0401,
+    Diagnostic, E0204, E0205, E0208, E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309,
+    E0310, E0311, E0312, E0313, E0314, E0315, E0402, E0403, E0404, W0001, W0401,
 };
 use crate::span::Span;
 use crate::types::*;
@@ -25,6 +25,28 @@ impl CheckOutput {
 }
 
 pub fn check(program: &Program) -> CheckOutput {
+    // Host-built ASTs bypass parser depth bounds; validate
+    // iteratively before any recursive walk can overflow the stack.
+    if let Some(span) = depth_excess_span(program) {
+        return CheckOutput {
+            checked: Checked {
+                enums: BTreeMap::new(),
+                aliases: BTreeMap::new(),
+                functions: BTreeMap::new(),
+                globals: BTreeMap::new(),
+                tests: Vec::new(),
+                docs: BTreeMap::new(),
+                effects: BTreeMap::new(),
+                startup_effects: BTreeSet::new(),
+                main_effects: BTreeSet::new(),
+            },
+            diagnostics: vec![Diagnostic::error(
+                E0208,
+                format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+                span,
+            )],
+        };
+    }
     let mut checker = Checker::new(program);
     checker.run();
     CheckOutput {

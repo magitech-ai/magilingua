@@ -402,6 +402,201 @@ pub struct FieldType {
     pub span: Span,
 }
 
+/// Maximum tree depth accepted from a caller-built AST at the
+/// checker, formatter, and runtime entry points. Parser-produced
+/// programs are gated to this same bound at parse completion
+/// (exact iterative walk in `parser::parse`), so every
+/// parser-legal tree satisfies it by construction — per-sub-parser
+/// counters alone cannot guarantee that across interpolation
+/// boundaries. The bound exists for host-constructed `Program`
+/// values whose depth no parser ever saw, and sits below the
+/// depth at which the recursive checker/formatter/runtime walks
+/// risk stack overflow on 2 MiB worker threads in release builds.
+pub const MAX_AST_DEPTH: usize = 1024;
+
+enum DepthNode<'a> {
+    Expr(&'a Expr),
+    Block(&'a Block),
+    Stmt(&'a Stmt),
+    Type(&'a TypeExpr),
+    Pattern(&'a Pattern),
+}
+
+impl DepthNode<'_> {
+    fn span(&self) -> Span {
+        match self {
+            DepthNode::Expr(expr) => expr.span,
+            DepthNode::Block(block) => block.span,
+            DepthNode::Stmt(stmt) => stmt.span(),
+            DepthNode::Type(ty) => match ty {
+                TypeExpr::Named { span, .. } | TypeExpr::Record { span, .. } => *span,
+            },
+            DepthNode::Pattern(pattern) => pattern.span(),
+        }
+    }
+}
+
+/// Iteratively measure the deepest point of a program tree without
+/// recursing (the walk itself must be safe on hostile input).
+/// Returns the span of the first node deeper than
+/// [`MAX_AST_DEPTH`], or `None` when the tree is within bounds.
+/// Note: rejecting a tree does not make *dropping* it safe — a
+/// sufficiently deep caller-built tree can still overflow on drop;
+/// that residual is tracked with deep-value teardown.
+pub fn depth_excess_span(program: &Program) -> Option<Span> {
+    let mut stack: Vec<(DepthNode<'_>, usize)> = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(decl) => {
+                for param in &decl.params {
+                    stack.push((DepthNode::Type(&param.ty), 1));
+                }
+                if let Some(ret) = &decl.ret {
+                    stack.push((DepthNode::Type(ret), 1));
+                }
+                for condition in decl.requires.iter().chain(decl.ensures.iter()) {
+                    stack.push((DepthNode::Expr(condition), 1));
+                }
+                stack.push((DepthNode::Block(&decl.body), 1));
+            }
+            Item::Test(decl) => stack.push((DepthNode::Block(&decl.body), 1)),
+            Item::Enum(decl) => {
+                for variant in &decl.variants {
+                    for payload in &variant.payload {
+                        stack.push((DepthNode::Type(payload), 1));
+                    }
+                }
+            }
+            Item::Alias(decl) => stack.push((DepthNode::Type(&decl.ty), 1)),
+            Item::Global(decl) => {
+                if let Some(ty) = &decl.ty {
+                    stack.push((DepthNode::Type(ty), 1));
+                }
+                stack.push((DepthNode::Expr(&decl.value), 1));
+            }
+        }
+    }
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_AST_DEPTH {
+            return Some(node.span());
+        }
+        let child = depth + 1;
+        match node {
+            DepthNode::Expr(expr) => match &expr.kind {
+                ExprKind::Interp(parts) => {
+                    for part in parts {
+                        if let StrPart::Expr(inner) = part {
+                            stack.push((DepthNode::Expr(inner), child));
+                        }
+                    }
+                }
+                ExprKind::List(items) => {
+                    for item in items {
+                        stack.push((DepthNode::Expr(item), child));
+                    }
+                }
+                ExprKind::MapLit(entries) => {
+                    for (key, value) in entries {
+                        stack.push((DepthNode::Expr(key), child));
+                        stack.push((DepthNode::Expr(value), child));
+                    }
+                }
+                ExprKind::Field(base, ..) => stack.push((DepthNode::Expr(base), child)),
+                ExprKind::Index(base, index) => {
+                    stack.push((DepthNode::Expr(base), child));
+                    stack.push((DepthNode::Expr(index), child));
+                }
+                ExprKind::Call(callee, args) => {
+                    stack.push((DepthNode::Expr(callee), child));
+                    for arg in args {
+                        stack.push((DepthNode::Expr(&arg.value), child));
+                    }
+                }
+                ExprKind::Unary(_, operand) => stack.push((DepthNode::Expr(operand), child)),
+                ExprKind::Binary(_, lhs, rhs) => {
+                    stack.push((DepthNode::Expr(lhs), child));
+                    stack.push((DepthNode::Expr(rhs), child));
+                }
+                ExprKind::If(cond, then_block, else_block) => {
+                    stack.push((DepthNode::Expr(cond), child));
+                    stack.push((DepthNode::Block(then_block), child));
+                    if let Some(block) = else_block {
+                        stack.push((DepthNode::Block(block), child));
+                    }
+                }
+                ExprKind::Match(scrutinee, arms) => {
+                    stack.push((DepthNode::Expr(scrutinee), child));
+                    for arm in arms {
+                        stack.push((DepthNode::Pattern(&arm.pattern), child));
+                        if let Some(guard) = &arm.guard {
+                            stack.push((DepthNode::Expr(guard), child));
+                        }
+                        stack.push((DepthNode::Expr(&arm.body), child));
+                    }
+                }
+                ExprKind::Block(block) => stack.push((DepthNode::Block(block), child)),
+                ExprKind::Try(inner) => stack.push((DepthNode::Expr(inner), child)),
+                _ => {}
+            },
+            DepthNode::Block(block) => {
+                for stmt in &block.stmts {
+                    stack.push((DepthNode::Stmt(stmt), child));
+                }
+                if let Some(tail) = &block.tail {
+                    stack.push((DepthNode::Expr(tail), child));
+                }
+            }
+            DepthNode::Stmt(stmt) => match stmt {
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(ty) = ty {
+                        stack.push((DepthNode::Type(ty), child));
+                    }
+                    stack.push((DepthNode::Expr(value), child));
+                }
+                Stmt::Assign { target, value, .. } => {
+                    stack.push((DepthNode::Expr(target), child));
+                    stack.push((DepthNode::Expr(value), child));
+                }
+                Stmt::Expr(expr) => stack.push((DepthNode::Expr(expr), child)),
+                Stmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        stack.push((DepthNode::Expr(value), child));
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.push((DepthNode::Expr(cond), child));
+                    stack.push((DepthNode::Block(body), child));
+                }
+                Stmt::For { iter, body, .. } => {
+                    stack.push((DepthNode::Expr(iter), child));
+                    stack.push((DepthNode::Block(body), child));
+                }
+                Stmt::Break(_) | Stmt::Continue(_) => {}
+            },
+            DepthNode::Type(ty) => match ty {
+                TypeExpr::Named { args, .. } => {
+                    for arg in args {
+                        stack.push((DepthNode::Type(arg), child));
+                    }
+                }
+                TypeExpr::Record { fields, .. } => {
+                    for field in fields {
+                        stack.push((DepthNode::Type(&field.ty), child));
+                    }
+                }
+            },
+            DepthNode::Pattern(pattern) => {
+                if let Pattern::Variant { args, .. } = pattern {
+                    for arg in args {
+                        stack.push((DepthNode::Pattern(arg), child));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
