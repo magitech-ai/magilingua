@@ -2086,6 +2086,20 @@ fn dotted_path_fn_value_rejections() {
         assert!(!out.contains("E0301"), "{tag}: {out}");
         assert!(!out.contains("unused binding"), "{tag}: {out}");
     }
+
+    // A local shadowing a builtin name reads as a value in
+    // chain position: method-call wording (Pair parity), and
+    // the binding counts as used.
+    let (_dir, output) = run_src(
+        "chain-shadow-call",
+        "type Inner = { f: Int }\ntype Outer = { r: Inner }\nfn main() {\n let len = Outer(r: Inner(f: 1))\n print(str(len.r.f()))\n}\n",
+        &[],
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0304"), "{out}");
+    assert!(out.contains("method call `len.r.f`"), "{out}");
+    assert!(!out.contains("unused binding"), "{out}");
 }
 
 #[test]

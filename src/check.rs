@@ -2118,14 +2118,27 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Dotted calls whose root is a known value (chain) or a
-        // known function/builtin are the same documented
-        // rejection as the single-segment shapes, not unknowns.
+        // Dotted calls: a chain rooted at a known value is a
+        // method call (checked first, so locals shadowing a
+        // builtin/fn name read as values here — matching the
+        // Pair branch above); fn/builtin roots are the same
+        // documented not-first-class rejection as values.
         let root: &str = match classify_path(path) {
             PathClass::Pair(namespace, _) => namespace,
             PathClass::Chain(segments) => &segments[0],
             PathClass::Single(_) => unreachable!("handled above"),
         };
+        if matches!(classify_path(path), PathClass::Chain(_))
+            && (self.lookup_var(root).is_some() || self.globals.contains_key(root))
+        {
+            self.error_help(
+                E0304,
+                format!("method call `{}` is not supported", path.join(".")),
+                span,
+                "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
+            );
+            return Type::Never;
+        }
         if self.functions.contains_key(root) {
             self.error_help(
                 E0304,
@@ -2141,17 +2154,6 @@ impl<'a> Checker<'a> {
                 format!("builtin `{root}` is not a first-class value"),
                 span,
                 "Call it directly, or pass its result as an argument.",
-            );
-            return Type::Never;
-        }
-        if matches!(classify_path(path), PathClass::Chain(_))
-            && (self.lookup_var(root).is_some() || self.globals.contains_key(root))
-        {
-            self.error_help(
-                E0304,
-                format!("method call `{}` is not supported", path.join(".")),
-                span,
-                "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
             );
             return Type::Never;
         }
