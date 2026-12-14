@@ -1,0 +1,162 @@
+//! Checked, resolved types and the semantic interface that agents consume.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::span::Span;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Nil,
+    List(Box<Type>),
+    Map(Box<Type>, Box<Type>),
+    Option(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    Record(BTreeMap<String, Type>),
+    Enum(String),
+    /// The type of expressions that never produce a value (`return`, `panic`).
+    /// `Never` is assignable to every type, which keeps control-flow code
+    /// predictable without requiring the checker to prove termination.
+    Never,
+}
+
+impl Type {
+    pub fn render(&self) -> String {
+        match self {
+            Type::Int => "Int".into(),
+            Type::Float => "Float".into(),
+            Type::Bool => "Bool".into(),
+            Type::Str => "Str".into(),
+            Type::Nil => "Nil".into(),
+            Type::List(t) => format!("List<{}>", t.render()),
+            Type::Map(k, v) => format!("Map<{}, {}>", k.render(), v.render()),
+            Type::Option(t) => format!("Option<{}>", t.render()),
+            Type::Result(t, e) => format!("Result<{}, {}>", t.render(), e.render()),
+            Type::Record(fields) => {
+                let inner = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.render()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{ {inner} }}")
+            }
+            Type::Enum(name) => name.clone(),
+            Type::Never => "Never".into(),
+        }
+    }
+
+    pub fn is_map_key(&self) -> bool {
+        matches!(self, Type::Int | Type::Bool | Type::Str)
+    }
+}
+
+pub fn compatible(actual: &Type, expected: &Type) -> bool {
+    if actual == expected || matches!(actual, Type::Never) {
+        return true;
+    }
+    match (actual, expected) {
+        (Type::List(a), Type::List(b)) => compatible(a, b),
+        (Type::Map(ak, av), Type::Map(bk, bv)) => compatible(ak, bk) && compatible(av, bv),
+        (Type::Option(a), Type::Option(b)) => compatible(a, b),
+        (Type::Result(ok_a, err_a), Type::Result(ok_b, err_b)) => {
+            compatible(ok_a, ok_b) && compatible(err_a, err_b)
+        }
+        (Type::Record(a), Type::Record(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| compatible(v, other)))
+        }
+        _ => false,
+    }
+}
+
+/// Least upper bound used for `if` branches, list literals and match arms.
+pub fn join(a: &Type, b: &Type) -> Option<Type> {
+    if a == b {
+        return Some(a.clone());
+    }
+    if matches!(a, Type::Never) {
+        return Some(b.clone());
+    }
+    if matches!(b, Type::Never) {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (Type::List(a), Type::List(b)) => join(a, b).map(|t| Type::List(Box::new(t))),
+        (Type::Map(ak, av), Type::Map(bk, bv)) => {
+            let k = join(ak, bk)?;
+            let v = join(av, bv)?;
+            Some(Type::Map(Box::new(k), Box::new(v)))
+        }
+        (Type::Option(a), Type::Option(b)) => join(a, b).map(|t| Type::Option(Box::new(t))),
+        (Type::Result(oa, ea), Type::Result(ob, eb)) => {
+            let ok = join(oa, ob)?;
+            let err = join(ea, eb)?;
+            Some(Type::Result(Box::new(ok), Box::new(err)))
+        }
+        (Type::Record(a), Type::Record(b)) if a.len() == b.len() => {
+            let mut fields = BTreeMap::new();
+            for (key, value) in a {
+                let other = b.get(key)?;
+                fields.insert(key.clone(), join(value, other)?);
+            }
+            Some(Type::Record(fields))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    pub variants: Vec<(String, Vec<Type>, Span)>,
+    pub span: Span,
+}
+
+impl EnumInfo {
+    pub fn variant(&self, name: &str) -> Option<&(String, Vec<Type>, Span)> {
+        self.variants.iter().find(|(n, _, _)| n == name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<(String, Type, Span)>,
+    pub ret: Type,
+    pub declared_effects: Option<BTreeSet<String>>,
+    pub effect_spans: Vec<Span>,
+    pub requires_spans: Vec<Span>,
+    pub ensures_spans: Vec<Span>,
+    pub span: Span,
+    pub name_span: Span,
+    pub doc: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TestInfo {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub enums: BTreeMap<String, EnumInfo>,
+    pub aliases: BTreeMap<String, Type>,
+    pub functions: BTreeMap<String, FnSig>,
+    pub globals: BTreeMap<String, Type>,
+    pub tests: Vec<TestInfo>,
+    pub docs: BTreeMap<String, String>,
+    pub effects: BTreeMap<String, BTreeSet<String>>,
+    pub startup_effects: BTreeSet<String>,
+    pub main_effects: BTreeSet<String>,
+}
+
+pub const KNOWN_EFFECTS: &[&str] = &["fs", "io", "rand", "time"];
+
+pub fn effect_is_known(name: &str) -> bool {
+    KNOWN_EFFECTS.contains(&name)
+}

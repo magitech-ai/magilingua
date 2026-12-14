@@ -1,0 +1,2505 @@
+//! Static semantics: types, mutability, effect inference, contracts, and
+//! exhaustiveness. The checker is deliberately conservative: when it cannot
+//! prove a property, it asks the programmer (or agent) to make it explicit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ast::*;
+use crate::diag::Diagnostic;
+use crate::span::Span;
+use crate::types::*;
+
+pub struct CheckOutput {
+    pub checked: Checked,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl CheckOutput {
+    pub fn ok(&self) -> bool {
+        !self.diagnostics.iter().any(|d| d.is_error())
+    }
+}
+
+pub fn check(program: &Program) -> CheckOutput {
+    let mut checker = Checker::new(program);
+    checker.run();
+    CheckOutput {
+        checked: checker.finish(),
+        diagnostics: checker.diagnostics,
+    }
+}
+
+const BUILTINS: &[&str] = &[
+    "print",
+    "str",
+    "type_of",
+    "len",
+    "push",
+    "pop",
+    "get",
+    "set",
+    "keys",
+    "has",
+    "join",
+    "split",
+    "trim",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "chars",
+    "parse_int",
+    "parse_float",
+    "abs",
+    "min",
+    "max",
+    "range",
+    "assert",
+    "assert_eq",
+    "panic",
+    "float",
+    "int",
+    "clock_ms",
+    "rand_int",
+    "read_file",
+    "write_file",
+];
+
+const RESERVED_TYPES: &[&str] = &[
+    "Int", "Float", "Bool", "Str", "Nil", "List", "Map", "Option", "Result",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    Function,
+    Global,
+    Test,
+    None,
+}
+
+struct VarInfo {
+    ty: Type,
+    mutable: bool,
+    span: Span,
+    used: bool,
+    warn_unused: bool,
+}
+
+struct Scope {
+    vars: BTreeMap<String, VarInfo>,
+    warn_unused: bool,
+}
+
+impl Scope {
+    fn new(warn_unused: bool) -> Self {
+        Scope {
+            vars: BTreeMap::new(),
+            warn_unused,
+        }
+    }
+}
+
+struct Checker<'a> {
+    program: &'a Program,
+    diagnostics: Vec<Diagnostic>,
+    enums: BTreeMap<String, EnumInfo>,
+    aliases: BTreeMap<String, Type>,
+    enum_decls: BTreeMap<String, &'a EnumDecl>,
+    alias_decls: BTreeMap<String, &'a AliasDecl>,
+    functions: BTreeMap<String, FnSig>,
+    globals: BTreeMap<String, Type>,
+    tests: Vec<TestInfo>,
+    docs: BTreeMap<String, String>,
+    scopes: Vec<Scope>,
+    current_ret: Option<Type>,
+    loop_depth: usize,
+    current_fn: Option<String>,
+    context: Context,
+    in_contract: bool,
+    direct_effects: BTreeMap<String, BTreeSet<String>>,
+    call_edges: BTreeMap<String, BTreeSet<String>>,
+    startup_effects: BTreeSet<String>,
+    startup_calls: BTreeSet<String>,
+    contract_calls: Vec<(String, Span, String)>,
+    resolving_aliases: BTreeSet<String>,
+    resolved_aliases: BTreeMap<String, Type>,
+    effects: BTreeMap<String, BTreeSet<String>>,
+    main_effects: BTreeSet<String>,
+}
+
+impl<'a> Checker<'a> {
+    fn new(program: &'a Program) -> Self {
+        Checker {
+            program,
+            diagnostics: Vec::new(),
+            enums: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            enum_decls: BTreeMap::new(),
+            alias_decls: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            tests: Vec::new(),
+            docs: BTreeMap::new(),
+            scopes: Vec::new(),
+            current_ret: None,
+            loop_depth: 0,
+            current_fn: None,
+            context: Context::None,
+            in_contract: false,
+            direct_effects: BTreeMap::new(),
+            call_edges: BTreeMap::new(),
+            startup_effects: BTreeSet::new(),
+            startup_calls: BTreeSet::new(),
+            contract_calls: Vec::new(),
+            resolving_aliases: BTreeSet::new(),
+            resolved_aliases: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            main_effects: BTreeSet::new(),
+        }
+    }
+
+    fn finish(&self) -> Checked {
+        Checked {
+            enums: self.enums.clone(),
+            aliases: self.aliases.clone(),
+            functions: self.functions.clone(),
+            globals: self.globals.clone(),
+            tests: self.tests.clone(),
+            docs: self.docs.clone(),
+            effects: self.effects.clone(),
+            startup_effects: self.startup_effects.clone(),
+            main_effects: self.main_effects.clone(),
+        }
+    }
+
+    fn error(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message, span));
+    }
+
+    fn error_help(
+        &mut self,
+        code: &str,
+        message: impl Into<String>,
+        span: Span,
+        help: impl Into<String>,
+    ) {
+        self.diagnostics
+            .push(Diagnostic::error(code, message, span).help(help.into()));
+    }
+
+    fn warning(&mut self, code: &str, message: impl Into<String>, span: Span) {
+        self.diagnostics
+            .push(Diagnostic::warning(code, message, span));
+    }
+
+    fn run(&mut self) {
+        self.collect_names();
+        self.collect_docs();
+        self.resolve_declarations();
+        self.collect_functions();
+        self.collect_globals();
+        self.collect_tests();
+        self.check_functions();
+        self.check_tests();
+        self.validate_main();
+        self.compute_effects();
+        self.check_contract_purity();
+        self.check_declared_effects();
+    }
+
+    // ---------------------------------------------------------------- collect
+
+    fn collect_names(&mut self) {
+        let program = self.program;
+        let mut type_names: BTreeMap<String, Span> = BTreeMap::new();
+        let mut value_names: BTreeMap<String, Span> = BTreeMap::new();
+        let mut test_names: BTreeMap<String, Span> = BTreeMap::new();
+
+        for item in &program.items {
+            match item {
+                Item::Enum(e) => {
+                    if RESERVED_TYPES.contains(&e.name.as_str()) {
+                        self.error(
+                            "E0204",
+                            format!("type name `{}` is reserved by the language", e.name),
+                            e.name_span,
+                        );
+                    } else if let Some(prev) = type_names.get(&e.name) {
+                        self.error_help(
+                            "E0204",
+                            format!("type `{}` is declared more than once", e.name),
+                            e.name_span,
+                            format!("The previous declaration is at byte {}.", prev.start),
+                        );
+                    } else {
+                        type_names.insert(e.name.clone(), e.name_span);
+                        self.enum_decls.insert(e.name.clone(), e);
+                    }
+                }
+                Item::Alias(a) => {
+                    if RESERVED_TYPES.contains(&a.name.as_str()) {
+                        self.error(
+                            "E0204",
+                            format!("type name `{}` is reserved by the language", a.name),
+                            a.name_span,
+                        );
+                    } else if let Some(prev) = type_names.get(&a.name) {
+                        self.error_help(
+                            "E0204",
+                            format!("type `{}` is declared more than once", a.name),
+                            a.name_span,
+                            format!("The previous declaration is at byte {}.", prev.start),
+                        );
+                    } else {
+                        type_names.insert(a.name.clone(), a.name_span);
+                        self.alias_decls.insert(a.name.clone(), a);
+                    }
+                }
+                Item::Fn(f) => {
+                    if BUILTINS.contains(&f.name.as_str()) {
+                        self.error(
+                            "E0204",
+                            format!("`{}` is a reserved built-in function", f.name),
+                            f.name_span,
+                        );
+                    } else if let Some(prev) = value_names.get(&f.name) {
+                        self.error_help(
+                            "E0204",
+                            format!("name `{}` is declared more than once", f.name),
+                            f.name_span,
+                            format!("The previous declaration is at byte {}.", prev.start),
+                        );
+                    } else {
+                        value_names.insert(f.name.clone(), f.name_span);
+                    }
+                }
+                Item::Global(g) => {
+                    if BUILTINS.contains(&g.name.as_str()) {
+                        self.error(
+                            "E0204",
+                            format!("`{}` is a reserved built-in function", g.name),
+                            g.name_span,
+                        );
+                    } else if let Some(prev) = value_names.get(&g.name) {
+                        self.error_help(
+                            "E0204",
+                            format!("name `{}` is declared more than once", g.name),
+                            g.name_span,
+                            format!("The previous declaration is at byte {}.", prev.start),
+                        );
+                    } else {
+                        value_names.insert(g.name.clone(), g.name_span);
+                    }
+                }
+                Item::Test(t) => {
+                    if let Some(prev) = test_names.get(&t.name) {
+                        self.error_help(
+                            "E0204",
+                            format!("test `{}` is declared more than once", t.name),
+                            t.name_span,
+                            format!("The previous declaration is at byte {}.", prev.start),
+                        );
+                    } else {
+                        test_names.insert(t.name.clone(), t.name_span);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_docs(&mut self) {
+        let program = self.program;
+        let mut prev_end = 0usize;
+        for item in &program.items {
+            let mut text = String::new();
+            for comment in &program.comments {
+                if comment.doc
+                    && comment.span.start >= prev_end
+                    && comment.span.end <= item.span().start
+                {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(comment.text.trim());
+                }
+            }
+            if !text.is_empty() {
+                self.docs.insert(item.name().to_string(), text);
+            }
+            prev_end = item.span().end;
+        }
+    }
+
+    fn resolve_declarations(&mut self) {
+        let enum_names: Vec<String> = self.enum_decls.keys().cloned().collect();
+        for name in enum_names {
+            let decl = self.enum_decls[&name].clone();
+            let mut variants = Vec::new();
+            let mut seen: BTreeMap<String, Span> = BTreeMap::new();
+            for variant in &decl.variants {
+                if let Some(prev) = seen.get(&variant.name) {
+                    self.error_help(
+                        "E0204",
+                        format!(
+                            "variant `{}.{}` is declared more than once",
+                            name, variant.name
+                        ),
+                        variant.name_span,
+                        format!("The previous declaration is at byte {}.", prev.start),
+                    );
+                } else {
+                    seen.insert(variant.name.clone(), variant.name_span);
+                }
+                let payload = variant
+                    .payload
+                    .iter()
+                    .map(|ty| self.resolve_type(ty))
+                    .collect();
+                variants.push((variant.name.clone(), payload, variant.span));
+            }
+            self.enums.insert(
+                name.clone(),
+                EnumInfo {
+                    name,
+                    variants,
+                    span: decl.span,
+                },
+            );
+        }
+
+        let alias_names: Vec<String> = self.alias_decls.keys().cloned().collect();
+        for name in alias_names {
+            let span = self.alias_decls[&name].name_span;
+            let ty = self.resolve_alias(&name, span);
+            self.aliases.insert(name, ty);
+        }
+    }
+
+    fn resolve_alias(&mut self, name: &str, span: Span) -> Type {
+        if let Some(ty) = self.resolved_aliases.get(name) {
+            return ty.clone();
+        }
+        if self.resolving_aliases.contains(name) {
+            self.error("E0309", format!("type alias `{name}` is recursive"), span);
+            return Type::Never;
+        }
+        let Some(decl) = self.alias_decls.get(name).copied() else {
+            return Type::Never;
+        };
+        let ty_expr = decl.ty.clone();
+        self.resolving_aliases.insert(name.to_string());
+        let ty = self.resolve_type(&ty_expr);
+        self.resolving_aliases.remove(name);
+        self.resolved_aliases.insert(name.to_string(), ty.clone());
+        ty
+    }
+
+    fn resolve_type(&mut self, te: &TypeExpr) -> Type {
+        match te {
+            TypeExpr::Named { name, args, span } => {
+                let builtin = match name.as_str() {
+                    "Int" | "Float" | "Bool" | "Str" | "Nil" => Some((
+                        match name.as_str() {
+                            "Int" => Type::Int,
+                            "Float" => Type::Float,
+                            "Bool" => Type::Bool,
+                            "Str" => Type::Str,
+                            _ => Type::Nil,
+                        },
+                        0,
+                    )),
+                    "List" | "Option" => Some((Type::Never, 1)),
+                    "Map" | "Result" => Some((Type::Never, 2)),
+                    _ => None,
+                };
+                if let Some((base, arity)) = builtin {
+                    if args.len() != arity {
+                        self.error(
+                            "E0309",
+                            format!(
+                                "type `{name}` expects {arity} type argument(s), found {}",
+                                args.len()
+                            ),
+                            *span,
+                        );
+                        return base;
+                    }
+                    let resolved: Vec<Type> = args.iter().map(|a| self.resolve_type(a)).collect();
+                    return match name.as_str() {
+                        "Int" => Type::Int,
+                        "Float" => Type::Float,
+                        "Bool" => Type::Bool,
+                        "Str" => Type::Str,
+                        "Nil" => Type::Nil,
+                        "List" => Type::List(Box::new(resolved[0].clone())),
+                        "Option" => Type::Option(Box::new(resolved[0].clone())),
+                        "Map" => {
+                            Type::Map(Box::new(resolved[0].clone()), Box::new(resolved[1].clone()))
+                        }
+                        _ => Type::Result(
+                            Box::new(resolved[0].clone()),
+                            Box::new(resolved[1].clone()),
+                        ),
+                    };
+                }
+                if self.alias_decls.contains_key(name) {
+                    if !args.is_empty() {
+                        self.error(
+                            "E0309",
+                            format!("type alias `{name}` does not take type arguments"),
+                            *span,
+                        );
+                    }
+                    return self.resolve_alias(name, *span);
+                }
+                if self.enum_decls.contains_key(name) {
+                    if !args.is_empty() {
+                        self.error(
+                            "E0309",
+                            format!("enum `{name}` does not take type arguments"),
+                            *span,
+                        );
+                    }
+                    return Type::Enum(name.clone());
+                }
+                self.error("E0309", format!("unknown type `{name}`"), *span);
+                Type::Never
+            }
+            TypeExpr::Record { fields, .. } => {
+                let mut out = BTreeMap::new();
+                for field in fields {
+                    if out.contains_key(&field.name) {
+                        self.error(
+                            "E0204",
+                            format!("record field `{}` is declared more than once", field.name),
+                            field.name_span,
+                        );
+                    }
+                    let ty = self.resolve_type(&field.ty);
+                    out.insert(field.name.clone(), ty);
+                }
+                Type::Record(out)
+            }
+        }
+    }
+
+    fn collect_functions(&mut self) {
+        let program = self.program;
+        for item in &program.items {
+            let Item::Fn(decl) = item else {
+                continue;
+            };
+            let mut params = Vec::new();
+            let mut seen = BTreeSet::new();
+            for param in &decl.params {
+                if !seen.insert(param.name.clone()) {
+                    self.error(
+                        "E0204",
+                        format!("parameter `{}` is declared more than once", param.name),
+                        param.name_span,
+                    );
+                }
+                let ty = self.resolve_type(&param.ty);
+                params.push((param.name.clone(), ty, param.name_span));
+            }
+            let ret = decl
+                .ret
+                .as_ref()
+                .map(|t| self.resolve_type(t))
+                .unwrap_or(Type::Nil);
+
+            let mut declared_effects = None;
+            if let Some(effects) = &decl.effects {
+                let mut set = BTreeSet::new();
+                for (i, name) in effects.iter().enumerate() {
+                    if !effect_is_known(name) {
+                        let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
+                        self.error_help(
+                            "E0404",
+                            format!("unknown effect `{name}`"),
+                            span,
+                            format!("Known effects: {}.", KNOWN_EFFECTS.join(", ")),
+                        );
+                    } else if !set.insert(name.clone()) {
+                        let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
+                        self.error(
+                            "E0204",
+                            format!("effect `{name}` is listed more than once"),
+                            span,
+                        );
+                    }
+                }
+                declared_effects = Some(set);
+            }
+
+            let sig = FnSig {
+                name: decl.name.clone(),
+                params,
+                ret,
+                declared_effects,
+                effect_spans: decl.effect_spans.clone(),
+                requires_spans: decl.requires.iter().map(|e| e.span).collect(),
+                ensures_spans: decl.ensures.iter().map(|e| e.span).collect(),
+                span: decl.span,
+                name_span: decl.name_span,
+                doc: self.docs.get(&decl.name).cloned(),
+            };
+            self.functions.insert(decl.name.clone(), sig);
+        }
+    }
+
+    fn collect_globals(&mut self) {
+        let program = self.program;
+        for item in &program.items {
+            let Item::Global(decl) = item else {
+                continue;
+            };
+            self.context = Context::Global;
+            self.current_fn = None;
+            let annotated = decl.ty.as_ref().map(|t| self.resolve_type(t));
+            let actual = match &annotated {
+                Some(expected) => {
+                    self.check_expr_against(&decl.value, expected);
+                    expected.clone()
+                }
+                None => {
+                    let ty = self.infer_expr(&decl.value);
+                    if needs_annotation(&ty) {
+                        self.error_help(
+                            "E0311",
+                            "cannot infer the element type of this constant",
+                            decl.value.span,
+                            "Add a type annotation, for example `let xs: List<Int> = []`.",
+                        );
+                    }
+                    ty
+                }
+            };
+            self.globals.insert(decl.name.clone(), actual);
+            self.context = Context::None;
+        }
+    }
+
+    fn collect_tests(&mut self) {
+        let program = self.program;
+        for item in &program.items {
+            if let Item::Test(decl) = item {
+                self.tests.push(TestInfo {
+                    name: decl.name.clone(),
+                    span: decl.span,
+                });
+            }
+        }
+    }
+
+    fn check_functions(&mut self) {
+        let program = self.program;
+        for item in &program.items {
+            let Item::Fn(decl) = item else {
+                continue;
+            };
+            let Some(sig) = self.functions.get(&decl.name).cloned() else {
+                continue;
+            };
+            self.current_fn = Some(decl.name.clone());
+            self.context = Context::Function;
+            self.current_ret = Some(sig.ret.clone());
+            self.loop_depth = 0;
+
+            for (index, expr) in decl.requires.iter().enumerate() {
+                self.in_contract = true;
+                self.enter_scope(false);
+                for (name, ty, _) in &sig.params {
+                    self.bind(name, ty.clone(), false, sig.span, false);
+                }
+                self.check_expr_against(expr, &Type::Bool);
+                self.exit_scope();
+                self.in_contract = false;
+                let _ = index;
+            }
+            for (index, expr) in decl.ensures.iter().enumerate() {
+                self.in_contract = true;
+                self.enter_scope(false);
+                for (name, ty, _) in &sig.params {
+                    self.bind(name, ty.clone(), false, sig.span, false);
+                }
+                self.bind("result", sig.ret.clone(), false, sig.span, false);
+                self.check_expr_against(expr, &Type::Bool);
+                self.exit_scope();
+                self.in_contract = false;
+                let _ = index;
+            }
+
+            self.in_contract = false;
+            self.enter_scope(false);
+            for (name, ty, span) in &sig.params {
+                self.bind(name, ty.clone(), false, *span, false);
+            }
+            let body_ty = self.check_block(&decl.body);
+            if !compatible(&body_ty, &sig.ret) {
+                self.error_help(
+                    "E0308",
+                    format!(
+                        "function `{}` returns `{}` but its body produces `{}`",
+                        decl.name,
+                        sig.ret.render(),
+                        body_ty.render()
+                    ),
+                    decl.body.span,
+                    "Every path through the body must produce the declared return type.",
+                );
+            }
+            self.exit_scope();
+            self.current_fn = None;
+            self.current_ret = None;
+            self.context = Context::None;
+        }
+    }
+
+    fn check_tests(&mut self) {
+        let program = self.program;
+        for item in &program.items {
+            let Item::Test(decl) = item else {
+                continue;
+            };
+            self.context = Context::Test;
+            self.current_fn = None;
+            self.current_ret = None;
+            self.loop_depth = 0;
+            self.enter_scope(false);
+            self.check_block(&decl.body);
+            self.exit_scope();
+            self.context = Context::None;
+        }
+    }
+
+    fn validate_main(&mut self) {
+        if let Some(sig) = self.functions.get("main").cloned() {
+            if !sig.params.is_empty() {
+                self.error_help(
+                    "E0303",
+                    "`main` must not take parameters",
+                    sig.name_span,
+                    "Use `read_file` or constants for startup inputs.",
+                );
+            }
+            if sig.ret != Type::Nil {
+                self.error_help(
+                    "E0308",
+                    format!("`main` must return Nil, found `{}`", sig.ret.render()),
+                    sig.name_span,
+                    "Process exit codes are not part of Mica v0.1; a trap exits non-zero.",
+                );
+            }
+        }
+    }
+
+    fn compute_effects(&mut self) {
+        let mut effects = self.direct_effects.clone();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (caller, callees) in &self.call_edges {
+                let mut found = BTreeSet::new();
+                for callee in callees {
+                    if let Some(set) = effects.get(callee) {
+                        found.extend(set.iter().cloned());
+                    }
+                }
+                if found.is_empty() {
+                    continue;
+                }
+                let entry = effects.entry(caller.clone()).or_default();
+                let before = entry.len();
+                entry.extend(found);
+                if entry.len() != before {
+                    changed = true;
+                }
+            }
+        }
+
+        // Startup constants must not perform effects; report if one slipped
+        // through (the checker rejects direct effectful builtins there).
+        if let Some(main) = effects.get("main") {
+            self.startup_effects.extend(main.iter().cloned());
+        }
+        for callee in &self.startup_calls {
+            if let Some(set) = effects.get(callee) {
+                self.startup_effects.extend(set.iter().cloned());
+            }
+        }
+
+        let mut main_effects = BTreeSet::new();
+        if let Some(set) = effects.get("main") {
+            main_effects.extend(set.iter().cloned());
+        }
+        main_effects.extend(self.startup_effects.iter().cloned());
+
+        self.effects = effects;
+        self.main_effects = main_effects;
+    }
+
+    fn check_contract_purity(&mut self) {
+        let effects = self.effects.clone();
+        for (caller, span, callee) in self.contract_calls.clone() {
+            if effects.get(&callee).is_some_and(|s| !s.is_empty()) {
+                self.error_help(
+                    "E0402",
+                    format!(
+                        "contract of `{caller}` calls `{callee}`, which performs effects: {}",
+                        effects[&callee].iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    span,
+                    "Contracts must be pure predicates so they can be checked before and after any call.",
+                );
+            }
+        }
+    }
+
+    fn check_declared_effects(&mut self) {
+        let effects = self.effects.clone();
+        let names: Vec<String> = self.functions.keys().cloned().collect();
+        for name in names {
+            let sig = self.functions[&name].clone();
+            let Some(declared) = &sig.declared_effects else {
+                continue;
+            };
+            let inferred = effects.get(&name).cloned().unwrap_or_default();
+            let missing: Vec<String> = inferred
+                .iter()
+                .filter(|e| !declared.contains(*e))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                self.error_help(
+                    "E0403",
+                    format!(
+                        "`{}` declares effects({}) but also performs: {}",
+                        name,
+                        declared.iter().cloned().collect::<Vec<_>>().join(", "),
+                        missing.join(", ")
+                    ),
+                    sig.name_span,
+                    "Either declare the missing effects or remove the effectful calls.",
+                );
+            }
+            for effect in declared.iter() {
+                if !inferred.contains(effect) {
+                    self.warning(
+                        "W0401",
+                        format!("declared effect `{effect}` is never used by `{name}`"),
+                        sig.name_span,
+                    );
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- scoping
+
+    fn enter_scope(&mut self, warn_unused: bool) {
+        self.scopes.push(Scope::new(warn_unused));
+    }
+
+    fn exit_scope(&mut self) {
+        let Some(scope) = self.scopes.pop() else {
+            return;
+        };
+        if scope.warn_unused {
+            for (name, var) in scope.vars {
+                if !var.used && var.warn_unused && !name.starts_with('_') {
+                    self.warning("W0001", format!("unused binding `{name}`"), var.span);
+                }
+            }
+        }
+    }
+
+    fn bind(&mut self, name: &str, ty: Type, mutable: bool, span: Span, warn_unused: bool) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        if scope.vars.contains_key(name) {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E0204",
+                    format!("binding `{name}` is declared more than once in this scope"),
+                    span,
+                )
+                .help("Rename the binding or wrap it in an inner block."),
+            );
+            return;
+        }
+        scope.vars.insert(
+            name.to_string(),
+            VarInfo {
+                ty,
+                mutable,
+                span,
+                used: false,
+                warn_unused,
+            },
+        );
+    }
+
+    fn lookup_var(&mut self, name: &str) -> Option<(Type, bool)> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(var) = scope.vars.get_mut(name) {
+                var.used = true;
+                return Some((var.ty.clone(), var.mutable));
+            }
+        }
+        None
+    }
+
+    fn var_mutable(&mut self, name: &str) -> Option<bool> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(var) = scope.vars.get_mut(name) {
+                var.used = true;
+                return Some(var.mutable);
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------- statements
+
+    fn check_block(&mut self, block: &Block) -> Type {
+        self.enter_scope(true);
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        let ty = if let Some(tail) = &block.tail {
+            self.infer_expr(tail)
+        } else if block.stmts.last().is_some_and(stmt_diverges) {
+            Type::Never
+        } else {
+            Type::Nil
+        };
+        self.exit_scope();
+        ty
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                name,
+                name_span,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                let actual = if let Some(te) = ty {
+                    let expected = self.resolve_type(te);
+                    self.check_expr_against(value, &expected);
+                    expected
+                } else {
+                    let actual = self.infer_expr(value);
+                    if needs_annotation(&actual) {
+                        self.error_help(
+                            "E0311",
+                            "cannot infer the element type of this binding",
+                            value.span,
+                            format!(
+                                "Add a type annotation, for example `let {name}: List<Int> = []`."
+                            ),
+                        );
+                    }
+                    actual
+                };
+                self.bind(name, actual, *mutable, *name_span, true);
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let (target_ty, mutable) = self.infer_place(target);
+                self.check_expr_against(value, &target_ty);
+                if !mutable {
+                    self.error_help(
+                        "E0307",
+                        "cannot assign to an immutable place",
+                        *span,
+                        "Declare the binding with `let mut` before reassigning it.",
+                    );
+                }
+            }
+            Stmt::Expr(expr) => {
+                self.infer_expr(expr);
+            }
+            Stmt::Return { value, span } => {
+                let Some(ret) = self.current_ret.clone() else {
+                    self.error_help(
+                        "E0308",
+                        "`return` is only valid inside a function",
+                        *span,
+                        "Test blocks end with their last expression; use `assert` for checks.",
+                    );
+                    return;
+                };
+                match value {
+                    Some(expr) => self.check_expr_against(expr, &ret),
+                    None => {
+                        if ret != Type::Nil {
+                            self.error(
+                                "E0308",
+                                format!(
+                                    "this function must return `{}`, but `return` has no value",
+                                    ret.render()
+                                ),
+                                *span,
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.check_expr_against(cond, &Type::Bool);
+                self.loop_depth += 1;
+                self.check_block(body);
+                self.loop_depth -= 1;
+            }
+            Stmt::For {
+                name,
+                name_span,
+                iter,
+                body,
+                ..
+            } => {
+                let iter_ty = self.infer_expr(iter);
+                let element = match iter_ty {
+                    Type::List(inner) => *inner,
+                    Type::Never => Type::Never,
+                    other => {
+                        self.error_help(
+                            "E0302",
+                            format!("`for` iterates over List, found `{}`", other.render()),
+                            iter.span,
+                            "Use `range(a, b)` for integer loops, or iterate over a List.",
+                        );
+                        Type::Never
+                    }
+                };
+                self.enter_scope(true);
+                self.bind(name, element, false, *name_span, true);
+                self.loop_depth += 1;
+                self.check_block(body);
+                self.loop_depth -= 1;
+                self.exit_scope();
+            }
+            Stmt::Break(span) | Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.error("E0313", "`break`/`continue` outside a loop", *span);
+                }
+            }
+        }
+    }
+
+    fn infer_place(&mut self, expr: &Expr) -> (Type, bool) {
+        match &expr.kind {
+            ExprKind::Path(path) if path.len() == 1 => {
+                if let Some((ty, mutable)) = self.lookup_var(&path[0]) {
+                    (ty, mutable)
+                } else if let Some(ty) = self.globals.get(&path[0]).cloned() {
+                    (ty, false)
+                } else {
+                    self.error("E0301", format!("unknown name `{}`", path[0]), expr.span);
+                    (Type::Never, false)
+                }
+            }
+            ExprKind::Index(base, index) => {
+                let base_ty = self.infer_expr(base);
+                match base_ty {
+                    Type::List(inner) => {
+                        self.check_expr_against(index, &Type::Int);
+                        let mutable = self.is_mutable_place(base);
+                        (*inner, mutable)
+                    }
+                    Type::Map(key, value) => {
+                        self.check_expr_against(index, &key);
+                        let mutable = self.is_mutable_place(base);
+                        (*value, mutable)
+                    }
+                    Type::Never => (Type::Never, false),
+                    other => {
+                        self.error(
+                            "E0302",
+                            format!("cannot index a value of type `{}`", other.render()),
+                            base.span,
+                        );
+                        (Type::Never, false)
+                    }
+                }
+            }
+            ExprKind::Field(base, field, field_span) => {
+                let base_ty = self.infer_expr(base);
+                let ty = self.field_type(&base_ty, field, *field_span);
+                (ty, false)
+            }
+            _ => {
+                self.error_help(
+                    "E0205",
+                    "this expression is not an assignment target",
+                    expr.span,
+                    "Assign to a variable, a list element, or a map entry.",
+                );
+                (Type::Never, false)
+            }
+        }
+    }
+
+    fn is_mutable_place(&mut self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Path(path) if path.len() == 1 => {
+                self.var_mutable(&path[0]).unwrap_or_default()
+            }
+            ExprKind::Index(base, _) => self.is_mutable_place(base),
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn check_expr_against(&mut self, expr: &Expr, expected: &Type) {
+        let actual = self.infer_expr(expr);
+        if !compatible(&actual, expected) {
+            self.type_mismatch(expected, &actual, expr.span);
+        }
+    }
+
+    fn type_mismatch(&mut self, expected: &Type, actual: &Type, span: Span) {
+        self.error_help(
+            "E0302",
+            format!(
+                "type mismatch: expected `{}`, found `{}`",
+                expected.render(),
+                actual.render()
+            ),
+            span,
+            "Mica performs no implicit numeric conversions; use `float(x)` or `int(x)` explicitly.",
+        );
+    }
+
+    fn infer_expr(&mut self, expr: &Expr) -> Type {
+        match &expr.kind {
+            ExprKind::Int(_) => Type::Int,
+            ExprKind::Float(_) => Type::Float,
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Str(_) => Type::Str,
+            ExprKind::Nil => Type::Nil,
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let StrPart::Expr(e) = part {
+                        self.infer_expr(e);
+                    }
+                }
+                Type::Str
+            }
+            ExprKind::Path(path) => self.resolve_path_value(path, expr.span),
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    return Type::List(Box::new(Type::Never));
+                }
+                let mut element = self.infer_expr(&items[0]);
+                for item in &items[1..] {
+                    let next = self.infer_expr(item);
+                    match join(&element, &next) {
+                        Some(joined) => element = joined,
+                        None => {
+                            self.type_mismatch(&element, &next, item.span);
+                            element = Type::Never;
+                        }
+                    }
+                }
+                Type::List(Box::new(element))
+            }
+            ExprKind::MapLit(entries) => {
+                if entries.is_empty() {
+                    return Type::Map(Box::new(Type::Never), Box::new(Type::Never));
+                }
+                let mut key_ty = self.infer_expr(&entries[0].0);
+                let mut val_ty = self.infer_expr(&entries[0].1);
+                if !key_ty.is_map_key() && key_ty != Type::Never {
+                    self.error_help(
+                        "E0312",
+                        format!("map key type `{}` is not allowed", key_ty.render()),
+                        entries[0].0.span,
+                        "Map keys must be Int, Bool, or Str.",
+                    );
+                }
+                for (key, value) in &entries[1..] {
+                    let next_key = self.infer_expr(key);
+                    let next_val = self.infer_expr(value);
+                    match join(&key_ty, &next_key) {
+                        Some(joined) => key_ty = joined,
+                        None => {
+                            self.type_mismatch(&key_ty, &next_key, key.span);
+                            key_ty = Type::Never;
+                        }
+                    }
+                    match join(&val_ty, &next_val) {
+                        Some(joined) => val_ty = joined,
+                        None => {
+                            self.type_mismatch(&val_ty, &next_val, value.span);
+                            val_ty = Type::Never;
+                        }
+                    }
+                }
+                Type::Map(Box::new(key_ty), Box::new(val_ty))
+            }
+            ExprKind::Field(base, field, field_span) => {
+                let base_ty = self.infer_expr(base);
+                self.field_type(&base_ty, field, *field_span)
+            }
+            ExprKind::Index(base, index) => {
+                let base_ty = self.infer_expr(base);
+                match base_ty {
+                    Type::List(inner) => {
+                        self.check_expr_against(index, &Type::Int);
+                        *inner
+                    }
+                    Type::Map(key, value) => {
+                        self.check_expr_against(index, &key);
+                        *value
+                    }
+                    Type::Never => Type::Never,
+                    other => {
+                        self.error(
+                            "E0302",
+                            format!("cannot index a value of type `{}`", other.render()),
+                            base.span,
+                        );
+                        Type::Never
+                    }
+                }
+            }
+            ExprKind::Call(callee, args) => self.infer_call(callee, args, expr.span),
+            ExprKind::Unary(op, operand) => {
+                let ty = self.infer_expr(operand);
+                match (op, &ty) {
+                    (UnOp::Not, Type::Bool) => Type::Bool,
+                    (UnOp::Neg, Type::Int) => Type::Int,
+                    (UnOp::Neg, Type::Float) => Type::Float,
+                    (_, Type::Never) => Type::Never,
+                    _ => {
+                        self.error(
+                            "E0310",
+                            format!(
+                                "operator `{}` cannot be applied to `{}`",
+                                match op {
+                                    UnOp::Neg => "-",
+                                    UnOp::Not => "not",
+                                },
+                                ty.render()
+                            ),
+                            expr.span,
+                        );
+                        Type::Never
+                    }
+                }
+            }
+            ExprKind::Binary(op, lhs, rhs) => self.infer_binary(*op, lhs, rhs, expr.span),
+            ExprKind::If(cond, then_block, else_block) => {
+                self.check_expr_against(cond, &Type::Bool);
+                let then_ty = self.check_block(then_block);
+                let else_ty = match else_block {
+                    Some(block) => self.check_block(block),
+                    None => Type::Nil,
+                };
+                match join(&then_ty, &else_ty) {
+                    Some(ty) => ty,
+                    None => {
+                        self.error_help(
+                            "E0302",
+                            format!(
+                                "`if` branches have incompatible types: `{}` and `{}`",
+                                then_ty.render(),
+                                else_ty.render()
+                            ),
+                            expr.span,
+                            "Make both branches produce the same type, or discard both values.",
+                        );
+                        Type::Never
+                    }
+                }
+            }
+            ExprKind::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, expr.span),
+            ExprKind::Block(block) => self.check_block(block),
+            ExprKind::Try(inner) => {
+                let inner_ty = self.infer_expr(inner);
+                let Some(ret) = self.current_ret.clone() else {
+                    self.error("E0314", "`?` is only valid inside a function", expr.span);
+                    return Type::Never;
+                };
+                match (&inner_ty, &ret) {
+                    (Type::Result(ok, err), Type::Result(ret_ok, ret_err)) => {
+                        if !compatible(err, ret_err) {
+                            self.error(
+                                "E0314",
+                                format!(
+                                    "`?` propagates `{}` but the function returns `{}`",
+                                    err.render(),
+                                    ret_err.render()
+                                ),
+                                expr.span,
+                            );
+                        }
+                        let _ = ret_ok;
+                        (**ok).clone()
+                    }
+                    (Type::Option(inner), Type::Option(_)) => (**inner).clone(),
+                    (Type::Never, _) => Type::Never,
+                    _ => {
+                        self.error_help(
+                            "E0314",
+                            format!(
+                                "`?` requires the function to return Result or Option, but this function returns `{}`",
+                                ret.render()
+                            ),
+                            expr.span,
+                            "Make the function return `Result<T, E>` / `Option<T>` or match the value explicitly.",
+                        );
+                        Type::Never
+                    }
+                }
+            }
+        }
+    }
+
+    fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Type {
+        let left = self.infer_expr(lhs);
+        let right = self.infer_expr(rhs);
+        if left == Type::Never || right == Type::Never {
+            return Type::Never;
+        }
+        match op {
+            BinOp::And | BinOp::Or => {
+                if left != Type::Bool {
+                    self.error(
+                        "E0310",
+                        format!("`{}` requires Bool operands", op.symbol()),
+                        lhs.span,
+                    );
+                }
+                if right != Type::Bool {
+                    self.error(
+                        "E0310",
+                        format!("`{}` requires Bool operands", op.symbol()),
+                        rhs.span,
+                    );
+                }
+                Type::Bool
+            }
+            BinOp::Eq | BinOp::Ne => {
+                if join(&left, &right).is_none()
+                    && !compatible(&left, &right)
+                    && !compatible(&right, &left)
+                {
+                    self.error(
+                        "E0310",
+                        format!(
+                            "cannot compare `{}` with `{}`",
+                            left.render(),
+                            right.render()
+                        ),
+                        span,
+                    );
+                }
+                Type::Bool
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let ok = left == right && matches!(left, Type::Int | Type::Float | Type::Str);
+                if !ok {
+                    self.error(
+                        "E0310",
+                        format!(
+                            "`{}` cannot compare `{}` with `{}`",
+                            op.symbol(),
+                            left.render(),
+                            right.render()
+                        ),
+                        span,
+                    );
+                }
+                Type::Bool
+            }
+            BinOp::Add => match (&left, &right) {
+                (Type::Int, Type::Int) => Type::Int,
+                (Type::Float, Type::Float) => Type::Float,
+                (Type::Str, Type::Str) => Type::Str,
+                (Type::List(a), Type::List(b)) if compatible(a, b) => {
+                    Type::List(Box::new((**a).clone()))
+                }
+                _ => {
+                    self.error(
+                        "E0310",
+                        format!(
+                            "`+` cannot combine `{}` and `{}`",
+                            left.render(),
+                            right.render()
+                        ),
+                        span,
+                    );
+                    Type::Never
+                }
+            },
+            BinOp::Sub | BinOp::Mul | BinOp::Div => match (&left, &right) {
+                (Type::Int, Type::Int) => Type::Int,
+                (Type::Float, Type::Float) => Type::Float,
+                _ => {
+                    self.error(
+                        "E0310",
+                        format!(
+                            "`{}` cannot combine `{}` and `{}`",
+                            op.symbol(),
+                            left.render(),
+                            right.render()
+                        ),
+                        span,
+                    );
+                    Type::Never
+                }
+            },
+            BinOp::Rem => match (&left, &right) {
+                (Type::Int, Type::Int) => Type::Int,
+                _ => {
+                    self.error_help(
+                        "E0310",
+                        format!(
+                            "`%` is integer-only, found `{}` and `{}`",
+                            left.render(),
+                            right.render()
+                        ),
+                        span,
+                        "Use `a - (a / b) * b` for float remainders.",
+                    );
+                    Type::Never
+                }
+            },
+        }
+    }
+
+    fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Type {
+        let scrutinee_ty = self.infer_expr(scrutinee);
+        if arms.is_empty() {
+            self.error("E0306", "`match` has no arms", span);
+            return Type::Never;
+        }
+        let mut result: Option<Type> = None;
+        for arm in arms {
+            self.enter_scope(true);
+            self.check_pattern(&arm.pattern, &scrutinee_ty);
+            if let Some(guard) = &arm.guard {
+                self.check_expr_against(guard, &Type::Bool);
+            }
+            let body_ty = self.infer_expr(&arm.body);
+            self.exit_scope();
+            result = Some(match result {
+                None => body_ty,
+                Some(previous) => match join(&previous, &body_ty) {
+                    Some(joined) => joined,
+                    None => {
+                        self.error(
+                            "E0302",
+                            format!(
+                                "match arms produce incompatible types: `{}` and `{}`",
+                                previous.render(),
+                                body_ty.render()
+                            ),
+                            arm.body.span,
+                        );
+                        Type::Never
+                    }
+                },
+            });
+        }
+        self.check_exhaustive(&scrutinee_ty, arms, span);
+        result.unwrap_or(Type::Never)
+    }
+
+    fn check_pattern(&mut self, pattern: &Pattern, expected: &Type) {
+        match pattern {
+            Pattern::Wild(_) => {}
+            Pattern::Bind(name, span) => {
+                self.bind(name, expected.clone(), false, *span, false);
+            }
+            Pattern::Int(_, span) => self.pattern_type(expected, &Type::Int, *span, "integer"),
+            Pattern::Float(_, span) => self.pattern_type(expected, &Type::Float, *span, "float"),
+            Pattern::Str(_, span) => self.pattern_type(expected, &Type::Str, *span, "string"),
+            Pattern::Bool(_, span) => self.pattern_type(expected, &Type::Bool, *span, "Bool"),
+            Pattern::Nil(span) => self.pattern_type(expected, &Type::Nil, *span, "Nil"),
+            Pattern::Variant { path, args, span } => {
+                let payload = self.variant_pattern_payload(path, expected, *span);
+                if payload.len() != args.len() {
+                    self.error(
+                        "E0303",
+                        format!(
+                            "pattern `{}` expects {} argument(s), found {}",
+                            path.join("."),
+                            payload.len(),
+                            args.len()
+                        ),
+                        *span,
+                    );
+                    return;
+                }
+                for (arg, ty) in args.iter().zip(payload.iter()) {
+                    self.check_pattern(arg, ty);
+                }
+            }
+        }
+    }
+
+    fn pattern_type(&mut self, expected: &Type, actual: &Type, span: Span, what: &str) {
+        if expected == actual || matches!(expected, Type::Never) {
+            return;
+        }
+        self.error(
+            "E0302",
+            format!(
+                "{what} pattern cannot match a value of type `{}`",
+                expected.render()
+            ),
+            span,
+        );
+    }
+
+    fn variant_pattern_payload(
+        &mut self,
+        path: &[String],
+        expected: &Type,
+        span: Span,
+    ) -> Vec<Type> {
+        let last = path.last().map(String::as_str).unwrap_or("");
+        match expected {
+            Type::Option(inner) => match last {
+                "Some" if path.len() <= 2 => vec![(**inner).clone()],
+                "None" if path.len() <= 2 => Vec::new(),
+                _ => {
+                    self.error(
+                        "E0302",
+                        format!("pattern `{}` cannot match `Option`", path.join(".")),
+                        span,
+                    );
+                    Vec::new()
+                }
+            },
+            Type::Result(ok, err) => match last {
+                "Ok" if path.len() <= 2 => vec![(**ok).clone()],
+                "Err" if path.len() <= 2 => vec![(**err).clone()],
+                _ => {
+                    self.error(
+                        "E0302",
+                        format!("pattern `{}` cannot match `Result`", path.join(".")),
+                        span,
+                    );
+                    Vec::new()
+                }
+            },
+            Type::Enum(name) => {
+                if path.len() == 1 {
+                    self.error_help(
+                        "E0301",
+                        format!(
+                            "enum variant `{}` must be qualified as `{}.{}`",
+                            last, name, last
+                        ),
+                        span,
+                        "Qualified variants keep pattern matching unambiguous across enums.",
+                    );
+                    return Vec::new();
+                }
+                if path.len() != 2 || path[0] != *name {
+                    self.error(
+                        "E0302",
+                        format!(
+                            "pattern `{}` cannot match `{}`",
+                            path.join("."),
+                            expected.render()
+                        ),
+                        span,
+                    );
+                    return Vec::new();
+                }
+                match self.enums.get(name).and_then(|e| e.variant(last)) {
+                    Some((_, payload, _)) => payload.clone(),
+                    None => {
+                        self.error(
+                            "E0305",
+                            format!("enum `{name}` has no variant `{last}`"),
+                            span,
+                        );
+                        Vec::new()
+                    }
+                }
+            }
+            Type::Never => Vec::new(),
+            other => {
+                self.error(
+                    "E0302",
+                    format!(
+                        "pattern `{}` cannot match a value of type `{}`",
+                        path.join("."),
+                        other.render()
+                    ),
+                    span,
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn check_exhaustive(&mut self, scrutinee: &Type, arms: &[MatchArm], span: Span) {
+        if matches!(scrutinee, Type::Never) {
+            return;
+        }
+        #[derive(Default)]
+        struct Cover {
+            wildcard: bool,
+            bools: [bool; 2],
+            variants: BTreeSet<String>,
+            some: bool,
+            none: bool,
+            ok: bool,
+            err: bool,
+            nil: bool,
+        }
+        let mut cover = Cover::default();
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            match &arm.pattern {
+                Pattern::Wild(_) | Pattern::Bind(_, _) => cover.wildcard = true,
+                Pattern::Bool(value, _) => cover.bools[usize::from(*value)] = true,
+                Pattern::Nil(_) => cover.nil = true,
+                Pattern::Variant { path, .. } => {
+                    let last = path.last().map(String::as_str).unwrap_or("");
+                    match scrutinee {
+                        Type::Enum(name) if path.len() == 2 && path[0] == *name => {
+                            cover.variants.insert(last.to_string());
+                        }
+                        Type::Option(_) if last == "Some" => cover.some = true,
+                        Type::Option(_) if last == "None" => cover.none = true,
+                        Type::Result(_, _) if last == "Ok" => cover.ok = true,
+                        Type::Result(_, _) if last == "Err" => cover.err = true,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if cover.wildcard {
+            return;
+        }
+        let missing: Vec<String> = match scrutinee {
+            Type::Bool => {
+                let mut missing = Vec::new();
+                if !cover.bools[0] {
+                    missing.push("false".into());
+                }
+                if !cover.bools[1] {
+                    missing.push("true".into());
+                }
+                missing
+            }
+            Type::Option(_) => {
+                let mut missing = Vec::new();
+                if !cover.some {
+                    missing.push("Some(_)".into());
+                }
+                if !cover.none {
+                    missing.push("None".into());
+                }
+                missing
+            }
+            Type::Result(_, _) => {
+                let mut missing = Vec::new();
+                if !cover.ok {
+                    missing.push("Ok(_)".into());
+                }
+                if !cover.err {
+                    missing.push("Err(_)".into());
+                }
+                missing
+            }
+            Type::Enum(name) => {
+                let mut missing = Vec::new();
+                if let Some(info) = self.enums.get(name) {
+                    for (variant, _, _) in &info.variants {
+                        if !cover.variants.contains(variant) {
+                            missing.push(format!("{name}.{variant}"));
+                        }
+                    }
+                }
+                missing
+            }
+            Type::Nil => {
+                if cover.nil {
+                    Vec::new()
+                } else {
+                    vec!["nil".into()]
+                }
+            }
+            Type::Int
+            | Type::Float
+            | Type::Str
+            | Type::List(_)
+            | Type::Map(_, _)
+            | Type::Record(_) => {
+                // Literal patterns cannot exhaust these; require `_`.
+                vec!["_".into()]
+            }
+            Type::Never => Vec::new(),
+        };
+        if !missing.is_empty() {
+            let list = missing.join(", ");
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E0306",
+                    format!("non-exhaustive match; missing {list}"),
+                    span,
+                )
+                .help("Add the missing pattern(s) or a final `_ => ...` arm."),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------ names
+
+    fn resolve_path_value(&mut self, path: &[String], span: Span) -> Type {
+        if path.is_empty() {
+            return Type::Never;
+        }
+        if path.len() == 1 {
+            let name = &path[0];
+            if let Some((ty, _)) = self.lookup_var(name) {
+                return ty;
+            }
+            if let Some(ty) = self.globals.get(name).cloned() {
+                return ty;
+            }
+            if self.functions.contains_key(name) {
+                self.error_help(
+                    "E0304",
+                    format!("function `{name}` is not a first-class value"),
+                    span,
+                    "Call it directly, or pass its result as an argument.",
+                );
+                return Type::Never;
+            }
+            match name.as_str() {
+                "None" => return Type::Option(Box::new(Type::Never)),
+                "Some" | "Ok" | "Err" => {
+                    self.error(
+                        "E0303",
+                        format!("constructor `{name}` requires an argument"),
+                        span,
+                    );
+                    return Type::Never;
+                }
+                _ => {}
+            }
+            if let Some(info) = self.enums.values().find(|e| e.variant(name).is_some()) {
+                self.error_help(
+                    "E0301",
+                    format!(
+                        "enum variant `{name}` must be qualified as `{}.{}`",
+                        info.name, name
+                    ),
+                    span,
+                    "Qualified variants avoid ambiguity when two enums share a variant name.",
+                );
+                return Type::Never;
+            }
+            self.error("E0301", format!("unknown name `{name}`"), span);
+            return Type::Never;
+        }
+
+        // First segment may be a value with fields, an enum namespace, or a
+        // built-in Option/Result namespace.
+        if let Some((mut ty, _)) = self.lookup_var(&path[0]) {
+            for segment in &path[1..] {
+                ty = self.field_type(&ty, segment, span);
+            }
+            return ty;
+        }
+        if let Some(mut ty) = self.globals.get(&path[0]).cloned() {
+            for segment in &path[1..] {
+                ty = self.field_type(&ty, segment, span);
+            }
+            return ty;
+        }
+        match path[0].as_str() {
+            "Option" if path.len() == 2 => {
+                return match path[1].as_str() {
+                    "None" => Type::Option(Box::new(Type::Never)),
+                    "Some" => {
+                        self.error(
+                            "E0303",
+                            "constructor `Option.Some` requires an argument",
+                            span,
+                        );
+                        Type::Never
+                    }
+                    _ => {
+                        self.error(
+                            "E0305",
+                            format!("Option has no constructor `{}`", path[1]),
+                            span,
+                        );
+                        Type::Never
+                    }
+                };
+            }
+            "Result" if path.len() == 2 => {
+                self.error(
+                    "E0303",
+                    format!("constructor `Result.{}` requires an argument", path[1]),
+                    span,
+                );
+                return Type::Never;
+            }
+            _ => {}
+        }
+        if let Some(info) = self.enums.get(&path[0]) {
+            if path.len() != 2 {
+                self.error(
+                    "E0305",
+                    format!("`{}` has no nested variant path", path[0]),
+                    span,
+                );
+                return Type::Never;
+            }
+            let variant = &path[1];
+            match info.variant(variant) {
+                Some((_, payload, _)) if payload.is_empty() => Type::Enum(info.name.clone()),
+                Some((_, payload, _)) => {
+                    self.error(
+                        "E0303",
+                        format!(
+                            "constructor `{}.{}` requires {} argument(s)",
+                            info.name,
+                            variant,
+                            payload.len()
+                        ),
+                        span,
+                    );
+                    Type::Never
+                }
+                None => {
+                    self.error(
+                        "E0305",
+                        format!("enum `{}` has no variant `{variant}`", info.name),
+                        span,
+                    );
+                    Type::Never
+                }
+            }
+        } else {
+            self.error("E0301", format!("unknown name `{}`", path[0]), span);
+            Type::Never
+        }
+    }
+
+    fn field_type(&mut self, base: &Type, field: &str, span: Span) -> Type {
+        match base {
+            Type::Record(fields) => match fields.get(field) {
+                Some(ty) => ty.clone(),
+                None => {
+                    self.error("E0305", format!("record has no field `{field}`"), span);
+                    Type::Never
+                }
+            },
+            Type::Never => Type::Never,
+            other => {
+                self.error(
+                    "E0305",
+                    format!("type `{}` has no field `{field}`", other.render()),
+                    span,
+                );
+                Type::Never
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ calls
+
+    fn infer_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
+        let ExprKind::Path(path) = &callee.kind else {
+            self.error_help(
+                "E0304",
+                "this expression is not callable",
+                callee.span,
+                "Mica v0.1 has no function values or methods; call a top-level function.",
+            );
+            return Type::Never;
+        };
+
+        if path.len() == 1 {
+            let name = &path[0];
+            if BUILTINS.contains(&name.as_str()) {
+                return self.check_builtin(name, args, span);
+            }
+            if let Some(sig) = self.functions.get(name).cloned() {
+                if self.context == Context::Global {
+                    self.error_help(
+                        "E0315",
+                        format!("global constant calls function `{name}`"),
+                        span,
+                        "Global constants are evaluated before functions; use only literals, constructors, and pure built-ins.",
+                    );
+                    return Type::Never;
+                }
+                return self.check_user_call(&sig, args, span);
+            }
+            if let Some(ty) = self.aliases.get(name).cloned() {
+                if let Type::Record(fields) = ty {
+                    return self.check_record_constructor(name, &fields, args, span);
+                }
+                self.error(
+                    "E0304",
+                    format!("type alias `{name}` is not a constructor"),
+                    span,
+                );
+                return Type::Never;
+            }
+            match name.as_str() {
+                "Some" => {
+                    self.require_positional(args, "Some", span);
+                    let inner = self.single_arg_type(args, "Some", span);
+                    return Type::Option(Box::new(inner));
+                }
+                "Ok" => {
+                    self.require_positional(args, "Ok", span);
+                    let inner = self.single_arg_type(args, "Ok", span);
+                    return Type::Result(Box::new(inner), Box::new(Type::Never));
+                }
+                "Err" => {
+                    self.require_positional(args, "Err", span);
+                    let inner = self.single_arg_type(args, "Err", span);
+                    return Type::Result(Box::new(Type::Never), Box::new(inner));
+                }
+                _ => {}
+            }
+            if self.enums.contains_key(name) {
+                self.error_help(
+                    "E0303",
+                    format!("enum constructor `{name}` must be qualified"),
+                    span,
+                    format!("Write `{name}.Variant(...)`."),
+                );
+                return Type::Never;
+            }
+            self.error("E0301", format!("unknown function `{name}`"), span);
+            return Type::Never;
+        }
+
+        if path.len() == 2 {
+            if let Some(info) = self.enums.get(&path[0]).cloned() {
+                let variant = &path[1];
+                let Some((_, payload, _)) = info.variant(variant) else {
+                    self.error(
+                        "E0305",
+                        format!("enum `{}` has no variant `{variant}`", info.name),
+                        span,
+                    );
+                    return Type::Never;
+                };
+                if args.len() != payload.len() {
+                    self.error(
+                        "E0303",
+                        format!(
+                            "constructor `{}.{}` expects {} argument(s), found {}",
+                            info.name,
+                            variant,
+                            payload.len(),
+                            args.len()
+                        ),
+                        span,
+                    );
+                    return Type::Enum(info.name.clone());
+                }
+                for (arg, expected) in args.iter().zip(payload.iter()) {
+                    self.reject_named(arg, "enum constructors");
+                    self.check_expr_against(&arg.value, expected);
+                }
+                return Type::Enum(info.name.clone());
+            }
+            match (path[0].as_str(), path[1].as_str()) {
+                ("Option", "None") => {
+                    if !args.is_empty() {
+                        self.error("E0303", "`Option.None` takes no arguments", span);
+                    }
+                    return Type::Option(Box::new(Type::Never));
+                }
+                ("Option", "Some") => {
+                    self.require_positional(args, "Option.Some", span);
+                    let inner = self.single_arg_type(args, "Option.Some", span);
+                    return Type::Option(Box::new(inner));
+                }
+                ("Result", "Ok") => {
+                    self.require_positional(args, "Result.Ok", span);
+                    let inner = self.single_arg_type(args, "Result.Ok", span);
+                    return Type::Result(Box::new(inner), Box::new(Type::Never));
+                }
+                ("Result", "Err") => {
+                    self.require_positional(args, "Result.Err", span);
+                    let inner = self.single_arg_type(args, "Result.Err", span);
+                    return Type::Result(Box::new(Type::Never), Box::new(inner));
+                }
+                _ => {}
+            }
+            if self.lookup_var(&path[0]).is_some() || self.globals.contains_key(&path[0]) {
+                self.error_help(
+                    "E0304",
+                    format!("method call `{}.{}` is not supported", path[0], path[1]),
+                    span,
+                    "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
+                );
+                return Type::Never;
+            }
+        }
+
+        self.error(
+            "E0301",
+            format!("unknown function `{}`", path.join(".")),
+            span,
+        );
+        Type::Never
+    }
+
+    fn check_user_call(&mut self, sig: &FnSig, args: &[Arg], span: Span) -> Type {
+        if args.len() != sig.params.len() {
+            self.error(
+                "E0303",
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    sig.name,
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return sig.ret.clone();
+        }
+        for (arg, (_, expected, _)) in args.iter().zip(sig.params.iter()) {
+            self.reject_named(arg, "functions");
+            self.check_expr_against(&arg.value, expected);
+        }
+        if self.in_contract {
+            if let Some(current) = &self.current_fn {
+                self.contract_calls
+                    .push((current.clone(), span, sig.name.clone()));
+            }
+        } else if let Some(current) = &self.current_fn {
+            self.call_edges
+                .entry(current.clone())
+                .or_default()
+                .insert(sig.name.clone());
+        } else if self.context == Context::Global {
+            self.startup_calls.insert(sig.name.clone());
+        }
+        sig.ret.clone()
+    }
+
+    fn check_record_constructor(
+        &mut self,
+        name: &str,
+        fields: &BTreeMap<String, Type>,
+        args: &[Arg],
+        span: Span,
+    ) -> Type {
+        let mut seen = BTreeSet::new();
+        for arg in args {
+            let Some(field_name) = &arg.name else {
+                self.error_help(
+                    "E0303",
+                    format!("constructor `{name}` requires named arguments"),
+                    arg.value.span,
+                    format!("Write `{name}(field: value, ...)`."),
+                );
+                continue;
+            };
+            if !seen.insert(field_name.clone()) {
+                self.error(
+                    "E0204",
+                    format!("field `{field_name}` is initialized more than once"),
+                    arg.name_span.unwrap_or(arg.value.span),
+                );
+                continue;
+            }
+            match fields.get(field_name) {
+                Some(expected) => self.check_expr_against(&arg.value, expected),
+                None => {
+                    self.error(
+                        "E0305",
+                        format!("record `{name}` has no field `{field_name}`"),
+                        arg.name_span.unwrap_or(arg.value.span),
+                    );
+                }
+            }
+        }
+        for field in fields.keys() {
+            if !seen.contains(field) {
+                self.error_help(
+                    "E0303",
+                    format!("missing field `{field}` in `{name}` constructor"),
+                    span,
+                    "Record constructors must initialize every field exactly once.",
+                );
+            }
+        }
+        Type::Record(fields.clone())
+    }
+
+    fn reject_named(&mut self, arg: &Arg, what: &str) {
+        if let Some(name) = &arg.name {
+            self.error(
+                "E0303",
+                format!("{what} use positional arguments, not `{name}:`"),
+                arg.name_span.unwrap_or(arg.value.span),
+            );
+        }
+    }
+
+    fn require_positional(&mut self, args: &[Arg], what: &str, span: Span) {
+        if !args.is_empty() && args.iter().any(|a| a.name.is_some()) {
+            self.error(
+                "E0303",
+                format!("`{what}` uses a positional argument"),
+                span,
+            );
+        }
+    }
+
+    fn single_arg_type(&mut self, args: &[Arg], what: &str, span: Span) -> Type {
+        if args.len() != 1 {
+            self.error(
+                "E0303",
+                format!("`{what}` expects exactly 1 argument, found {}", args.len()),
+                span,
+            );
+            return Type::Never;
+        }
+        self.infer_expr(&args[0].value)
+    }
+
+    fn check_builtin(&mut self, name: &str, args: &[Arg], span: Span) -> Type {
+        let effect = builtin_effect(name);
+        if let Some(effect) = effect {
+            if self.in_contract {
+                self.error(
+                    "E0402",
+                    format!("contracts cannot call effectful builtin `{name}`"),
+                    span,
+                );
+            } else if self.context == Context::Global {
+                self.error(
+                    "E0315",
+                    format!("global constant calls effectful builtin `{name}`"),
+                    span,
+                );
+            } else if let Some(current) = &self.current_fn {
+                self.direct_effects
+                    .entry(current.clone())
+                    .or_default()
+                    .insert(effect.to_string());
+            } else if self.context == Context::Test {
+                // Tests run under an explicit policy; no function effect to
+                // propagate, and the runtime still enforces the policy.
+            }
+        }
+
+        let arity = |checker: &mut Self, n: usize| -> bool {
+            if args.len() != n {
+                checker.error(
+                    "E0303",
+                    format!("`{name}` expects {n} argument(s), found {}", args.len()),
+                    span,
+                );
+                false
+            } else {
+                true
+            }
+        };
+
+        match name {
+            "print" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Nil
+            }
+            "str" | "type_of" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.infer_expr(&args[0].value);
+                }
+                Type::Str
+            }
+            "len" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    let ty = self.infer_expr(&args[0].value);
+                    if !matches!(ty, Type::Str | Type::List(_) | Type::Map(_, _)) {
+                        self.error(
+                            "E0302",
+                            format!("`len` expects Str, List, or Map, found `{}`", ty.render()),
+                            args[0].value.span,
+                        );
+                    }
+                }
+                Type::Int
+            }
+            "push" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let list_ty = self.infer_expr(&args[0].value);
+                    if let Type::List(inner) = list_ty {
+                        self.check_expr_against(&args[1].value, &inner);
+                    } else if list_ty != Type::Never {
+                        self.error(
+                            "E0302",
+                            format!("`push` expects a List, found `{}`", list_ty.render()),
+                            args[0].value.span,
+                        );
+                    }
+                    self.require_mutable_arg(&args[0].value, "push");
+                }
+                Type::Nil
+            }
+            "pop" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    let list_ty = self.infer_expr(&args[0].value);
+                    self.require_mutable_arg(&args[0].value, "pop");
+                    return match list_ty {
+                        Type::List(inner) => Type::Option(inner),
+                        Type::Never => Type::Option(Box::new(Type::Never)),
+                        other => {
+                            self.error(
+                                "E0302",
+                                format!("`pop` expects a List, found `{}`", other.render()),
+                                args[0].value.span,
+                            );
+                            Type::Option(Box::new(Type::Never))
+                        }
+                    };
+                }
+                Type::Option(Box::new(Type::Never))
+            }
+            "get" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let map_ty = self.infer_expr(&args[0].value);
+                    match map_ty {
+                        Type::Map(key, value) => {
+                            self.check_expr_against(&args[1].value, &key);
+                            return Type::Option(value);
+                        }
+                        Type::Never => return Type::Option(Box::new(Type::Never)),
+                        other => {
+                            self.error(
+                                "E0302",
+                                format!("`get` expects a Map, found `{}`", other.render()),
+                                args[0].value.span,
+                            );
+                        }
+                    }
+                }
+                Type::Option(Box::new(Type::Never))
+            }
+            "set" => {
+                if arity(self, 3) {
+                    for arg in args {
+                        self.reject_named(arg, "built-in functions");
+                    }
+                    let map_ty = self.infer_expr(&args[0].value);
+                    if let Type::Map(key, value) = map_ty {
+                        if !key.is_map_key() {
+                            self.error(
+                                "E0312",
+                                format!("map key type `{}` is not allowed", key.render()),
+                                span,
+                            );
+                        }
+                        self.check_expr_against(&args[1].value, &key);
+                        self.check_expr_against(&args[2].value, &value);
+                    } else if map_ty != Type::Never {
+                        self.error(
+                            "E0302",
+                            format!("`set` expects a Map, found `{}`", map_ty.render()),
+                            args[0].value.span,
+                        );
+                    }
+                    self.require_mutable_arg(&args[0].value, "set");
+                }
+                Type::Nil
+            }
+            "keys" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    let map_ty = self.infer_expr(&args[0].value);
+                    if let Type::Map(key, _) = map_ty {
+                        return Type::List(key);
+                    }
+                    if map_ty != Type::Never {
+                        self.error(
+                            "E0302",
+                            format!("`keys` expects a Map, found `{}`", map_ty.render()),
+                            args[0].value.span,
+                        );
+                    }
+                }
+                Type::List(Box::new(Type::Never))
+            }
+            "has" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let map_ty = self.infer_expr(&args[0].value);
+                    if let Type::Map(key, _) = map_ty {
+                        self.check_expr_against(&args[1].value, &key);
+                    } else if map_ty != Type::Never {
+                        self.error(
+                            "E0302",
+                            format!("`has` expects a Map, found `{}`", map_ty.render()),
+                            args[0].value.span,
+                        );
+                    }
+                }
+                Type::Bool
+            }
+            "join" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::List(Box::new(Type::Str)));
+                    self.check_expr_against(&args[1].value, &Type::Str);
+                }
+                Type::Str
+            }
+            "split" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                    self.check_expr_against(&args[1].value, &Type::Str);
+                }
+                Type::List(Box::new(Type::Str))
+            }
+            "trim" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Str
+            }
+            "contains" | "starts_with" | "ends_with" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                    self.check_expr_against(&args[1].value, &Type::Str);
+                }
+                Type::Bool
+            }
+            "chars" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::List(Box::new(Type::Str))
+            }
+            "parse_int" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Option(Box::new(Type::Int))
+            }
+            "parse_float" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Option(Box::new(Type::Float))
+            }
+            "abs" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    let ty = self.infer_expr(&args[0].value);
+                    return match ty {
+                        Type::Int => Type::Int,
+                        Type::Float => Type::Float,
+                        Type::Never => Type::Never,
+                        other => {
+                            self.error(
+                                "E0302",
+                                format!("`abs` expects Int or Float, found `{}`", other.render()),
+                                args[0].value.span,
+                            );
+                            Type::Never
+                        }
+                    };
+                }
+                Type::Int
+            }
+            "min" | "max" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let first = self.infer_expr(&args[0].value);
+                    self.check_expr_against(&args[1].value, &first);
+                    if !matches!(&first, Type::Int | Type::Float) {
+                        if first != Type::Never {
+                            self.error(
+                                "E0302",
+                                format!(
+                                    "`{name}` expects Int or Float, found `{}`",
+                                    first.render()
+                                ),
+                                args[0].value.span,
+                            );
+                        }
+                        return Type::Never;
+                    }
+                    return first;
+                }
+                Type::Int
+            }
+            "range" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Int);
+                    self.check_expr_against(&args[1].value, &Type::Int);
+                }
+                Type::List(Box::new(Type::Int))
+            }
+            "assert" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Bool);
+                }
+                Type::Nil
+            }
+            "assert_eq" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let first = self.infer_expr(&args[0].value);
+                    let second = self.infer_expr(&args[1].value);
+                    if join(&first, &second).is_none() {
+                        self.error(
+                            "E0302",
+                            format!(
+                                "`assert_eq` compares incompatible types `{}` and `{}`",
+                                first.render(),
+                                second.render()
+                            ),
+                            span,
+                        );
+                    }
+                }
+                Type::Nil
+            }
+            "panic" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Never
+            }
+            "float" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Int);
+                }
+                Type::Float
+            }
+            "int" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Float);
+                }
+                Type::Int
+            }
+            "clock_ms" => {
+                arity(self, 0);
+                Type::Int
+            }
+            "rand_int" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Int);
+                    self.check_expr_against(&args[1].value, &Type::Int);
+                }
+                Type::Int
+            }
+            "read_file" => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Result(Box::new(Type::Str), Box::new(Type::Str))
+            }
+            "write_file" => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                    self.check_expr_against(&args[1].value, &Type::Str);
+                }
+                Type::Result(Box::new(Type::Nil), Box::new(Type::Str))
+            }
+            _ => {
+                self.error("E0301", format!("unknown function `{name}`"), span);
+                Type::Never
+            }
+        }
+    }
+
+    fn require_mutable_arg(&mut self, expr: &Expr, builtin: &str) {
+        if !self.is_mutable_place(expr) {
+            self.error_help(
+                "E0307",
+                format!("`{builtin}` mutates its argument, which is not a mutable place"),
+                expr.span,
+                "Bind the collection with `let mut` and pass the variable itself.",
+            );
+        }
+    }
+}
+
+fn stmt_diverges(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_)
+    )
+}
+
+fn needs_annotation(ty: &Type) -> bool {
+    match ty {
+        Type::List(inner) => matches!(**inner, Type::Never),
+        Type::Option(inner) => matches!(**inner, Type::Never),
+        Type::Map(key, value) => matches!(**key, Type::Never) || matches!(**value, Type::Never),
+        _ => false,
+    }
+}
+
+fn builtin_effect(name: &str) -> Option<&'static str> {
+    match name {
+        "print" => Some("io"),
+        "clock_ms" => Some("time"),
+        "rand_int" => Some("rand"),
+        "read_file" | "write_file" => Some("fs"),
+        _ => None,
+    }
+}

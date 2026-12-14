@@ -1,0 +1,185 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-light.svg">
+    <img alt="Magitech" src="https://raw.githubusercontent.com/magitech-ai/.github/main/brand/collateral/readme-banner-light.svg" width="100%">
+  </picture>
+</p>
+
+# Mica
+
+A programming language designed from the ground up for AI agents: written by
+an agent, read by agents, and executed under a safety policy an agent must
+respect. Humans are welcome — the source is small enough to read in an
+afternoon — but every design decision optimizes for the reader that actually
+writes most code today: a model with tools.
+
+Mica aims for the speed and safety guarantees of Rust with the readability
+of Python, rebuilt around three ideas no human-first language needed:
+
+1. **Safety is semantics, not convention.** Checked arithmetic, no null, no
+   undefined behaviour, exhaustive `match`, immutable-by-default bindings.
+2. **Security is a capability policy.** Programs declare the effects they
+   perform (`effects(fs)`); the runtime denies anything the policy does not
+   grant and confines the filesystem to a root directory. Generated code
+   cannot silently acquire new powers.
+3. **The compiler talks to agents.** Every diagnostic is a stable code
+   (`E0401`) with an exact byte span and a fix suggestion, available as
+   JSON. `mica describe` emits the program's semantic interface — types,
+   effects, contracts, docs — plus a hash that changes iff the interface
+   changes. `mica explain E0401` explains any code without a network.
+
+<!-- annotation: example output below is produced by `mica run examples/hello.mica` -->
+
+```mica
+## Greets the world, the agent-native way.
+fn greet(name: Str) -> Str {
+    f"Hello, {name}!"
+}
+
+fn main() {
+    print(greet("world"))
+}
+```
+
+## Status
+
+`0.1.0` — a working interpreter with the full front end (lexer, parser,
+checker, formatter). Zero third-party dependencies: the toolchain that runs
+agent-generated code carries no supply chain of its own.
+
+## Install
+
+```sh
+git clone https://github.com/magitech-ai/mica.git
+cd mica
+cargo build --release
+./target/release/mica --version
+```
+
+Requires Rust 1.100+ (edition 2024) to build; running `.mica` programs needs
+nothing else.
+
+## Quickstart
+
+```sh
+mica run    examples/hello.mica
+mica run    examples/fizzbuzz.mica
+mica test   examples/contracts.mica
+mica run    examples/effects.mica --allow io,fs --fs-root examples
+mica check  examples/hello.mica --json
+mica describe examples/fizzbuzz.mica --json
+```
+
+## The agent protocol
+
+Commands: `run`, `check`, `test`, `describe`, `explain`, `fmt`.
+
+- `--json` makes every inspecting command emit exactly one JSON object on
+  stdout. Diagnostics travel in-band; program output travels in the
+  `output` field, so `print` can never corrupt the protocol.
+- Exit codes: `0` success, `1` diagnostics/trap/test failure,
+  `2` usage or I/O error.
+- `describe` is the contract an agent programs against: function
+  signatures, inferred effects, enum shapes, test names, and an
+  `interface_hash` (FNV-1a over the canonical interface JSON) that is
+  stable across comment/formatting edits and changes on any signature
+  change. Drift detection is a hash comparison.
+- `explain <CODE>` documents every diagnostic code, offline.
+
+## Safety & security model
+
+| Property | Where it is enforced |
+| --- | --- |
+| Integer overflow traps (never wraps) | Runtime, checked arithmetic (`E0601`) |
+| Division by zero traps | Runtime (`E0602`) |
+| No null; `Option` is explicit | Types + exhaustiveness (`E0306`) |
+| Effects must be granted by policy | Static inference + runtime gate (`E0401`) |
+| Declared `effects(...)` must cover reality | Checker (`E0403`, warning `W0401`) |
+| Filesystem confined to `--fs-root` | Runtime path resolution incl. symlinks (`E0703`) |
+| Contracts run on every call | `requires`/`ensures` (`E0501`/`E0502`), purity checked (`E0402`) |
+| Infinite loops/recursion bounded | Step budget + call depth (`E0701`/`E0702`) |
+| Deterministic `rand_int` per `--seed` | Runtime PRNG (xorshift64*) |
+| Mutation requires `let mut` | Checker (`E0307`) |
+
+Effects are exactly four: `io` (print), `fs` (read/write file), `time`
+(`clock_ms`), `rand` (`rand_int`). Defaults: `run` grants `io` only;
+`test` grants all four but with `--fs-root` defaulting to the test file's
+directory. See [docs/SECURITY.md](docs/SECURITY.md) for the threat model
+and residual risks.
+
+## Language tour
+
+```mica
+## Enums + exhaustive match, records via type alias, contracts, effects.
+type Account = { balance: Int }
+
+enum Shape { Circle(Float), Rect(Float, Float), Dot }
+
+fn transfer(from: Account, amount: Int) -> Account
+    requires(amount > 0)
+    ensures(result.balance == from.balance - amount)
+{
+    Account(balance: from.balance - amount)
+}
+```
+
+Types: `Int` (i64, checked), `Float` (f64), `Bool`, `Str`, `Nil`,
+`List<T>`, `Map<K, V>` (keys: `Int`/`Bool`/`Str`, deterministically
+ordered), `Option<T>`, `Result<T, E>`, records `{ x: Int }`, and enums.
+No implicit conversions (`float(x)`/`int(x)` are explicit), no tuples
+(use a record), no first-class functions in v0.1 (call top-level functions
+directly — agents navigate named definitions better than closures).
+
+Statements end at newlines (no semicolons, no ASI surprises). Blocks are
+expressions; `if` without `else` yields `Nil`. `?` propagates
+`Result`/`Option` like Rust. Map literals use brackets: `["a": 1]`, empty
+map `[:]`. String interpolation: `f"hi {name}"` with `{{`/`}}` escapes.
+
+Built-ins: `print`, `str`, `type_of`, `len`, `push`, `pop`, `get`, `set`,
+`keys`, `has`, `join`, `split`, `trim`, `contains`, `starts_with`,
+`ends_with`, `chars`, `parse_int`, `parse_float`, `abs`, `min`, `max`,
+`range`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
+`rand_int`, `read_file`, `write_file`.
+
+## Performance (honest numbers)
+
+Interpreter only, release build, measured 2026-12-13: fib(25) ≈ 0.09 s;
+1e6-iteration checked loop ≈ 0.51 s (including materializing the range).
+See [bench/README.md](bench/README.md). Native speed is a roadmap item,
+not a claim.
+
+## Relationship to Animas
+
+Mica is deliberately **not** built inside
+[animas](https://github.com/magitech-ai/animas). Animas is a Python async
+micro-kernel for composable host services; Mica is a standalone,
+zero-dependency, sandboxed language toolchain. Coupling the compiler to a
+Python runtime would compromise the security story (the trusted base must
+stay small and auditable) and the distribution story (one static binary).
+
+The honest seam is future work: Mica programs as capability-safe guest
+code that a host (potentially Animas-based) runs under policy, with host
+services exposed as *declared effects* rather than ambient imports. No
+such integration ships today, and none is implied by the API.
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md) — design decisions and trade-offs.
+- [docs/SECURITY.md](docs/SECURITY.md) — threat model and guarantees.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — what v0.2+ should prove next.
+- `mica explain <CODE>` — every diagnostic code, offline.
+
+## Development
+
+```sh
+scripts/gate.sh   # rustfmt, clippy -D warnings, cargo test, mica fmt smoke
+```
+
+The gate is the same one CI runs. `cargo test` drives the real binary
+end-to-end (27 integration tests), including counterfactual checks: e.g.
+the symlink-escape test fails if the sandbox check is disabled.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

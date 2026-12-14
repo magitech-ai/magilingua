@@ -1,0 +1,8 @@
+## Greets the world, the agent-native way: effects declared, types inferred.
+fn greet(name: Str) -> Str {
+    f"Hello, {name}!"
+}
+
+fn main() {
+    print(greet("world"))
+}

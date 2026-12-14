@@ -1,0 +1,265 @@
+//! Mica: an agent-native programming language.
+//!
+//! The library exposes the full pipeline — lexer, parser, checker,
+//! interpreter, and formatter — so hosts (including an AI agent harness)
+//! can check, run, describe, and format programs without shelling out.
+
+pub mod ast;
+pub mod check;
+pub mod diag;
+pub mod fmt;
+pub mod json;
+pub mod lexer;
+pub mod parser;
+pub mod runtime;
+pub mod span;
+pub mod token;
+pub mod types;
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use diag::Diagnostic;
+use span::Source;
+use types::Checked;
+
+/// Everything learned from loading one source file.
+pub struct Loaded {
+    pub source: Source,
+    pub program: Option<ast::Program>,
+    pub checked: Option<Checked>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Loaded {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(|d| d.is_error())
+    }
+
+    pub fn warnings(&self) -> Vec<&Diagnostic> {
+        self.diagnostics.iter().filter(|d| !d.is_error()).collect()
+    }
+}
+
+/// Lex, parse, and check `text` attributed to `name`. Never panics on bad
+/// input: every failure is a diagnostic with a stable code and span.
+pub fn load(name: &str, text: &str) -> Loaded {
+    let source = Source::new(name.to_string(), text.to_string());
+    let lexed = lexer::lex(&source.text);
+    let mut diagnostics = lexed.diagnostics;
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Loaded {
+            source,
+            program: None,
+            checked: None,
+            diagnostics,
+        };
+    }
+    let parsed = parser::parse(lexed.tokens, lexed.comments);
+    diagnostics.extend(parsed.diagnostics);
+    let Some(program) = parsed.program else {
+        return Loaded {
+            source,
+            program: None,
+            checked: None,
+            diagnostics,
+        };
+    };
+    let output = check::check(&program);
+    diagnostics.extend(output.diagnostics);
+    Loaded {
+        checked: Some(output.checked),
+        program: Some(program),
+        source,
+        diagnostics,
+    }
+}
+
+/// Render diagnostics in human form (used by the CLI default output).
+pub fn render_diagnostics(loaded: &Loaded) -> String {
+    let mut out = String::new();
+    for diag in &loaded.diagnostics {
+        out.push_str(&diag.render_human(Some(&loaded.source)));
+    }
+    out
+}
+
+/// The semantic interface of a checked program, as JSON. This is the
+/// contract an agent programs against: names, types, declared and inferred
+/// effects, tests, and a stable `interface_hash` that changes iff the
+/// interface changes (comment/whitespace edits do not affect it).
+pub fn describe_json(checked: &Checked) -> json::Json {
+    let mut functions = Vec::new();
+    for (name, sig) in &checked.functions {
+        let params: Vec<json::Json> = sig
+            .params
+            .iter()
+            .map(|(param_name, ty, _)| {
+                json::Json::obj(vec![
+                    ("name", json::Json::str(param_name.clone())),
+                    ("type", json::Json::str(ty.render())),
+                ])
+            })
+            .collect();
+        let declared: Vec<json::Json> = sig
+            .declared_effects
+            .as_ref()
+            .map(|set| set.iter().map(|e| json::Json::str(e.clone())).collect())
+            .unwrap_or_default();
+        let inferred: Vec<json::Json> = checked
+            .effects
+            .get(name)
+            .map(|set| set.iter().map(|e| json::Json::str(e.clone())).collect())
+            .unwrap_or_default();
+        functions.push(json::Json::obj(vec![
+            ("name", json::Json::str(name.clone())),
+            ("params", json::Json::arr(params)),
+            ("returns", json::Json::str(sig.ret.render())),
+            (
+                "declared_effects",
+                if sig.declared_effects.is_some() {
+                    json::Json::arr(declared)
+                } else {
+                    json::Json::Null
+                },
+            ),
+            ("effects", json::Json::arr(inferred)),
+            (
+                "doc",
+                sig.doc
+                    .clone()
+                    .map(json::Json::str)
+                    .unwrap_or(json::Json::Null),
+            ),
+            ("requires", json::Json::int(sig.requires_spans.len() as i64)),
+            ("ensures", json::Json::int(sig.ensures_spans.len() as i64)),
+        ]));
+    }
+
+    let mut enums = Vec::new();
+    for (name, info) in &checked.enums {
+        let variants: Vec<json::Json> = info
+            .variants
+            .iter()
+            .map(|(variant_name, payload, _)| {
+                json::Json::obj(vec![
+                    ("name", json::Json::str(variant_name.clone())),
+                    (
+                        "payload",
+                        json::Json::arr(
+                            payload
+                                .iter()
+                                .map(|t| json::Json::str(t.render()))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        enums.push(json::Json::obj(vec![
+            ("name", json::Json::str(name.clone())),
+            ("variants", json::Json::arr(variants)),
+        ]));
+    }
+
+    let globals: Vec<json::Json> = checked
+        .globals
+        .iter()
+        .map(|(name, ty)| {
+            json::Json::obj(vec![
+                ("name", json::Json::str(name.clone())),
+                ("type", json::Json::str(ty.render())),
+            ])
+        })
+        .collect();
+
+    let aliases: Vec<json::Json> = checked
+        .aliases
+        .iter()
+        .map(|(name, ty)| {
+            json::Json::obj(vec![
+                ("name", json::Json::str(name.clone())),
+                ("type", json::Json::str(ty.render())),
+            ])
+        })
+        .collect();
+
+    let tests: Vec<json::Json> = checked
+        .tests
+        .iter()
+        .map(|test| json::Json::str(test.name.clone()))
+        .collect();
+
+    let interface = json::Json::obj(vec![
+        ("functions", json::Json::arr(functions)),
+        ("enums", json::Json::arr(enums)),
+        ("globals", json::Json::arr(globals)),
+        ("aliases", json::Json::arr(aliases)),
+        ("tests", json::Json::arr(tests)),
+        (
+            "startup_effects",
+            json::Json::arr(
+                checked
+                    .startup_effects
+                    .iter()
+                    .map(|e| json::Json::str(e.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "main_effects",
+            json::Json::arr(
+                checked
+                    .main_effects
+                    .iter()
+                    .map(|e| json::Json::str(e.clone()))
+                    .collect(),
+            ),
+        ),
+    ]);
+    let hash = format!("{:016x}", json::fnv1a64(interface.render().as_bytes()));
+    let mut fields = match interface {
+        json::Json::Obj(fields) => fields,
+        _ => unreachable!(),
+    };
+    fields.push(("interface_hash".to_string(), json::Json::str(hash)));
+    json::Json::Obj(fields)
+}
+
+/// Parse an `--allow` effect list: comma separated, `none` for empty.
+pub fn parse_effects(raw: &str) -> Result<BTreeSet<String>, String> {
+    if raw == "none" {
+        return Ok(BTreeSet::new());
+    }
+    let mut set = BTreeSet::new();
+    for part in raw.split(',') {
+        let effect = part.trim();
+        if effect.is_empty() {
+            continue;
+        }
+        if !types::effect_is_known(effect) {
+            return Err(format!(
+                "unknown effect `{effect}` (known: {})",
+                types::KNOWN_EFFECTS.join(", ")
+            ));
+        }
+        set.insert(effect.to_string());
+    }
+    Ok(set)
+}
+
+pub fn default_run_policy(fs_root: PathBuf) -> runtime::Policy {
+    runtime::Policy {
+        allowed_effects: ["io".to_string()].into_iter().collect(),
+        fs_root,
+        ..runtime::Policy::default()
+    }
+}
+
+pub fn default_test_policy(fs_root: PathBuf) -> runtime::Policy {
+    runtime::Policy {
+        allowed_effects: types::KNOWN_EFFECTS.iter().map(|e| e.to_string()).collect(),
+        fs_root,
+        ..runtime::Policy::default()
+    }
+}

@@ -1,0 +1,476 @@
+//! End-to-end tests driving the real `mica` binary. Each test writes a
+//! program to a fresh temp directory and asserts on exit code + stdout.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn mica() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mica"))
+}
+
+fn run(args: &[&str], cwd: &Path) -> Output {
+    Command::new(mica())
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("failed to run mica")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let base = std::env::temp_dir().join(format!(
+            "mica-test-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        TempDir(base)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_src(tag: &str, src: &str, extra: &[&str]) -> (TempDir, Output) {
+    let dir = TempDir::new(tag);
+    let file = dir.write("prog.mica", src);
+    let mut args: Vec<&str> = vec!["run", file.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    let output = run(&args, dir.path());
+    (dir, output)
+}
+
+#[test]
+fn hello_runs() {
+    let (_dir, output) = run_src("hello", "fn main() { print(\"Hello, world!\") }\n", &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "Hello, world!\n");
+}
+
+#[test]
+fn fizzbuzz_example() {
+    let dir = TempDir::new("fizzbuzz");
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fizzbuzz.mica");
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success());
+    assert_eq!(
+        stdout(&output),
+        "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n"
+    );
+}
+
+#[test]
+fn json_run_separates_output_from_protocol() {
+    let (_dir, output) = run_src("jsonrun", "fn main() { print(\"payload\") }\n", &["--json"]);
+    assert!(output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("\"ok\":true"), "got: {text}");
+    assert!(text.contains("\"output\":\"payload\\n\""), "got: {text}");
+}
+
+#[test]
+fn type_error_is_structured() {
+    let dir = TempDir::new("typeerr");
+    let file = dir.write("prog.mica", "fn main() { let x: Int = \"hi\" }\n");
+    let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0302\""), "got: {text}");
+    assert!(text.contains("\"line\":1"), "got: {text}");
+}
+
+#[test]
+fn unknown_name_is_e0301() {
+    let dir = TempDir::new("unknown");
+    let file = dir.write("prog.mica", "fn main() { print(missing) }\n");
+    let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("\"code\":\"E0301\""));
+}
+
+#[test]
+fn mutation_without_mut_is_e0307() {
+    let dir = TempDir::new("mut");
+    let file = dir.write("prog.mica", "fn main() {\n let x = 1\n x = 2\n}\n");
+    let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("\"code\":\"E0307\""));
+}
+
+#[test]
+fn nonexhaustive_match_is_e0306() {
+    let dir = TempDir::new("exhaust");
+    let file = dir.write(
+        "prog.mica",
+        "fn f(b: Bool) -> Int { match b { true => 1 } }\nfn main() { print(str(f(true))) }\n",
+    );
+    let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("\"code\":\"E0306\""));
+}
+
+#[test]
+fn declared_effects_must_cover_inferred() {
+    let dir = TempDir::new("effects");
+    let file = dir.write(
+        "prog.mica",
+        "fn noisy() -> Int effects() {\n print(\"x\")\n 1\n}\nfn main() { print(str(noisy())) }\n",
+    );
+    let output = run(&["check", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0403\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn runtime_policy_denies_effects() {
+    let (_dir, output) = run_src(
+        "deny",
+        "fn main() { print(str(clock_ms())) }\n",
+        &["--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0401\""), "got: {text}");
+}
+
+#[test]
+fn requires_contract_traps() {
+    let (_dir, output) = run_src(
+        "requires",
+        "fn half(a: Int, b: Int) -> Int requires(b != 0) { a / b }\nfn main() { print(str(half(4, 0))) }\n",
+        &["--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0501\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn ensures_contract_traps() {
+    let (_dir, output) = run_src(
+        "ensures",
+        "fn neg(x: Int) -> Int ensures(result > 0) { -x }\nfn main() { print(str(neg(5))) }\n",
+        &["--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0502\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn overflow_traps_instead_of_wrapping() {
+    let (_dir, output) = run_src(
+        "overflow",
+        "fn main() { print(str(9223372036854775807 + 1)) }\n",
+        &["--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0601\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn division_by_zero_traps() {
+    let (_dir, output) = run_src("divzero", "fn main() { print(str(1 / 0)) }\n", &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0602\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn step_budget_traps_infinite_loops() {
+    let (_dir, output) = run_src(
+        "budget",
+        "fn main() {\n let mut i = 0\n while true { i = i + 1 }\n}\n",
+        &["--json", "--max-steps", "1000"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0701\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn call_depth_traps_runaway_recursion() {
+    let (_dir, output) = run_src(
+        "depth",
+        "fn dive(n: Int) -> Int { dive(n + 1) }\nfn main() { print(str(dive(0))) }\n",
+        &["--json", "--max-depth", "32"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0702\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn filesystem_is_sandboxed() {
+    let dir = TempDir::new("fs");
+    let file = dir.write(
+        "prog.mica",
+        "fn main() {\n let r = read_file(\"../secret.txt\")\n match r {\n  Result.Ok(_) => print(\"read\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains("\"code\":\"E0703\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn filesystem_roundtrip_inside_root() {
+    let dir = TempDir::new("fsok");
+    let file = dir.write(
+        "prog.mica",
+        "fn main() {\n let w = write_file(\"out.txt\", \"contents\")\n match w {\n  Result.Ok(_) => {\n   let r = read_file(\"out.txt\")\n   match r {\n    Result.Ok(s) => print(s),\n    Result.Err(e) => print(f\"err {e}\"),\n   }\n  },\n  Result.Err(e) => print(f\"err {e}\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "contents\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+        "contents"
+    );
+}
+
+#[test]
+fn enums_and_match_work() {
+    let (_dir, output) = run_src(
+        "enums",
+        "enum Shape { Circle(Float), Rect(Float, Float), Dot }\nfn area(s: Shape) -> Float {\n match s {\n  Shape.Circle(r) => 3.0 * r * r,\n  Shape.Rect(w, h) => w * h,\n  Shape.Dot => 0.0,\n }\n}\nfn main() { print(str(area(Shape.Rect(2.0, 3.0)))) }\n",
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "6.0\n");
+}
+
+#[test]
+fn try_operator_propagates() {
+    let (_dir, output) = run_src(
+        "tryop",
+        "fn parse_it(s: Str) -> Result<Int, Str> {\n match parse_int(s) {\n  Option.Some(v) => Result.Ok(v),\n  Option.None => Result.Err(\"bad\"),\n }\n}\nfn bump(s: Str) -> Result<Int, Str> { Result.Ok(parse_it(s)? + 1) }\nfn main() {\n match bump(\"41\") {\n  Result.Ok(v) => print(str(v)),\n  Result.Err(e) => print(f\"err {e}\"),\n }\n}\n",
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "42\n");
+}
+
+#[test]
+fn maps_and_lists_work() {
+    let (_dir, output) = run_src(
+        "collections",
+        "fn main() {\n let mut xs = [1, 2]\n push(xs, 3)\n assert_eq(len(xs), 3)\n assert_eq(pop(xs), Option.Some(3))\n let mut m = [\"a\": 1]\n set(m, \"b\", 2)\n assert_eq(join(keys(m), \",\"), \"a,b\")\n match get(m, \"a\") {\n  Option.Some(v) => print(str(v)),\n  Option.None => print(\"missing\"),\n }\n}\n",
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "1\n");
+}
+
+#[test]
+fn rand_is_deterministic_per_seed() {
+    let src = "fn main() { print(str(rand_int(0, 1000000))) }\n";
+    let mut outputs = Vec::new();
+    for _ in 0..2 {
+        let (_dir, output) = run_src("rand", src, &["--allow", "io,rand", "--seed", "42"]);
+        assert!(output.status.success());
+        outputs.push(stdout(&output));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    let value: i64 = outputs[0].trim().parse().unwrap();
+    assert!((0..1000000).contains(&value));
+}
+
+#[test]
+fn test_command_reports_results() {
+    let dir = TempDir::new("tests");
+    let file = dir.write(
+        "prog.mica",
+        "test \"passes\" { assert_eq(1 + 1, 2) }\ntest \"fails\" { assert(false) }\n",
+    );
+    let output = run(&["test", file.to_str().unwrap(), "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"name\":\"passes\""), "got: {text}");
+    assert!(text.contains("\"name\":\"fails\""), "got: {text}");
+    assert!(text.contains("\"code\":\"E0503\""), "got: {text}");
+}
+
+#[test]
+fn describe_hash_tracks_interface_only() {
+    let dir = TempDir::new("describe");
+    let a = dir.write("a.mica", "fn f(x: Int) -> Int { x + 1 }\n");
+    let b = dir.write("b.mica", "# a comment\nfn f(x: Int) -> Int { x + 1 }\n");
+    let c = dir.write("c.mica", "fn f(x: Str) -> Int { 1 }\n");
+    let hash = |path: &Path| -> String {
+        let output = run(&["describe", path.to_str().unwrap(), "--json"], dir.path());
+        assert!(output.status.success());
+        let text = stdout(&output);
+        let start = text.find("\"interface_hash\":\"").unwrap() + "\"interface_hash\":\"".len();
+        text[start..start + 16].to_string()
+    };
+    assert_eq!(hash(&a), hash(&b), "comments must not change the hash");
+    assert_ne!(hash(&a), hash(&c), "signature changes must change the hash");
+}
+
+#[test]
+fn explain_known_and_unknown_codes() {
+    let dir = TempDir::new("explain");
+    let output = run(&["explain", "E0401"], dir.path());
+    assert!(output.status.success());
+    assert!(stdout(&output).contains("effect"));
+    let output = run(&["explain", "E9999", "--json"], dir.path());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).contains("\"explanation\":null"));
+}
+
+#[test]
+fn fmt_is_idempotent_and_checkable() {
+    let dir = TempDir::new("fmt");
+    let file = dir.write(
+        "prog.mica",
+        "fn   main( ) {\nlet x=1+2\nprint( str(x) )\n}\n",
+    );
+    let output = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    let formatted = stdout(&output);
+    assert!(formatted.contains("let x = 1 + 2"), "got: {formatted}");
+    let again = dir.write("prog2.mica", &formatted);
+    let output2 = run(&["fmt", again.to_str().unwrap()], dir.path());
+    assert_eq!(formatted, stdout(&output2));
+    let output3 = run(&["fmt", "--check", again.to_str().unwrap()], dir.path());
+    assert!(output3.status.success(), "formatted file must pass --check");
+}
+
+#[test]
+fn records_via_alias_work() {
+    let (_dir, output) = run_src(
+        "records",
+        "type Point = { x: Int, y: Int }\nfn dist2(p: Point) -> Int { p.x * p.x + p.y * p.y }\nfn main() { print(str(dist2(Point(x: 3, y: 4)))) }\n",
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "25\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_is_denied() {
+    let dir = TempDir::new("symlink");
+    let outside = TempDir::new("outside");
+    let secret = outside.write("secret.txt", "top secret\n");
+    std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+    let file = dir.write(
+        "prog.mica",
+        "fn main() {\n let r = read_file(\"link.txt\")\n match r {\n  Result.Ok(_) => print(\"leaked\"),\n  Result.Err(_) => print(\"err\"),\n }\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--json",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("\"code\":\"E0703\""), "got: {text}");
+    assert!(!text.contains("top secret"), "secret must not leak: {text}");
+}

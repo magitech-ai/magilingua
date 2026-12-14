@@ -1,0 +1,25 @@
+## Contracts are executable: `requires` traps before the body runs and
+## `ensures` traps after it returns. Run the tests with:
+##   mica test examples/contracts.mica
+type Account = { balance: Int }
+
+fn transfer(from: Account, amount: Int) -> Account
+    requires amount > 0
+    ensures result.balance == from.balance - amount
+    ensures result.balance >= 0
+{
+    Account(balance: from.balance - amount)
+}
+
+fn main() {
+    let account = transfer(Account(balance: 100), 30)
+    print(str(account.balance))
+}
+
+test "transfer deducts the amount" {
+    assert_eq(transfer(Account(balance: 100), 30).balance, 70)
+}
+
+test "transferring the full balance is allowed" {
+    assert_eq(transfer(Account(balance: 50), 50).balance, 0)
+}
