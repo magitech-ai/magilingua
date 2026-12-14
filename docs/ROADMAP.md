@@ -103,9 +103,18 @@ ease. Nothing here is implied to exist today.
 - [ ] Modules (`import` with the same effects discipline across files).
 - [ ] Closures *or* a documented rejection, decided by whichever a real
       agent workload needs first.
-- [ ] Host effects seam: hosts (e.g. an Animas-based runtime) expose
-      services as declared effects; Magilingua code still cannot name an
-      ungranted capability.
+- [x] Host effects seam (filesystem slice): library hosts supply
+      `Policy::host_effects` (`HostEffects` trait: `read_file` /
+      `write_file`) with in-memory/audited implementations; every
+      `fs` operation still passes the runtime effect gate before
+      the host is consulted, and host errors surface as
+      `Result.Err` values. `None` keeps the `fs_root` sandbox
+      bit-for-bit. Consumer: embedded agent runtimes hosting
+      Magilingua via the library API; probe: recording in-memory
+      host unit tests (round-trip + denial-never-reaches-host)
+      under both engines. `time`/`rand` remain core builtins
+      (determinism); extending the seam is per-effect with a
+      named consumer.
 
 ## Standing rules
 

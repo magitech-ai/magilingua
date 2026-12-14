@@ -38,11 +38,33 @@ pub enum Engine {
     Vm,
 }
 
+/// Host-provided filesystem services: the host effects seam.
+///
+/// The default (`None` in [`Policy::host_effects`]) is the
+/// built-in sandbox: paths are confined component-by-component
+/// under `Policy::fs_root` (see `fs_sandbox`). A host embedding
+/// Magilingua as a library (e.g. an agent runtime) may instead
+/// supply its own implementation — an in-memory filesystem, an
+/// audited/checkpointed store, a remote service — and Magilingua
+/// code still cannot name an ungranted capability: every
+/// `read_file`/`write_file` passes the same `fs` effect gate
+/// before the host is consulted, and host errors surface as
+/// `Result.Err` values exactly like sandbox I/O errors. Host
+/// implementations are trusted code: confining paths is their
+/// responsibility (the sandbox default does it for them).
+pub trait HostEffects: std::fmt::Debug {
+    fn read_file(&self, path: &str) -> Result<String, String>;
+    fn write_file(&self, path: &str, contents: &str) -> Result<(), String>;
+}
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub engine: Engine,
     pub allowed_effects: BTreeSet<Effect>,
     pub fs_root: PathBuf,
+    /// Optional host filesystem services (see [`HostEffects`]);
+    /// `None` selects the built-in `fs_root` sandbox.
+    pub host_effects: Option<Rc<dyn HostEffects>>,
     pub max_steps: u64,
     pub max_depth: usize,
     pub max_alloc_bytes: u64,
@@ -59,6 +81,7 @@ impl Default for Policy {
             max_depth: 256,
             max_alloc_bytes: 268_435_456,
             seed: 0x5eed_1234_5678_9abc,
+            host_effects: None,
         }
     }
 }
@@ -808,6 +831,7 @@ pub(crate) trait BuiltinHost {
     fn tick(&mut self, span: Span) -> Result<(), Control>;
     fn output(&mut self) -> &mut String;
     fn fs_root(&self) -> &std::path::Path;
+    fn host_effects(&self) -> Option<&dyn HostEffects>;
     fn rng_state(&mut self) -> &mut u64;
 
     /// xorshift64*: deterministic per seed, shared by all engines.
@@ -847,8 +871,57 @@ impl BuiltinHost for Interpreter<'_> {
         &self.policy.fs_root
     }
 
+    fn host_effects(&self) -> Option<&dyn HostEffects> {
+        self.policy.host_effects.as_deref()
+    }
+
     fn rng_state(&mut self) -> &mut u64 {
         &mut self.rng_state
+    }
+}
+
+/// Default `read_file` backend: the `fs_root` sandbox. Used
+/// when the policy carries no host effects implementation.
+fn sandbox_read_file(root: &std::path::Path, path: &str, span: Span) -> EvalResult {
+    match open_under_root(root, path, span, false) {
+        Ok(mut file) => {
+            let mut contents = String::new();
+            match file.read_to_string(&mut contents) {
+                Ok(_) => Ok(Value::Result(true, Box::new(Value::str(contents)))),
+                Err(error) => Ok(Value::Result(
+                    false,
+                    Box::new(Value::str(format!("{error}"))),
+                )),
+            }
+        }
+        Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
+        Err(FsOpenError::Io(error)) => Ok(Value::Result(
+            false,
+            Box::new(Value::str(format!("{error}"))),
+        )),
+    }
+}
+
+/// Default `write_file` backend: the `fs_root` sandbox.
+fn sandbox_write_file(
+    root: &std::path::Path,
+    path: &str,
+    contents: &str,
+    span: Span,
+) -> EvalResult {
+    match open_under_root(root, path, span, true) {
+        Ok(mut file) => match file.write_all(contents.as_bytes()) {
+            Ok(()) => Ok(Value::Result(true, Box::new(Value::Nil))),
+            Err(error) => Ok(Value::Result(
+                false,
+                Box::new(Value::str(format!("{error}"))),
+            )),
+        },
+        Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
+        Err(FsOpenError::Io(error)) => Ok(Value::Result(
+            false,
+            Box::new(Value::str(format!("{error}"))),
+        )),
     }
 }
 
@@ -1103,42 +1176,26 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
             (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
         Builtin::ReadFile => match arg(0) {
-            Value::Str(path) => match open_under_root(host.fs_root(), path, span, false) {
-                Ok(mut file) => {
-                    let mut contents = String::new();
-                    match file.read_to_string(&mut contents) {
-                        Ok(_) => Ok(Value::Result(true, Box::new(Value::str(contents)))),
-                        Err(error) => Ok(Value::Result(
-                            false,
-                            Box::new(Value::str(format!("{error}"))),
-                        )),
-                    }
-                }
-                Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
-                Err(FsOpenError::Io(error)) => Ok(Value::Result(
-                    false,
-                    Box::new(Value::str(format!("{error}"))),
-                )),
+            Value::Str(path) => match host.host_effects() {
+                // Host seam: consulted only after the `fs` effect
+                // gate above; host errors surface as Result.Err
+                // exactly like sandbox I/O errors.
+                Some(he) => Ok(match he.read_file(path) {
+                    Ok(contents) => Value::Result(true, Box::new(Value::str(contents))),
+                    Err(error) => Value::Result(false, Box::new(Value::str(error))),
+                }),
+                None => sandbox_read_file(host.fs_root(), path, span),
             },
             other => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
         Builtin::WriteFile => match (arg(0), arg(1)) {
-            (Value::Str(path), Value::Str(contents)) => {
-                match open_under_root(host.fs_root(), path, span, true) {
-                    Ok(mut file) => match file.write_all(contents.as_bytes()) {
-                        Ok(()) => Ok(Value::Result(true, Box::new(Value::Nil))),
-                        Err(error) => Ok(Value::Result(
-                            false,
-                            Box::new(Value::str(format!("{error}"))),
-                        )),
-                    },
-                    Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
-                    Err(FsOpenError::Io(error)) => Ok(Value::Result(
-                        false,
-                        Box::new(Value::str(format!("{error}"))),
-                    )),
-                }
-            }
+            (Value::Str(path), Value::Str(contents)) => match host.host_effects() {
+                Some(he) => Ok(match he.write_file(path, contents) {
+                    Ok(()) => Value::Result(true, Box::new(Value::Nil)),
+                    Err(error) => Value::Result(false, Box::new(Value::str(error))),
+                }),
+                None => sandbox_write_file(host.fs_root(), path, contents, span),
+            },
             (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
     }
@@ -2614,5 +2671,128 @@ mod granular_code_tests {
             Span::point(0),
         );
         assert_eq!(trap_code_for(expr_stmt(expr)), crate::diag::E0606);
+    }
+}
+
+#[cfg(test)]
+mod host_effects_tests {
+    use super::*;
+
+    /// In-memory recording host: proves the seam without the
+    /// real filesystem (the policy fs_root points nowhere).
+    #[derive(Debug, Default)]
+    struct MemFs {
+        files: RefCell<BTreeMap<String, String>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl HostEffects for MemFs {
+        fn read_file(&self, path: &str) -> Result<String, String> {
+            self.log.borrow_mut().push(format!("read {path}"));
+            self.files
+                .borrow()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("no such file: {path}"))
+        }
+
+        fn write_file(&self, path: &str, contents: &str) -> Result<(), String> {
+            self.log.borrow_mut().push(format!("write {path}"));
+            self.files
+                .borrow_mut()
+                .insert(path.to_string(), contents.to_string());
+            Ok(())
+        }
+    }
+
+    fn run_with(
+        src: &str,
+        allowed: &[Effect],
+        host: Option<Rc<MemFs>>,
+        engine: Engine,
+    ) -> RunResult {
+        let loaded = crate::load("host-effects-test.magilingua", src);
+        assert!(
+            !loaded.has_errors(),
+            "program must check: {}",
+            crate::render_diagnostics(&loaded)
+        );
+        let (program, checked) = loaded.ready().expect("checked program");
+        let host_dyn: Option<Rc<dyn HostEffects>> = host.map(|h| h as Rc<dyn HostEffects>);
+        let policy = Policy {
+            engine,
+            allowed_effects: allowed.iter().copied().collect(),
+            fs_root: PathBuf::from("/nonexistent-magilingua-host-test-root"),
+            host_effects: host_dyn,
+            ..Policy::default()
+        };
+        run_main(program, checked, policy)
+    }
+
+    const ROUND_TRIP: &str = concat!(
+        "fn main() {\n",
+        "    match write_file(\"a.txt\", \"hello\") {\n",
+        "        Result.Ok(_) => print(\"written\"),\n",
+        "        Result.Err(e) => print(f\"werr {e}\"),\n",
+        "    }\n",
+        "    match read_file(\"a.txt\") {\n",
+        "        Result.Ok(t) => print(t),\n",
+        "        Result.Err(e) => print(f\"rerr {e}\"),\n",
+        "    }\n",
+        "    match read_file(\"missing.txt\") {\n",
+        "        Result.Ok(_) => print(\"unexpected\"),\n",
+        "        Result.Err(e) => print(f\"err {e}\"),\n",
+        "    }\n",
+        "}\n",
+    );
+
+    #[test]
+    fn host_effects_round_trip_both_engines() {
+        for engine in [Engine::Tree, Engine::Vm] {
+            let host = Rc::new(MemFs::default());
+            let result = run_with(
+                ROUND_TRIP,
+                &[Effect::Io, Effect::Fs],
+                Some(host.clone()),
+                engine,
+            );
+            assert!(
+                result.trap.is_none(),
+                "{engine:?} trapped: {:?}",
+                result.trap
+            );
+            assert_eq!(
+                result.output, "written\nhello\nerr no such file: missing.txt\n",
+                "{engine:?}"
+            );
+            assert_eq!(
+                *host.log.borrow(),
+                ["write a.txt", "read a.txt", "read missing.txt"],
+                "{engine:?}"
+            );
+            assert_eq!(
+                host.files.borrow().get("a.txt").map(String::as_str),
+                Some("hello"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_fs_never_reaches_host() {
+        // The capability gate still fires before the host seam:
+        // without the `fs` effect the host is never consulted.
+        for engine in [Engine::Tree, Engine::Vm] {
+            let host = Rc::new(MemFs::default());
+            let result = run_with(ROUND_TRIP, &[Effect::Io], Some(host.clone()), engine);
+            let trap = result.trap.expect("fs denial must trap");
+            assert_eq!(trap.code, crate::diag::E0401, "{engine:?}");
+            assert_eq!(result.output, "", "{engine:?}");
+            assert!(
+                host.log.borrow().is_empty(),
+                "{engine:?}: host consulted despite denial"
+            );
+            assert!(host.files.borrow().is_empty(), "{engine:?}");
+        }
     }
 }

@@ -41,7 +41,12 @@ and protecting secrets the operator deliberately placed inside
    pointing back inside the root. Writes create parent directories
    only inside the root, anchored the same way. Other platforms keep
    a canonicalize-then-open check that still follows symlinks landing
-   inside the root (see Residual risks).
+   inside the root (see Residual risks). Library hosts may substitute
+   their own filesystem via `Policy::host_effects` (the host effects
+   seam): the `fs` effect gate still fires before the host is
+   consulted, and host errors surface as `Result.Err` values like
+   sandbox I/O errors, but path confinement then becomes the host
+   implementation's responsibility — hosts are trusted code.
 5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks),
    call-depth cap (`E0702`, default 256), and cumulative allocation
    budget (`E0704`, default 268,435,456 charged bytes for strings and
