@@ -35,8 +35,14 @@ ease. Nothing here is implied to exist today.
       at result size, `range`/concat bombs trap `E0704`). Charging is
       cumulative and conservative (shared values re-charged per
       result), documented in SECURITY.md guarantee 5.
-- [ ] Property tests: formatter idempotence over the example corpus;
-      checker soundness spot-properties (no `Never` leaks into output).
+- [x] Property tests (`tests/property_tests.rs`): formatter
+      idempotence + reparse + diagnostic-code preservation over the
+      example/bench corpus; checker soundness spots (no `Never`
+      leaks into the checked interface, declared ⊇ inferred effects,
+      startup ⊆ main effects) over corpus + edge snippets; seeded
+      generated-expression soundness (400 cases: checker accepts or
+      rejects with catalogued codes; accepted programs run or trap
+      with catalogued codes, never panic).
 - [ ] Add independent recursion guards and fuzz probes for public AST
       consumers (`check::check`, formatter, runtime), including caller-built
       ASTs. The load-pipeline fuzzing intentionally covers source input only;
