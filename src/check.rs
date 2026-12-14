@@ -1785,6 +1785,15 @@ impl<'a> Checker<'a> {
                     );
                     return Type::Never;
                 }
+                if Builtin::lookup(name).is_some() {
+                    self.error_help(
+                        E0304,
+                        format!("builtin `{name}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    return Type::Never;
+                }
                 match BuiltinCtor::from_single(name) {
                     Some(BuiltinCtor::None) => {
                         return Type::Option(Box::new(Type::Never));
@@ -1908,6 +1917,22 @@ impl<'a> Checker<'a> {
                             Type::Never
                         }
                     }
+                } else if self.functions.contains_key(root) {
+                    self.error_help(
+                        E0304,
+                        format!("function `{root}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    Type::Never
+                } else if Builtin::lookup(root).is_some() {
+                    self.error_help(
+                        E0304,
+                        format!("builtin `{root}` is not a first-class value"),
+                        span,
+                        "Call it directly, or pass its result as an argument.",
+                    );
+                    Type::Never
                 } else {
                     self.error(E0301, format!("unknown name `{root}`"), span);
                     Type::Never
@@ -2005,6 +2030,23 @@ impl<'a> Checker<'a> {
                 );
                 return Type::Never;
             }
+            // A known value that is not a function: this is the
+            // documented no-function-values rejection, not an
+            // unknown name (lookup_var also marks the binding
+            // used, so no spurious unused warning follows).
+            let value_ty = match self.lookup_var(name) {
+                Some((ty, _)) => Some(ty),
+                None => self.globals.get(name).cloned(),
+            };
+            if let Some(ty) = value_ty {
+                self.error_help(
+                    E0304,
+                    format!("`{name}` has type {}, not a function", ty.render()),
+                    span,
+                    "Magilingua has no function values; call a top-level function by name.",
+                );
+                return Type::Never;
+            }
             self.error(E0301, format!("unknown function `{name}`"), span);
             return Type::Never;
         }
@@ -2076,6 +2118,45 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Dotted calls: a chain rooted at a known value is a
+        // method call (checked first, so locals shadowing a
+        // builtin/fn name read as values here — matching the
+        // Pair branch above); fn/builtin roots are the same
+        // documented not-first-class rejection as values.
+        let root: &str = match classify_path(path) {
+            PathClass::Pair(namespace, _) => namespace,
+            PathClass::Chain(segments) => &segments[0],
+            PathClass::Single(_) => unreachable!("handled above"),
+        };
+        if matches!(classify_path(path), PathClass::Chain(_))
+            && (self.lookup_var(root).is_some() || self.globals.contains_key(root))
+        {
+            self.error_help(
+                E0304,
+                format!("method call `{}` is not supported", path.join(".")),
+                span,
+                "Call a function and pass the value explicitly, for example `push(xs, 1)`.",
+            );
+            return Type::Never;
+        }
+        if self.functions.contains_key(root) {
+            self.error_help(
+                E0304,
+                format!("function `{root}` is not a first-class value"),
+                span,
+                "Call it directly, or pass its result as an argument.",
+            );
+            return Type::Never;
+        }
+        if Builtin::lookup(root).is_some() {
+            self.error_help(
+                E0304,
+                format!("builtin `{root}` is not a first-class value"),
+                span,
+                "Call it directly, or pass its result as an argument.",
+            );
+            return Type::Never;
+        }
         self.error(
             E0301,
             format!("unknown function `{}`", path.join(".")),

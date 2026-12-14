@@ -86,10 +86,23 @@ principles rather than patches.
   fields; destructuring a tuple by position is exactly the kind of
   implicit coupling agents misread. (FizzBuzz via nested match on a
   computed label is the canonical workaround, see the example.)
-- **No first-class functions (v0.1).** Functions are top-level names,
-  called directly. This keeps the call graph — and therefore effect
-  inference — trivially auditable. Closures are a roadmap question, not
-  an assumption.
+- **No first-class functions or closures (decided rejection,
+  2026-12-14).** Functions are top-level names, called directly, and
+  every function-value shape is rejected early and explicitly:
+  naming a function or builtin as a value is E0304, calling a typed
+  value is E0304, and `fn` in expression position (anonymous or
+  nested functions) is E0203 with a pointer to the supported form.
+  Rationale: the whole agent surface is name-based — effect
+  inference walks a static call graph, `describe` and the interface
+  hash enumerate named signatures, and contracts attach to named
+  functions. Function values would need function types carrying
+  effect sets, capture semantics, and contract rules designed
+  first; unnamed code would silently bypass that review surface.
+  The supported pattern is named top-level helpers composed with
+  loops (see `examples/wordcount.magilingua`). Revisit trigger: a
+  concrete consumer that needs callbacks into library/host code
+  (generic combinators, host-seam callbacks) — then design types
+  and captures deliberately instead of growing them implicitly.
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists
@@ -131,7 +144,8 @@ principles rather than patches.
 
 ## Deliberate non-goals (v0.1)
 
-Generics beyond the built-in containers, methods, closures, modules,
-classes, exceptions (traps + `Result` instead), concurrency, FFI.
+Generics beyond the built-in containers, methods, closures (see the
+decided rejection above), classes, exceptions (traps + `Result`
+instead), concurrency, FFI. (Modules landed in v0.4.)
 Each needs a named consumer and a probe before it earns its place —
 the same "no dead code" discipline the workspace applies to libraries.

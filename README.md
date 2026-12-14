@@ -172,8 +172,8 @@ Types: `Int` (i64, checked), `Float` (f64), `Bool`, `Str`, `Nil`,
 `List<T>`, `Map<K, V>` (keys: `Int`/`Bool`/`Str`, deterministically
 ordered), `Option<T>`, `Result<T, E>`, records `{ x: Int }`, and enums.
 No implicit conversions (`float(x)`/`int(x)` are explicit), no tuples
-(use a record), no first-class functions in v0.1 (call top-level functions
-directly — agents navigate named definitions better than closures).
+(use a record), no first-class functions or closures (call named top-level
+functions directly — see "No first-class functions" in docs/DESIGN.md).
 
 Statements end at newlines (no semicolons, no ASI surprises). Blocks are
 expressions; `if` without `else` yields `Nil`. `?` propagates

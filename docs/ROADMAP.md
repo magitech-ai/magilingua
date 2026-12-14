@@ -112,8 +112,19 @@ ease. Nothing here is implied to exist today.
       virtual offsets (`Loaded::locate` resolves them). The
       formatter formats the entry file only. Namespaces/
       qualification remain future work with a named consumer.
-- [ ] Closures *or* a documented rejection, decided by whichever a real
-      agent workload needs first.
+- [x] Closures *or* documented rejection — decided 2026-12-14:
+      documented rejection. Measured current behavior first:
+      named-fn-as-value already rejected cleanly (E0304), but
+      builtin-as-value, calling a typed value, and anonymous/nested
+      `fn` syntax produced misleading or generic errors. All are
+      now total, early, and explicit (E0304 with the value's type,
+      E0203 naming the supported form), pinned by rejection tests;
+      rationale, supported pattern (named helpers + loops, see
+      `examples/wordcount.magilingua`), and the revisit trigger
+      (a consumer needing library/host callbacks) are recorded in
+      DESIGN.md. Implementing closures waits for that consumer —
+      it needs fn types with effect sets and capture semantics
+      designed against the name-based describe/hash surface.
 - [x] Host effects seam (filesystem slice): library hosts supply
       `Policy::host_effects` (`HostEffects` trait: `read_file` /
       `write_file`) with in-memory/audited implementations; every
