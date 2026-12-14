@@ -2856,6 +2856,36 @@ fn native_engine_empty_list_hints() {
 }
 
 #[test]
+fn native_engine_empty_list_contexts() {
+    // Empty literals without an annotation borrow a placeholder
+    // element type where it is unobservable (equality of
+    // empties, display, type_of); annotated block tails keep
+    // their hint across preceding statements.
+    let dir = TempDir::new("native-empty-contexts");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " print(str([] == []))\n",
+            " print(type_of([]))\n",
+            " let mut ys: List<Str> = {\n",
+            "  print(\"hi\")\n",
+            "  []\n",
+            " }\n",
+            " push(ys, \"x\")\n",
+            " print(str(ys))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nList\nhi\n[\"x\"]\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

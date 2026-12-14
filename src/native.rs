@@ -1292,11 +1292,12 @@ impl<'a> FnGen<'a> {
                 Ok(format!("{place} = {e};"))
             }
             Stmt::Expr(expr) => {
+                let saved_expect = self.expect.clone();
                 if Self::is_empty_list(expr) {
                     self.expect = Some(STy::List(Box::new(STy::Int)));
                 }
                 let guided = self.gen_expr(expr, ctx);
-                self.expect = None;
+                self.expect = saved_expect;
                 let (e, _ty) = guided?;
                 Ok(format!("{e};"))
             }
@@ -1567,15 +1568,15 @@ impl<'a> FnGen<'a> {
                     stmts.push_str(&format!("let {tmp} = {e}; "));
                     temps.push(tmp);
                 }
+                // No element evidence: borrow the expect hint if
+                // any, else an Int placeholder (only sound where
+                // the element type is unobservable — len/type_of/
+                // display of empty, eq of empties; real uses are
+                // still type-checked against it downstream).
                 let elem_ty = match elem_ty {
                     Some(STy::Never) | None => match &self.expect {
                         Some(STy::List(elem)) => (**elem).clone(),
-                        _ => {
-                            return Err(self.unsupported(
-                                "empty list literal without a type context",
-                                expr.span,
-                            ));
-                        }
+                        _ => STy::Int,
                     },
                     Some(ty) => ty,
                 };
@@ -1704,11 +1705,12 @@ impl<'a> FnGen<'a> {
                             fmt.push_str(&text.replace('{', "{{").replace('}', "}}"));
                         }
                         StrPart::Expr(inner) => {
+                            let saved_expect = self.expect.clone();
                             if Self::is_empty_list(inner) {
                                 self.expect = Some(STy::List(Box::new(STy::Int)));
                             }
                             let guided = self.gen_expr(inner, operand_ctx);
-                            self.expect = None;
+                            self.expect = saved_expect;
                             let (e, ty) = guided?;
                             match ty {
                                 STy::Nil => {
@@ -2004,10 +2006,11 @@ impl<'a> FnGen<'a> {
         self.counter += 1;
         let mut out = format!("{{ mgh_tick(st, {s}, {e})?; ");
         let mut temps = Vec::new();
+        let outer_expect = self.expect.clone();
         for (i, arg) in args.iter().enumerate() {
             self.expect = subset_ty(&sig.params[i].1);
             let guided = self.gen_expr(&arg.value, operand_ctx);
-            self.expect = None;
+            self.expect = outer_expect.clone();
             let (ae, aty) = guided?;
             let expected = subset_ty(&sig.params[i].1).expect("validated above");
             if aty != expected && aty != STy::Never {
@@ -2176,11 +2179,12 @@ impl<'a> FnGen<'a> {
                 ))
             }
             Builtin::Len => {
+                let saved_expect = self.expect.clone();
                 if args.len() == 1 && Self::is_empty_list(&args[0].value) {
                     self.expect = Some(STy::List(Box::new(STy::Int)));
                 }
                 let guided = one_arg(self);
-                self.expect = None;
+                self.expect = saved_expect;
                 let (ae, aty) = guided?;
                 let at = self.fresh("a");
                 let lt2 = self.fresh("l");
