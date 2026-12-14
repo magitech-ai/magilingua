@@ -821,6 +821,48 @@ fn enum_clone_push_loop_completes_under_budget() {
 }
 
 #[test]
+fn lazy_range_for_skips_materialization() {
+    // `for i in range(...)` iterates lazily: a 100k sum completes
+    // under a 1000-byte allocation budget that the materializing
+    // range() builtin traps on (see the range-bomb test below).
+    let dir = TempDir::new("lazy-range");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut total = 0\n for i in range(0, 100000) {\n  total = total + i\n }\n print(str(total))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--max-memory",
+            "1000",
+            "--max-steps",
+            "100000000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "4999950000\n");
+}
+
+#[test]
+fn lazy_range_early_break_matches_materialized() {
+    let dir = TempDir::new("lazy-break");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n for i in range(0, 100) {\n  if i == 3 { break }\n  print(str(i))\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "0\n1\n2\ndone\n");
+}
+
+#[test]
 fn allocation_budget_traps_range_materialization() {
     let dir = TempDir::new("alloc-range");
     let file = dir.write(

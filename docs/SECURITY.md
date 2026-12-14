@@ -46,8 +46,10 @@ and protecting secrets the operator deliberately placed inside
    call-depth cap (`E0702`, default 256), and cumulative allocation
    budget (`E0704`, default 268,435,456 charged bytes for strings and
    containers; `--max-memory`) bound CPU, stack, and allocation for
-   any single run. `range(a, b)` ticks per element while materializing
-   and charges its list at the result size.
+   any single run. The `range(a, b)` builtin ticks and charges per
+   element while materializing its list; `for` over `range(...)`
+   iterates lazily (one tick per iteration, nothing materialized
+   or charged beyond scalar temporaries).
 6. **Determinism.** `rand_int` uses xorshift64* seeded by `--seed`
    (default fixed), so any run is reproducible from (source, policy, seed).
    `clock_ms` is the only nondeterministic builtin and is `time`-gated.
