@@ -3,7 +3,10 @@
 //! with `rustc -O`, and runs the resulting binary as a
 //! subprocess, mapping its trap protocol back to `RunResult`.
 //!
-//! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
+//! Bounded subset (fail-closed outside it, E0705; a
+//! `Policy::host_effects` host is also rejected E0705 — the
+//! generated binary cannot consult a library host):
+//! `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), lists of
 //! scalars/lists/records/enums/options/maps (container
@@ -538,6 +541,21 @@ pub(crate) fn run_test_native(
 }
 
 fn run_native(program: &Program, checked: &Checked, policy: &Policy, entry: &Entry) -> RunResult {
+    // The generated binary performs its own sandboxed fs; it
+    // cannot consult a library host. Fail closed rather than
+    // silently bypass the host seam. BootOnly never runs user
+    // code, so its diagnostic keeps priority.
+    if policy.host_effects.is_some() && !matches!(entry, Entry::BootOnly { .. }) {
+        return RunResult {
+            output: String::new(),
+            value: None,
+            trap: Some(Trap::new(
+                E0705,
+                "native backend does not support host effects".to_string(),
+                Span::point(0),
+            )),
+        };
+    }
     let source = match compile_to_rust(program, checked, policy, entry) {
         Ok(source) => source,
         Err(trap) => {

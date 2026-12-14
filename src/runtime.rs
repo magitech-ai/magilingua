@@ -2811,4 +2811,45 @@ mod host_effects_tests {
             assert!(host.files.borrow().is_empty(), "{engine:?}");
         }
     }
+
+    #[test]
+    fn native_engine_rejects_host_effects() {
+        // The generated binary performs its own sandboxed fs and
+        // cannot consult a library host: fail closed E0705
+        // rather than silently bypassing the seam. The host is
+        // never consulted.
+        let host = Rc::new(MemFs::default());
+        let result = run_with(
+            ROUND_TRIP,
+            &[Effect::Io, Effect::Fs],
+            Some(host.clone()),
+            Engine::Native,
+        );
+        let trap = result.trap.expect("native+host must fail closed");
+        assert_eq!(trap.code, crate::diag::E0705);
+        assert!(
+            trap.message.contains("host effects"),
+            "unexpected message: {}",
+            trap.message
+        );
+        assert_eq!(result.output, "");
+        assert!(
+            host.log.borrow().is_empty(),
+            "host consulted on native engine"
+        );
+        assert!(host.files.borrow().is_empty());
+
+        // BootOnly (no `main`) never runs user code, so the
+        // missing-main diagnostic keeps priority over the guard.
+        let host = Rc::new(MemFs::default());
+        let result = run_with(
+            "fn not_main() { }\n",
+            &[Effect::Io, Effect::Fs],
+            Some(host.clone()),
+            Engine::Native,
+        );
+        let trap = result.trap.expect("missing main must trap");
+        assert_eq!(trap.code, crate::diag::E0308);
+        assert!(host.log.borrow().is_empty());
+    }
 }
