@@ -74,10 +74,6 @@ impl Source {
         self.text[start..end].trim_end_matches(['\n', '\r'])
     }
 
-    pub fn line_of(&self, offset: usize) -> usize {
-        self.line_col(offset).0
-    }
-
     /// A one-line snippet with a caret underline, for human diagnostics.
     pub fn snippet(&self, span: Span) -> (usize, usize, String, String) {
         let (line, col) = self.line_col(span.start);

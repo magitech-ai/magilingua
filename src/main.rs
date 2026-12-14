@@ -209,7 +209,7 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
 }
 
 fn diag_json(loaded: &Loaded) -> Json {
-    diagnostics_json(&loaded.diagnostics, Some(&loaded.source))
+    diagnostics_json(loaded.diagnostics(), Some(loaded.source()))
 }
 
 fn cmd_check(args: &[String]) -> Result<u8, String> {
@@ -256,10 +256,9 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    let (program, checked) = (
-        loaded.program.as_ref().unwrap(),
-        loaded.checked.as_ref().unwrap(),
-    );
+    let Some((program, checked)) = loaded.ready() else {
+        return Ok(1);
+    };
     let policy = build_policy(&opts, &file, false)?;
     let result = run_main(program, checked, policy);
     match (&result.trap, opts.json) {
@@ -267,7 +266,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             let trap_json = result
                 .trap
                 .as_ref()
-                .map(|t| t.to_diagnostic().to_json(Some(&loaded.source)))
+                .map(|t| t.to_diagnostic().to_json(Some(loaded.source())))
                 .unwrap_or(Json::Null);
             println!(
                 "{}",
@@ -285,7 +284,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             print!("{}", result.output);
             print!(
                 "{}",
-                trap.to_diagnostic().render_human(Some(&loaded.source))
+                trap.to_diagnostic().render_human(Some(loaded.source()))
             );
             Ok(1)
         }
@@ -316,8 +315,9 @@ fn cmd_test(args: &[String]) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    let program = loaded.program.as_ref().unwrap();
-    let checked = loaded.checked.as_ref().unwrap();
+    let Some((program, checked)) = loaded.ready() else {
+        return Ok(1);
+    };
     let policy = build_policy(&opts, &file, true)?;
     let filter = opts.filter.as_deref().unwrap_or("");
     let mut results = Vec::new();
@@ -333,7 +333,7 @@ fn cmd_test(args: &[String]) -> Result<u8, String> {
             let trap_json = result
                 .trap
                 .as_ref()
-                .map(|t| t.to_diagnostic().to_json(Some(&loaded.source)))
+                .map(|t| t.to_diagnostic().to_json(Some(loaded.source())))
                 .unwrap_or(Json::Null);
             results.push(Json::obj(vec![
                 ("name", Json::str(test.name.clone())),
@@ -349,7 +349,7 @@ fn cmd_test(args: &[String]) -> Result<u8, String> {
             if let Some(trap) = &result.trap {
                 print!(
                     "{}",
-                    trap.to_diagnostic().render_human(Some(&loaded.source))
+                    trap.to_diagnostic().render_human(Some(loaded.source()))
                 );
             }
         }
@@ -389,7 +389,9 @@ fn cmd_describe(args: &[String]) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    let checked = loaded.checked.as_ref().unwrap();
+    let Some((_, checked)) = loaded.ready() else {
+        return Ok(1);
+    };
     let interface = describe_json(checked);
     if opts.json {
         println!("{}", interface.render());
@@ -538,7 +540,10 @@ fn cmd_fmt(args: &[String]) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    let formatted = format_program(loaded.program.as_ref().unwrap());
+    let Some((program, _)) = loaded.ready() else {
+        return Ok(1);
+    };
+    let formatted = format_program(program);
     if opts.check_only {
         let differs = formatted != text;
         if opts.json {

@@ -26,7 +26,6 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Option<Span>,
     pub help: Option<String>,
-    pub notes: Vec<String>,
 }
 
 impl Diagnostic {
@@ -37,7 +36,6 @@ impl Diagnostic {
             message: message.into(),
             span: Some(span),
             help: None,
-            notes: Vec::new(),
         }
     }
 
@@ -48,7 +46,6 @@ impl Diagnostic {
             message: message.into(),
             span: Some(span),
             help: None,
-            notes: Vec::new(),
         }
     }
 
@@ -59,17 +56,11 @@ impl Diagnostic {
             message: message.into(),
             span: None,
             help: None,
-            notes: Vec::new(),
         }
     }
 
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
-        self
-    }
-
-    pub fn note(mut self, note: impl Into<String>) -> Self {
-        self.notes.push(note.into());
         self
     }
 
@@ -107,9 +98,6 @@ impl Diagnostic {
         if let Some(help) = &self.help {
             out.push_str(&format!("   = help: {help}\n"));
         }
-        for note in &self.notes {
-            out.push_str(&format!("   = note: {note}\n"));
-        }
         out
     }
 
@@ -134,10 +122,6 @@ impl Diagnostic {
             (
                 "help",
                 self.help.as_deref().map(Json::str).unwrap_or(Json::Null),
-            ),
-            (
-                "notes",
-                Json::arr(self.notes.iter().map(Json::str).collect()),
             ),
         ])
     }

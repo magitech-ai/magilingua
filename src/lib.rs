@@ -24,12 +24,15 @@ use diag::Diagnostic;
 use span::Source;
 use types::{Checked, Effect};
 
-/// Everything learned from loading one source file.
+/// Everything learned from loading one source file. Fields are
+/// private: the ready/error invariant (both `program` and `checked`
+/// present exactly when the load pipeline produced them) is encoded
+/// by [`Loaded::ready`], so callers never unwrap Options blindly.
 pub struct Loaded {
-    pub source: Source,
-    pub program: Option<ast::Program>,
-    pub checked: Option<Checked>,
-    pub diagnostics: Vec<Diagnostic>,
+    source: Source,
+    program: Option<ast::Program>,
+    checked: Option<Checked>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl Loaded {
@@ -37,8 +40,22 @@ impl Loaded {
         self.diagnostics.iter().any(|d| d.is_error())
     }
 
-    pub fn warnings(&self) -> Vec<&Diagnostic> {
-        self.diagnostics.iter().filter(|d| !d.is_error()).collect()
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// The program and its checked form, present exactly when the
+    /// load pipeline reached checking. `None` implies diagnostics
+    /// containing errors were recorded.
+    pub fn ready(&self) -> Option<(&ast::Program, &Checked)> {
+        match (&self.program, &self.checked) {
+            (Some(program), Some(checked)) => Some((program, checked)),
+            _ => None,
+        }
     }
 }
 

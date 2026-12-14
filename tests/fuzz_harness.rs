@@ -187,7 +187,7 @@ fn corpus_inputs() -> Vec<String> {
         let path = root.join("fuzz/corpus").join(seed);
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let diagnostics = magilingua::load("fuzz", &source).diagnostics;
+        let diagnostics = magilingua::load("fuzz", &source).diagnostics().to_vec();
         assert!(
             diagnostics
                 .iter()
@@ -240,7 +240,7 @@ fn run_case(input: &str, context: &str) {
     let result = catch_unwind(AssertUnwindSafe(|| magilingua::load("fuzz", input)));
     match result {
         Ok(loaded) => {
-            for diag in &loaded.diagnostics {
+            for diag in loaded.diagnostics() {
                 if let Some(span) = diag.span {
                     assert!(
                         span.start <= span.end && span.end <= input.len() + 1,
@@ -390,12 +390,12 @@ fn corpus_never_panics_and_is_deterministic() {
             run_case(input, &format!("corpus[{i}]"));
             // Determinism: the same input yields the same diagnostic codes.
             let first: Vec<String> = magilingua::load("fuzz", input)
-                .diagnostics
+                .diagnostics()
                 .iter()
                 .map(|d| d.code.clone())
                 .collect();
             let second: Vec<String> = magilingua::load("fuzz", input)
-                .diagnostics
+                .diagnostics()
                 .iter()
                 .map(|d| d.code.clone())
                 .collect();
