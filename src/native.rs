@@ -11,7 +11,9 @@
 //! payload sharing), and scalar/`Never`-sided `Result`/`Option`
 //! values (`Rc<RefCell<...>>`/generated structs mirroring
 //! aliasing; snapshot `for`), user function calls,
-//! while/for-range loops, if/match on scalars, `print`/`str`/
+//! while/for-range loops, if/match on scalars (including
+//! string-literal patterns via synthetic bindings + guards),
+//! `print`/`str`/
 //! `len`/`type_of`/`float`/`int`/`push`/`pop`/`range`/`get`/
 //! `has`/`set`/`keys`/`split`/`join`/`assert`/`assert_eq`
 //! builtins, string interpolation, contracts, and `?`
@@ -730,6 +732,10 @@ struct FnGen<'a> {
     expect: Option<STy>,
     ret: STy,
     counter: usize,
+    /// Synthetic equality guards accumulated by `gen_pattern`
+    /// for string-literal patterns in the arm currently being
+    /// generated (cleared/taken per match arm by `gen_match`).
+    str_pat_guards: Vec<String>,
 }
 
 fn compile_to_rust(
@@ -1559,6 +1565,7 @@ impl<'a> Gen<'a> {
                 expect: None,
                 ret: STy::Nil,
                 counter: 0,
+                str_pat_guards: Vec::new(),
             };
             for item in &program.items {
                 if let Item::Global(decl) = item {
@@ -1725,6 +1732,7 @@ impl<'a> Gen<'a> {
             loop_labels: Vec::new(),
             expect: None,
             counter: 0,
+            str_pat_guards: Vec::new(),
         };
         let mut params = String::from("st: &mut State");
         for (pname, pty, _) in &sig.params {
@@ -1872,6 +1880,7 @@ impl<'a> Gen<'a> {
             loop_labels: Vec::new(),
             expect: None,
             counter: 0,
+            str_pat_guards: Vec::new(),
         };
         let mut out = format!("fn mgf_test_{idx}(st: &mut State) -> R<()> {{\n");
         let body = fg.gen_block_stmts(
@@ -4045,6 +4054,7 @@ impl<'a> FnGen<'a> {
         let mut rust_arms = String::new();
         for arm in arms {
             self.scopes.push(BTreeMap::new());
+            self.str_pat_guards.clear();
             let pat = self.gen_pattern(&arm.pattern, sty.clone());
             let pat = match pat {
                 Ok(p) => p,
@@ -4053,7 +4063,10 @@ impl<'a> FnGen<'a> {
                     return Err(trap);
                 }
             };
-            let guard_s = match &arm.guard {
+            // Synthetic string-pattern guards are part of the
+            // pattern match and compose before any user guard.
+            let synth_guards = std::mem::take(&mut self.str_pat_guards);
+            let user_guard = match &arm.guard {
                 Some(guard) => {
                     let (g, gty) = match self.gen_expr(guard, operand_ctx) {
                         Ok(v) => v,
@@ -4066,9 +4079,15 @@ impl<'a> FnGen<'a> {
                         self.scopes.pop();
                         return Err(self.unsupported("non-Bool match guard", guard.span));
                     }
-                    format!(" if {g}")
+                    Some(g)
                 }
-                None => String::new(),
+                None => None,
+            };
+            let guard_s = match (synth_guards.is_empty(), user_guard) {
+                (true, None) => String::new(),
+                (true, Some(g)) => format!(" if {g}"),
+                (false, None) => format!(" if {}", synth_guards.join(" && ")),
+                (false, Some(g)) => format!(" if {} && {g}", synth_guards.join(" && ")),
             };
             let body = self.gen_expr(
                 &arm.body,
@@ -4181,6 +4200,27 @@ impl<'a> FnGen<'a> {
                     _ => {}
                 }
                 Err(self.unsupported("this pattern (native subset)", pattern.span()))
+            }
+            Pattern::Str(s, _) => {
+                if scrut_ty != STy::Str {
+                    return Err(
+                        self.unsupported("string pattern on a non-Str scrutinee", pattern.span())
+                    );
+                }
+                // Rust has no `String` literal patterns (and on
+                // `&str` the binding modes would change types):
+                // bind the value to a synthetic temp — the
+                // `mg_sp*` name cannot collide with user
+                // bindings, which are `v_`-prefixed, and is not
+                // registered in Magilingua scope — and let
+                // `gen_match` compose the equality as a guard.
+                // Works at any pattern depth (Option/Enum/Result
+                // payloads); the guard is pure, so composition
+                // order vs a user guard is unobservable except
+                // charges, of which the synthetic side has none.
+                let tmp = self.fresh("sp");
+                self.str_pat_guards.push(format!("{tmp} == {s:?}"));
+                Ok(tmp)
             }
             Pattern::Wild(_) => Ok("_".to_string()),
             other => Err(self.unsupported(

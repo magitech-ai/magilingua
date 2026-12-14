@@ -3955,6 +3955,79 @@ fn native_engine_try_never_unwrap() {
 }
 
 #[test]
+fn native_engine_str_pattern_match() {
+    // String-literal patterns (top-level and nested in
+    // Option/Result/Enum payloads) compile to synthetic
+    // bindings + guards; user guards compose after them.
+    let dir = TempDir::new("native-str-pattern");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn classify(s: Str) -> Str {\n",
+            " match s {\n",
+            "  \"hi\" => \"greeting\",\n",
+            "  \"bye\" => \"farewell\",\n",
+            "  other => f\"other:{other}\",\n",
+            " }\n",
+            "}\n",
+            "fn classify2(s: Str) -> Str {\n",
+            " match s {\n",
+            "  \"a\\nb\" => \"nl\",\n",
+            "  _ => \"other\",\n",
+            " }\n",
+            "}\n",
+            "fn outer(o: Option<Str>) -> Str {\n",
+            " match o {\n",
+            "  Some(\"hi\") => \"some-hi\",\n",
+            "  Some(x) => f\"some:{x}\",\n",
+            "  None => \"none\",\n",
+            " }\n",
+            "}\n",
+            "enum E { S(Str), N }\n",
+            "fn enum_s(e: E) -> Str {\n",
+            " match e {\n",
+            "  E.S(\"hi\") => \"enum-hi\",\n",
+            "  E.S(x) => f\"enum:{x}\",\n",
+            "  E.N => \"enum-n\",\n",
+            " }\n",
+            "}\n",
+            "fn g(s: Str, flag: Bool) -> Str {\n",
+            " match s {\n",
+            "  \"hi\" if flag => \"hi-flag\",\n",
+            "  \"hi\" => \"hi\",\n",
+            "  _ => \"other\",\n",
+            " }\n",
+            "}\n",
+            "fn main() {\n",
+            " print(classify(\"hi\"))\n",
+            " print(classify(\"bye\"))\n",
+            " print(classify(\"hey\"))\n",
+            " print(classify2(\"a\\nb\"))\n",
+            " print(classify2(\"ab\"))\n",
+            " print(outer(Some(\"hi\")))\n",
+            " print(outer(Some(\"yo\")))\n",
+            " print(outer(None))\n",
+            " print(enum_s(E.S(\"hi\")))\n",
+            " print(enum_s(E.S(\"zz\")))\n",
+            " print(enum_s(E.N))\n",
+            " print(g(\"hi\", true))\n",
+            " print(g(\"hi\", false))\n",
+            " print(g(\"yo\", true))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "greeting\nfarewell\nother:hey\nnl\nother\nsome-hi\nsome:yo\nnone\nenum-hi\nenum:zz\nenum-n\nhi-flag\nhi\nother\n"
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

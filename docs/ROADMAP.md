@@ -192,7 +192,9 @@ ease. Nothing here is implied to exist today.
       `?` follows the checker's Err-side compatibility (Ok
       payloads may convert; escape values are rebuilt at the
       enclosing function's return type, and `Never`-unwrapped
-      values are coerced to the return Ok type). A contract escape
+      values are coerced to the return Ok type; using such a
+      value at a different concrete type fails closed E0705).
+      A contract escape
       that would be consumed by a caller returning a different
       type (the tree walker type-puns it) fails closed E0705
       statically — the check is syntactic and conservative, so
@@ -201,6 +203,10 @@ ease. Nothing here is implied to exist today.
       prefix-mangled in generated Rust (`Self`/`crate`/`move`
       variants are safe). Non-scalar enum payloads and
       non-scalar `Result` sides remain E0705.
+      String-pattern slice (2026-12-14): string-literal match
+      patterns at any depth (scrutinee, `Option`/`Result`/enum
+      payloads) compile to synthetic bindings plus composed
+      guards; user guards run after them.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
