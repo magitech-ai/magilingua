@@ -5107,6 +5107,52 @@ fn native_engine_string_numeric_builtins() {
 }
 
 #[test]
+fn rand_int_full_range_all_engines() {
+    // Full-range rand_int: the u64 remainder can exceed
+    // i64::MAX; computing the offset in i128 keeps results
+    // in-range on every engine (previously the tree walker
+    // panicked the host in debug builds).
+    let dir = TempDir::new("rand-full-range");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let lo = 0 - 9223372036854775807 - 1\n",
+            " let hi = 9223372036854775807\n",
+            " let a = rand_int(lo, hi)\n",
+            " let b = rand_int(lo, hi)\n",
+            " print(str(a >= lo and a < hi))\n",
+            " print(str(b >= lo and b < hi))\n",
+            " print(str(a))\n",
+            " print(str(b))\n",
+            " print(str(rand_int(0, 100)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io,rand",
+                "--seed",
+                "42",
+            ],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(
+            stdout(&output),
+            "true\ntrue\n-2968352952645082208\n5206701389886729690\n46\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
