@@ -3665,6 +3665,229 @@ fn native_engine_contract_escape_mismatch_fail_closed() {
 }
 
 #[test]
+fn native_engine_try_ok_payload_conversion() {
+    // The checker (E0314) only requires Err-side compatibility:
+    // `?` may unwrap `Result<Int, E>` inside a function
+    // returning `Result<Str, E>`, and a `Result<Int, Never>`
+    // variable inside a `Result<Int, E>` function. Escape
+    // values are rebuilt at the return type.
+    let dir = TempDir::new("native-try-convert");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn to_str(x: Int) -> Result<Str, Str> { Ok(str(may(x)?)) }\n",
+            "fn keep(x: Int) -> Result<Int, Str> {\n",
+            " let r = Ok(x)\n",
+            " Ok(r?)\n",
+            "}\n",
+            "fn main() {\n",
+            " match to_str(-1) {\n",
+            "  Result.Ok(v) => print(v),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match to_str(3) {\n",
+            "  Result.Ok(v) => print(v),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match keep(4) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "err neg\n3\n4\n");
+}
+
+#[test]
+fn native_engine_enum_keyword_variants() {
+    // Magilingua identifiers that are Rust keywords (`Self`,
+    // `crate`, `move`) must not leak into generated Rust as
+    // keywords: generated variants are prefix-mangled.
+    let dir = TempDir::new("native-enum-keywords");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum E { Self(Int), Crate(Int), move(Int) }\n",
+            "fn main() {\n",
+            " print(str(E.Self(1)))\n",
+            " print(str(E.Crate(2)))\n",
+            " print(str(E.move(3)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "E.Self(1)\nE.Crate(2)\nE.move(3)\n");
+}
+
+#[test]
+fn native_engine_empty_enum() {
+    // A zero-variant enum generates an unreachable display arm
+    // instead of a non-exhaustive match rustc failure.
+    let dir = TempDir::new("native-enum-empty");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum E { }\nfn main() { print(\"hi\") }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "hi\n");
+}
+
+#[test]
+fn native_engine_try_option_in_contract() {
+    // Option contract escape: consumed as main's return value
+    // (discarded by the host), abandoning the rest of main.
+    let dir = TempDir::new("native-try-option-contract");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn find(xs: List<Int>) -> Option<Int> {\n",
+            " for x in xs {\n",
+            "  if x == 2 { return Some(x) }\n",
+            " }\n",
+            " None\n",
+            "}\n",
+            "fn g() -> Option<Int>\n",
+            "    requires find([1])? == 2\n",
+            "{ Some(9) }\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " match g() {\n",
+            "  Option.Some(v) => print(str(v)),\n",
+            "  Option.None => print(\"none\"),\n",
+            " }\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "before\n");
+}
+
+#[test]
+fn native_engine_try_in_while_cond() {
+    let dir = TempDir::new("native-try-while");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn step(n: Int) -> Result<Int, Str> { if n >= 3 { Err(\"stop\") } else { Ok(n) } }\n",
+            "fn run_all() -> Result<Int, Str> {\n",
+            " let mut n = 0\n",
+            " while step(n)? < 3 {\n",
+            "  n = n + 1\n",
+            " }\n",
+            " Ok(n)\n",
+            "}\n",
+            "fn main() {\n",
+            " match run_all() {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "err stop\n");
+}
+
+#[test]
+fn native_engine_body_try_ensures_run() {
+    // A body `?` escape becomes the function's result and its
+    // `ensures` run on it (here: trap E0502).
+    let dir = TempDir::new("native-try-ensures-body");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn run_it(x: Int) -> Result<Int, Str>\n",
+            "    ensures result == Ok(999)\n",
+            "{\n",
+            " let v = may(x)?\n",
+            " Ok(v)\n",
+            "}\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " let r = run_it(-1)\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(!output.status.success(), "got: {}", stdout(&output));
+    assert!(
+        stdout(&output).contains("before"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("E0502"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_test_body_contract_escape() {
+    // A contract escape reaching a test body is a pass (the
+    // rest of the test body is abandoned), like tree Return.
+    let dir = TempDir::new("native-test-escape");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+            "fn guarded() -> Result<Int, Str>\n",
+            "    requires may(2)? == 1\n",
+            "{ Ok(1) }\n",
+            "test \"escapes\" {\n",
+            " let r = guarded()\n",
+            " assert_eq(1, 2)\n",
+            "}\n",
+            "fn main() { print(\"main\") }\n",
+        ),
+    );
+    let output = run(
+        &["test", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("escapes"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

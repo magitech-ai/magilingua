@@ -189,10 +189,16 @@ ease. Nothing here is implied to exist today.
       the function's return value with its `ensures` still
       running; contract `?` escapes bypass the contract's
       function and are consumed at the first caller boundary.
-      A contract escape that would be consumed by a caller
-      returning a different type (the tree walker type-puns it)
-      fails closed E0705 statically, as does one reaching
-      `main`'s `ensures`. Non-scalar enum payloads and
+      `?` follows the checker's Err-side compatibility (Ok
+      payloads may convert; escape values are rebuilt at the
+      enclosing function's return type). A contract escape
+      that would be consumed by a caller returning a different
+      type (the tree walker type-puns it) fails closed E0705
+      statically — the check is syntactic and conservative, so
+      it may also reject dynamically safe programs — as does
+      one reaching `main`'s `ensures`. Variant names are
+      prefix-mangled in generated Rust (`Self`/`crate`/`move`
+      variants are safe). Non-scalar enum payloads and
       non-scalar `Result` sides remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
