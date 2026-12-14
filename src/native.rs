@@ -4,11 +4,14 @@
 //! subprocess, mapping its trap protocol back to `RunResult`.
 //!
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
-//! `Nil`/`Str` values (owned `String`s; reads clone, since
-//! Magilingua values are shared), user function calls,
+//! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
+//! since Magilingua values are shared), user function calls,
 //! while/for-range loops, if/match on scalars, `print`/`str`/
-//! `len`(Str)/`type_of`/`assert`/`assert_eq` builtins, string
-//! interpolation, and contracts. The tree walker and VM remain the
+//! `len`(Str)/`type_of`/`float`/`int`/`assert`/`assert_eq`
+//! builtins, string interpolation, and contracts. Float
+//! rendering is a byte-exact port of the runtime's
+//! `format_float`; NaN ordering traps E0611 like the tree
+//! walker's `compare_values`. The tree walker and VM remain the
 //! differential oracles; generated-code trap *points* for the
 //! step budget follow the native tick policy (per arithmetic
 //! op, per call, per loop iteration), the same documented
@@ -22,8 +25,8 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0701, E0702, E0704,
-    E0705,
+    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0611, E0701, E0702,
+    E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
@@ -32,6 +35,7 @@ use crate::types::{Checked, Effect, Type};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum STy {
     Int,
+    Float,
     Bool,
     Nil,
     /// Diverging expression (return/break-terminated block);
@@ -47,6 +51,7 @@ impl STy {
     fn rust(self) -> &'static str {
         match self {
             STy::Int => "i64",
+            STy::Float => "f64",
             STy::Bool => "bool",
             STy::Nil => "()",
             STy::Never => "!",
@@ -56,6 +61,7 @@ impl STy {
     fn default_expr(self) -> &'static str {
         match self {
             STy::Int => "0",
+            STy::Float => "0.0",
             STy::Str => "String::new()",
             STy::Bool => "false",
             STy::Nil | STy::Never => "()",
@@ -66,6 +72,7 @@ impl STy {
 fn subset_ty(ty: &Type) -> Option<STy> {
     match ty {
         Type::Int => Some(STy::Int),
+        Type::Float => Some(STy::Float),
         Type::Bool => Some(STy::Bool),
         Type::Nil => Some(STy::Nil),
         Type::Str => Some(STy::Str),
@@ -534,6 +541,55 @@ fn mgh_write(st: &mut State, s: &str) -> R<()> {
     let _ = writeln!(st.out, "{}", s);
     Ok(())
 }
+fn mgh_fadd(st: &mut State, a: f64, b: f64, start: usize, end: usize) -> R<f64> {
+    mgh_tick(st, start, end)?;
+    Ok(a + b)
+}
+fn mgh_fsub(st: &mut State, a: f64, b: f64, start: usize, end: usize) -> R<f64> {
+    mgh_tick(st, start, end)?;
+    Ok(a - b)
+}
+fn mgh_fmul(st: &mut State, a: f64, b: f64, start: usize, end: usize) -> R<f64> {
+    mgh_tick(st, start, end)?;
+    Ok(a * b)
+}
+fn mgh_fdiv(st: &mut State, a: f64, b: f64, start: usize, end: usize) -> R<f64> {
+    mgh_tick(st, start, end)?;
+    Ok(a / b)
+}
+// kind: 0=Lt 1=Le 2=Gt 3=Ge. NaN operands trap E0611 exactly
+// like the tree walker's compare_values None path.
+fn mgh_ford_cmp(a: f64, b: f64, kind: u8, start: usize, end: usize) -> R<bool> {
+    use std::cmp::Ordering;
+    match a.partial_cmp(&b) {
+        None => Err(MgTrap::coded(__MG_E0611__, "cannot order `Float` and `Float`", start, end, None)),
+        Some(Ordering::Less) => Ok(kind == 0 || kind == 1),
+        Some(Ordering::Equal) => Ok(kind == 1 || kind == 3),
+        Some(Ordering::Greater) => Ok(kind == 2 || kind == 3),
+    }
+}
+fn mgh_str_float(v: f64) -> String {
+    if !v.is_finite() {
+        return "0.0".to_string();
+    }
+    if v.fract() == 0.0 && v.abs() < 1e16 {
+        format!("{v:.1}")
+    } else {
+        let rendered = format!("{v}");
+        if rendered.contains('.') || rendered.contains('e') || rendered.contains('E') {
+            rendered
+        } else {
+            format!("{rendered}.0")
+        }
+    }
+}
+fn mgh_to_int(a: f64, start: usize, end: usize) -> R<i64> {
+    if a.is_finite() && a >= i64::MIN as f64 && a <= i64::MAX as f64 {
+        Ok(a as i64)
+    } else {
+        Err(MgTrap::coded(__MG_E0601__, format!("float {a} is outside the Int range"), start, end, None))
+    }
+}
 fn mgh_str_int(v: i64) -> String { v.to_string() }
 fn mgh_str_bool(v: bool) -> String { v.to_string() }
 fn mgh_escape_field(s: &str) -> String {
@@ -568,7 +624,9 @@ impl<'a> Gen<'a> {
             .replace("__MG_E0602__", &format!("\"{E0602}\""))
             .replace("__MG_E0702__", &format!("\"{E0702}\""))
             .replace("__MG_E0401__", &format!("\"{E0401}\""))
-            .replace("__MG_E0704__", &format!("\"{E0704}\""));
+            .replace("__MG_E0704__", &format!("\"{E0704}\""))
+            .replace("__MG_E0611__", &format!("\"{E0611}\""))
+            .replace("__MG_E0601__", &format!("\"{E0601}\""));
         out.push_str(&prelude_tail);
         // User functions.
         for item in &program.items {
@@ -925,6 +983,18 @@ impl<'a> FnGen<'a> {
 }
 
 impl<'a> FnGen<'a> {
+    fn float_lit(v: f64) -> String {
+        if v.is_nan() {
+            "f64::NAN".to_string()
+        } else if v == f64::INFINITY {
+            "f64::INFINITY".to_string()
+        } else if v == f64::NEG_INFINITY {
+            "f64::NEG_INFINITY".to_string()
+        } else {
+            format!("{v:?}")
+        }
+    }
+
     fn int_lit(v: i64) -> String {
         if v == i64::MIN {
             "i64::MIN".to_string()
@@ -1217,6 +1287,7 @@ impl<'a> FnGen<'a> {
         };
         match &expr.kind {
             ExprKind::Int(v) => Ok((Self::int_lit(*v), STy::Int)),
+            ExprKind::Float(v) => Ok((Self::float_lit(*v), STy::Float)),
             ExprKind::Bool(v) => Ok((v.to_string(), STy::Bool)),
             ExprKind::Str(s) => Ok((
                 format!(
@@ -1258,6 +1329,7 @@ impl<'a> FnGen<'a> {
                 let (e, ty) = self.gen_expr(operand, operand_ctx)?;
                 match (op, ty) {
                     (UnOp::Not, STy::Bool) => Ok((format!("!({e})"), STy::Bool)),
+                    (UnOp::Neg, STy::Float) => Ok((format!("-({e})"), STy::Float)),
                     (UnOp::Neg, STy::Int) => {
                         let vt = self.fresh("l");
                         Ok((
@@ -1322,7 +1394,13 @@ impl<'a> FnGen<'a> {
                                     let tmp = self.fresh("p");
                                     stmts.push_str(&format!("let {tmp} = {e}; "));
                                     fmt.push_str("{}");
-                                    temps.push(tmp);
+                                    // Floats render via the
+                                    // format_float port, not Display.
+                                    temps.push(if ty == STy::Float {
+                                        format!("mgh_str_float({tmp})")
+                                    } else {
+                                        tmp
+                                    });
                                 }
                             }
                         }
@@ -1375,14 +1453,31 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str) {
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float) {
                     return Err(self.unsupported("comparison of these types", span));
                 }
                 let sym = if op == BinOp::Eq { "==" } else { "!=" };
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if !matches!((lt, rt), (STy::Int, STy::Int) | (STy::Str, STy::Str)) {
+                if (lt, rt) == (STy::Float, STy::Float) {
+                    let lt2 = self.fresh("l");
+                    let rt2 = self.fresh("r");
+                    let kind = match op {
+                        BinOp::Lt => 0,
+                        BinOp::Le => 1,
+                        BinOp::Gt => 2,
+                        _ => 3,
+                    };
+                    let (s2, e2) = (span.start, span.end);
+                    return Ok((
+                        format!(
+                            "{{ let {lt2} = {l}; let {rt2} = {r}; mgh_ford_cmp({lt2}, {rt2}, {kind}, {s2}, {e2})? }}"
+                        ),
+                        STy::Bool,
+                    ));
+                }
+                if (lt, rt) != (STy::Int, STy::Int) && (lt, rt) != (STy::Str, STy::Str) {
                     return Err(self.unsupported("ordering of these operands", span));
                 }
                 let sym = match op {
@@ -1404,6 +1499,24 @@ impl<'a> FnGen<'a> {
                         "{{ let {lt2} = {l}; let {rt2} = {r}; let mut {mt} = {lt2}; {mt}.push_str(&{rt2}); mgh_charge(st, 16 + {mt}.len() as u64, {s}, {e})?; {mt} }}"
                     ),
                     STy::Str,
+                ))
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div
+                if lt == STy::Float && rt == STy::Float =>
+            {
+                let helper = match op {
+                    BinOp::Add => "mgh_fadd",
+                    BinOp::Sub => "mgh_fsub",
+                    BinOp::Mul => "mgh_fmul",
+                    _ => "mgh_fdiv",
+                };
+                let lt2 = self.fresh("l");
+                let rt2 = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {l}; let {rt2} = {r}; {helper}(st, {lt2}, {rt2}, {s}, {e})? }}"
+                    ),
+                    STy::Float,
                 ))
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
@@ -1534,6 +1647,7 @@ impl<'a> FnGen<'a> {
                 let st2 = self.fresh("s");
                 let rendered = match aty {
                     STy::Int => format!("mgh_str_int({at})"),
+                    STy::Float => format!("mgh_str_float({at})"),
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
                     STy::Str => format!("{at}.to_string()"),
@@ -1563,20 +1677,26 @@ impl<'a> FnGen<'a> {
                 }
                 let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
                 let (re, rt) = self.gen_expr(&args[1].value, operand_ctx)?;
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str) {
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float) {
                     return Err(self.unsupported("`assert_eq` on these types", span));
                 }
                 // Tree messages render operands with debug():
                 // strings are raw-quoted ("...") with NO escaping
-                // (unlike Rust {:?}); Int/Bool debug == display.
+                // (unlike Rust {:?}); Int/Bool debug == display;
+                // Float renders via the format_float port.
                 let (oa, ob) = if lt == STy::Str {
                     ("\\\"{}\\\"", "\\\"{}\\\"")
                 } else {
                     ("{}", "{}")
                 };
+                let (fa, fb) = if lt == STy::Float {
+                    ("mgh_str_float(mg_a)", "mgh_str_float(mg_b)")
+                } else {
+                    ("mg_a", "mg_b")
+                };
                 Ok((
                     format!(
-                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {oa} != {ob}\", mg_a, mg_b); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
+                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {oa} != {ob}\", {fa}, {fb}); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
                 ))
@@ -1600,6 +1720,7 @@ impl<'a> FnGen<'a> {
                 let (ae, aty) = one_arg(self)?;
                 let label = match aty {
                     STy::Int => "Int",
+                    STy::Float => "Float",
                     STy::Bool => "Bool",
                     STy::Nil => "Nil",
                     STy::Str => "Str",
@@ -1613,6 +1734,38 @@ impl<'a> FnGen<'a> {
                     ),
                     STy::Str,
                 ))
+            }
+            Builtin::Float => {
+                let (ae, aty) = one_arg(self)?;
+                if !matches!(aty, STy::Int | STy::Float) {
+                    return Err(
+                        self.unsupported("`float` of a non-numeric value", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                Ok((
+                    format!("{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; {at} as f64 }}"),
+                    STy::Float,
+                ))
+            }
+            Builtin::Int => {
+                let (ae, aty) = one_arg(self)?;
+                let at = self.fresh("a");
+                let vt = self.fresh("r");
+                let expr = match aty {
+                    STy::Int => {
+                        format!("{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; {at} }}")
+                    }
+                    STy::Float => format!(
+                        "{{ let {at} = {ae}; let {vt} = mgh_to_int({at}, {s}, {e})?; mgh_charge(st, 16, {s}, {e})?; {vt} }}"
+                    ),
+                    _ => {
+                        return Err(
+                            self.unsupported("`int` of a non-numeric value", args[0].value.span)
+                        );
+                    }
+                };
+                Ok((expr, STy::Int))
             }
             other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
         }
@@ -1631,7 +1784,7 @@ impl<'a> FnGen<'a> {
             in_contract: ctx.in_contract,
         };
         let (se, sty) = self.gen_expr(scrutinee, operand_ctx)?;
-        if !matches!(sty, STy::Int | STy::Bool | STy::Str) {
+        if !matches!(sty, STy::Int | STy::Bool | STy::Str | STy::Float) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
         let tmp = self.fresh("scrut");
@@ -1714,6 +1867,14 @@ impl<'a> FnGen<'a> {
                     );
                 }
                 Ok(v.to_string())
+            }
+            Pattern::Float(v, _) => {
+                if scrut_ty != STy::Float {
+                    return Err(
+                        self.unsupported("Float pattern on a non-Float scrutinee", pattern.span())
+                    );
+                }
+                Ok(Self::float_lit(*v))
             }
             Pattern::Bind(name, _) => {
                 self.bind(name, scrut_ty);

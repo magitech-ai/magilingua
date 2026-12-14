@@ -2243,7 +2243,10 @@ fn native_engine_ineligible_programs_fail_closed() {
             "list",
             "fn main() {\n let xs = [1, 2]\n print(str(len(xs)))\n}\n",
         ),
-        ("float", "fn main() { print(str(1.5)) }\n"),
+        (
+            "record",
+            "type P = { x: Int }\nfn main() {\n let p = P(x: 1)\n print(str(p.x))\n}\n",
+        ),
         (
             "map",
             "fn main() {\n let m = [\"a\": 1]\n print(str(len(m)))\n}\n",
@@ -2565,6 +2568,108 @@ fn native_engine_str_assert_eq_raw_quoting() {
         "raw-quoted message expected: {}",
         stdout(&output)
     );
+}
+
+#[test]
+fn native_engine_float_formatting_parity() {
+    // str(Float) renders exactly like the tree walker's
+    // format_float (integral floats keep ".0", non-finite
+    // values render "0.0").
+    let dir = TempDir::new("native-float-fmt");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " print(str(1.0))\n",
+            " print(str(1e16))\n",
+            " print(str(0.1 + 0.2))\n",
+            " print(str(-0.0))\n",
+            " print(str(1.0 / 0.0))\n",
+            " print(str(0.0 / 0.0))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "1.0\n10000000000000000.0\n0.30000000000000004\n-0.0\n0.0\n0.0\n"
+    );
+}
+
+#[test]
+fn native_engine_float_nan_ordering_traps() {
+    let dir = TempDir::new("native-float-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let x = 0.0 / 0.0\n print(str(x < 1.0))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0611"), "got: {out}");
+    assert!(
+        out.contains("cannot order `Float` and `Float`"),
+        "got: {out}"
+    );
+}
+
+#[test]
+fn native_engine_float_conversions_and_match() {
+    let dir = TempDir::new("native-float-conv");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn area(r: Float) -> Float { 3.14159 * r * r }\n",
+            "fn main() {\n",
+            " print(str(int(2.7)))\n",
+            " print(str(float(3)))\n",
+            " print(str(int(area(2.0))))\n",
+            " let r = match 1.5 {\n",
+            "  1.5 => \"one-five\",\n",
+            "  _ => \"other\",\n",
+            " }\n",
+            " print(r)\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "2\n3.0\n12\none-five\n");
+
+    let file = dir.write(
+        "overflow.magilingua",
+        "fn main() { print(str(int(1e30))) }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0601"), "got: {out}");
+    assert!(out.contains("outside the Int range"), "got: {out}");
 }
 
 #[test]
