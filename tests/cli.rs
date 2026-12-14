@@ -709,7 +709,7 @@ fn allocation_budget_charges_printed_output() {
     assert!(
         text.contains("\"code\":\"E0704\""),
         "got: {}",
-        text[..300.min(text.len())].to_string()
+        &text[..300.min(text.len())]
     );
 }
 
@@ -738,7 +738,7 @@ fn allocation_budget_charges_map_key_clones() {
     assert!(
         text.contains("\"code\":\"E0704\""),
         "got: {}",
-        text[..300.min(text.len())].to_string()
+        &text[..300.min(text.len())]
     );
 }
 
