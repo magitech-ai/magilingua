@@ -2248,8 +2248,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "type P = { x: Int }\nfn main() {\n let p = P(x: 1)\n print(str(p.x))\n}\n",
         ),
         (
-            "map",
-            "fn main() {\n let m = [\"a\": 1]\n print(str(len(m)))\n}\n",
+            "map-in-list",
+            "fn main() {\n let xs = [[\"a\": 1]]\n print(str(xs))\n}\n",
         ),
         (
             "try-result",
@@ -2883,6 +2883,180 @@ fn native_engine_empty_list_contexts() {
     );
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(stdout(&output), "true\nList\nhi\n[\"x\"]\n");
+}
+
+#[test]
+fn native_engine_map_basics_and_wordcount() {
+    // Maps (get/has/set/keys/display/type_of) plus the shipped
+    // wordcount example end-to-end under the native backend.
+    let dir = TempDir::new("native-map-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let mut m = [\"b\": 2, \"a\": 1]\n",
+            " set(m, \"c\", 3)\n",
+            " print(str(m))\n",
+            " print(str(get(m, \"a\")))\n",
+            " print(str(has(m, \"c\")))\n",
+            " print(str(keys(m)))\n",
+            " print(type_of(m))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[\"a\": 1, \"b\": 2, \"c\": 3]\nOption.Some(1)\ntrue\n[\"a\", \"b\", \"c\"]\nMap\n"
+    );
+
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/wordcount.magilingua");
+    let output = run(
+        &["run", example.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "top: the\ndistinct: 7\n");
+}
+
+#[test]
+fn native_engine_map_charge_boundary_and_missing_key() {
+    // print(str(["a": 1])) charges 146 in total on both engines
+    // (key charge per entry, literal total, str/print/results).
+    let dir = TempDir::new("native-map-charge");
+    let file = dir.write("prog.magilingua", "fn main() { print(str([\"a\": 1])) }\n");
+    for (budget, ok) in [("145", false), ("146", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("146 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+
+    let file = dir.write(
+        "missing.magilingua",
+        "fn main() {\n let m = [\"a\": 1]\n print(str(m[\"z\"]))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0604"), "got: {out}");
+    assert!(out.contains("map has no key \\\"z\\\""), "got: {out}");
+}
+
+#[test]
+fn native_engine_map_literal_mg_map_strings() {
+    // String contents resembling the map-temp placeholder must
+    // survive codegen verbatim (no text substitution over
+    // generated chunks).
+    let dir = TempDir::new("native-map-mgmap");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let m = [\"mg_map_x\": \"mg_map_hello\"]\n print(str(m))\n print(str(get(m, \"mg_map_x\")))\n}\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[\"mg_map_x\": \"mg_map_hello\"]\nOption.Some(\"mg_map_hello\")\n"
+    );
+}
+
+#[test]
+fn native_engine_map_float_key_fail_closed() {
+    // Float keys are outside the native subset: clean E0705,
+    // never a host panic.
+    let dir = TempDir::new("native-map-floatkey");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let m: Map<Float, Int> = [:]\n print(str(get(m, 1.5)))\n}\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0705"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_map_diverging_value_interp() {
+    // A map whose values all diverge must not panic codegen
+    // (value type falls back to expect/placeholder).
+    let dir = TempDir::new("native-map-diverge");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn f() -> Int {\n let m: Map<Str, Int> = [\"k\": { return 7 }]\n print(f\"{m}\")\n 0\n}\nfn main() { print(str(f())) }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "7\n");
+}
+
+#[test]
+fn native_engine_join_empty_list() {
+    let dir = TempDir::new("native-join-empty");
+    let file = dir.write("prog.magilingua", "fn main() { print(join([], \"-\")) }\n");
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "\n");
 }
 
 #[test]

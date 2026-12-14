@@ -162,6 +162,14 @@ ease. Nothing here is implied to exist today.
       Some/None match), `range()` as a value, concat,
       equality, display/`type_of` — with byte-exact charge
       parity. Nested lists remain E0705.
+      Map slice (2026-12-14): `Map<K, V>` with scalar
+      keys/values (`Rc<RefCell<BTreeMap<MgKey, V>>>` mirroring
+      aliasing and Bool<Int<Str key order), literals, index/
+      assign, `get`/`has`/`set`/`keys`, `len`, display
+      (`[]` when empty), `ptr_eq`-shortcut equality, plus
+      `split`/`join` — with byte-exact charge parity
+      (wordcount example runs natively). Map/List values and
+      nested lists remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
