@@ -716,6 +716,353 @@ pub fn run_test(
     }
 }
 
+/// Host capabilities builtin execution needs. The tree-walking
+/// interpreter is the first adapter; the bytecode VM (next
+/// landing) is the second — one execution definition shared by
+/// both engines so builtin semantics and charges cannot drift.
+pub(crate) trait BuiltinHost {
+    fn require_effect(&mut self, effect: Effect, span: Span) -> Result<(), Control>;
+    fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control>;
+    fn charge_key(&mut self, key: &Value, span: Span) -> Result<(), Control>;
+    fn tick(&mut self, span: Span) -> Result<(), Control>;
+    fn output(&mut self) -> &mut String;
+    fn fs_root(&self) -> &std::path::Path;
+    fn rng_state(&mut self) -> &mut u64;
+
+    /// xorshift64*: deterministic per seed, shared by all engines.
+    fn next_rand(&mut self) -> u64 {
+        let state = self.rng_state();
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+impl BuiltinHost for Interpreter<'_> {
+    fn require_effect(&mut self, effect: Effect, span: Span) -> Result<(), Control> {
+        Interpreter::require_effect(self, effect, span).map_err(Control::Trap)
+    }
+
+    fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control> {
+        Interpreter::charge(self, bytes, span)
+    }
+
+    fn charge_key(&mut self, key: &Value, span: Span) -> Result<(), Control> {
+        Interpreter::charge_key(self, key, span)
+    }
+
+    fn tick(&mut self, span: Span) -> Result<(), Control> {
+        self.tick(span).map_err(Control::Trap)
+    }
+
+    fn output(&mut self) -> &mut String {
+        &mut self.output
+    }
+
+    fn fs_root(&self) -> &std::path::Path {
+        &self.policy.fs_root
+    }
+
+    fn rng_state(&mut self) -> &mut u64 {
+        &mut self.rng_state
+    }
+}
+
+fn execute_builtin<H: BuiltinHost>(
+    host: &mut H,
+    builtin: Builtin,
+    args: &[Value],
+    arg_spans: &[Span],
+    span: Span,
+) -> EvalResult {
+    debug_assert_eq!(args.len(), arg_spans.len(), "args and spans are parallel");
+    let name = builtin.name();
+    if let Some(effect) = builtin.effect() {
+        host.require_effect(effect, span)?;
+    }
+    // Callers append a Nil sentinel as the last element;
+    // out-of-range reads clamp to it (see eval_builtin).
+    let arg = |index: usize| -> &Value { &args[index.min(args.len() - 1)] };
+    match builtin {
+        Builtin::Print => {
+            let rendered = arg(0).display();
+            host.charge(16 + rendered.len() as u64, span)?;
+            host.output().push_str(&rendered);
+            host.output().push('\n');
+            Ok(Value::Nil)
+        }
+        Builtin::Str => Ok(Value::str(arg(0).display())),
+        Builtin::TypeOf => Ok(Value::str(value_type_label(arg(0)))),
+        Builtin::Len => match arg(0) {
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+            Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
+            Value::Map(map) => Ok(Value::Int(map.borrow().len() as i64)),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Push => match arg(0) {
+            Value::List(items) => {
+                items.borrow_mut().push(arg(1).clone());
+                Ok(Value::Nil)
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Pop => match arg(0) {
+            Value::List(items) => Ok(pop_value(items)),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Get => match arg(0) {
+            Value::Map(map) => {
+                host.charge_key(arg(1), arg_spans[1])?;
+                let key = map_key(arg(1), arg_spans[1])?;
+                Ok(Value::Option(map.borrow().get(&key).cloned().map(Box::new)))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Set => match arg(0) {
+            Value::Map(map) => {
+                host.charge_key(arg(1), arg_spans[1])?;
+                let key = map_key(arg(1), arg_spans[1])?;
+                map.borrow_mut().insert(key, arg(2).clone());
+                Ok(Value::Nil)
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Keys => match arg(0) {
+            Value::Map(map) => {
+                let keys: Vec<Value> = map
+                    .borrow()
+                    .keys()
+                    .map(|key| match key {
+                        MapKey::Bool(b) => Value::Bool(*b),
+                        MapKey::Int(v) => Value::Int(*v),
+                        MapKey::Str(s) => Value::str(s.clone()),
+                    })
+                    .collect();
+                Ok(Value::list(keys))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Has => match arg(0) {
+            Value::Map(map) => {
+                host.charge_key(arg(1), arg_spans[1])?;
+                let key = map_key(arg(1), arg_spans[1])?;
+                Ok(Value::Bool(map.borrow().contains_key(&key)))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Join => match (arg(0), arg(1)) {
+            (Value::List(items), Value::Str(separator)) => {
+                let parts: Vec<String> = items
+                    .borrow()
+                    .iter()
+                    .map(|item| match item {
+                        Value::Str(s) => (**s).clone(),
+                        other => other.display(),
+                    })
+                    .collect();
+                Ok(Value::str(parts.join(separator)))
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Split => match (arg(0), arg(1)) {
+            (Value::Str(text), Value::Str(separator)) => {
+                let parts: Vec<Value> = if separator.is_empty() {
+                    text.chars().map(|c| Value::str(c.to_string())).collect()
+                } else {
+                    text.split(separator.as_str())
+                        .map(|piece| Value::str(piece.to_string()))
+                        .collect()
+                };
+                Ok(Value::list(parts))
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Trim => match arg(0) {
+            Value::Str(s) => Ok(Value::str(s.trim().to_string())),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Contains => str_predicate(name, arg(0), arg(1), span, |s, part| s.contains(part)),
+        Builtin::StartsWith => {
+            str_predicate(name, arg(0), arg(1), span, |s, part| s.starts_with(part))
+        }
+        Builtin::EndsWith => str_predicate(name, arg(0), arg(1), span, |s, part| s.ends_with(part)),
+        Builtin::Chars => match arg(0) {
+            Value::Str(s) => Ok(Value::list(
+                s.chars().map(|c| Value::str(c.to_string())).collect(),
+            )),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ParseInt => match arg(0) {
+            Value::Str(s) => Ok(Value::Option(
+                s.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .map(|v| Box::new(Value::Int(v))),
+            )),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ParseFloat => match arg(0) {
+            Value::Str(s) => Ok(Value::Option(
+                s.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| Box::new(Value::Float(v))),
+            )),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Abs => match arg(0) {
+            Value::Int(v) => v
+                .checked_abs()
+                .map(Value::Int)
+                .ok_or_else(|| Control::Trap(overflow_trap(span))),
+            Value::Float(v) => Ok(Value::Float(v.abs())),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Min | Builtin::Max => {
+            let order = compare_values(arg(0), arg(1)).ok_or_else(|| {
+                Trap::new(
+                    E0611,
+                    format!("`{name}` cannot compare its arguments"),
+                    span,
+                )
+            })?;
+            let pick_first = if builtin == Builtin::Min {
+                order != std::cmp::Ordering::Greater
+            } else {
+                order != std::cmp::Ordering::Less
+            };
+            Ok(if pick_first {
+                arg(0).clone()
+            } else {
+                arg(1).clone()
+            })
+        }
+        Builtin::Range => match (arg(0), arg(1)) {
+            (Value::Int(start), Value::Int(end)) => {
+                let mut items = Vec::new();
+                let mut current = *start;
+                while current < *end {
+                    items.push(Value::Int(current));
+                    match current.checked_add(1) {
+                        Some(next) => current = next,
+                        None => break,
+                    }
+                    host.tick(span)?;
+                }
+                Ok(Value::list(items))
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Assert => match arg(0) {
+            Value::Bool(true) => Ok(Value::Nil),
+            Value::Bool(false) => Err(Control::Trap(Trap::new(E0503, "assertion failed", span))),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::AssertEq => {
+            if values_equal(arg(0), arg(1), span)? {
+                Ok(Value::Nil)
+            } else {
+                let message = format!("assertion failed: {} != {}", arg(0).debug(), arg(1).debug());
+                host.charge(message.len() as u64, span)?;
+                Err(Control::Trap(Trap::new(E0503, message, span)))
+            }
+        }
+        Builtin::Panic => Err(Control::Trap(Trap::new(
+            E0605,
+            match arg(0) {
+                Value::Str(s) => (**s).clone(),
+                other => other.display(),
+            },
+            span,
+        ))),
+        Builtin::Float => match arg(0) {
+            Value::Int(v) => Ok(Value::Float(*v as f64)),
+            Value::Float(v) => Ok(Value::Float(*v)),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::Int => match arg(0) {
+            Value::Float(v) => {
+                if v.is_finite() && *v >= i64::MIN as f64 && *v <= i64::MAX as f64 {
+                    Ok(Value::Int(*v as i64))
+                } else {
+                    Err(Control::Trap(Trap::new(
+                        E0601,
+                        format!("float {v} is outside the Int range"),
+                        span,
+                    )))
+                }
+            }
+            Value::Int(v) => Ok(Value::Int(*v)),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ClockMs => {
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            Ok(Value::Int(millis))
+        }
+        Builtin::RandInt => match (arg(0), arg(1)) {
+            (Value::Int(low), Value::Int(high)) => {
+                if high <= low {
+                    return Err(Control::Trap(Trap::new(
+                        E0611,
+                        format!("`rand_int` requires low < high, found [{low}, {high})"),
+                        span,
+                    )));
+                }
+                let span_width = (*high as i128 - *low as i128) as u64;
+                let offset = (host.next_rand() % span_width) as i64;
+                Ok(Value::Int(low + offset))
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ReadFile => match arg(0) {
+            Value::Str(path) => match open_under_root(host.fs_root(), path, span, false) {
+                Ok(mut file) => {
+                    let mut contents = String::new();
+                    match file.read_to_string(&mut contents) {
+                        Ok(_) => Ok(Value::Result(true, Box::new(Value::str(contents)))),
+                        Err(error) => Ok(Value::Result(
+                            false,
+                            Box::new(Value::str(format!("{error}"))),
+                        )),
+                    }
+                }
+                Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
+                Err(FsOpenError::Io(error)) => Ok(Value::Result(
+                    false,
+                    Box::new(Value::str(format!("{error}"))),
+                )),
+            },
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::WriteFile => match (arg(0), arg(1)) {
+            (Value::Str(path), Value::Str(contents)) => {
+                match open_under_root(host.fs_root(), path, span, true) {
+                    Ok(mut file) => match file.write_all(contents.as_bytes()) {
+                        Ok(()) => Ok(Value::Result(true, Box::new(Value::Nil))),
+                        Err(error) => Ok(Value::Result(
+                            false,
+                            Box::new(Value::str(format!("{error}"))),
+                        )),
+                    },
+                    Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
+                    Err(FsOpenError::Io(error)) => Ok(Value::Result(
+                        false,
+                        Box::new(Value::str(format!("{error}"))),
+                    )),
+                }
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+    }
+}
+
 impl<'a> Interpreter<'a> {
     pub(crate) fn new(program: &'a Program, checked: &'a Checked, policy: Policy) -> Self {
         let mut functions = BTreeMap::new();
@@ -1760,16 +2107,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn next_rand(&mut self) -> u64 {
-        // xorshift64*: deterministic across runs for a given seed.
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
     // --------------------------------------------------------------- builtins
 
     /// Builtins charge their result under the allocation model
@@ -1778,16 +2115,11 @@ impl<'a> Interpreter<'a> {
     /// charged after execution: a trap here discards the run, so
     /// the mutation-then-trap order is unobservable.
     fn eval_builtin(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> EvalResult {
-        let result = self.eval_builtin_inner(builtin, args, span)?;
-        self.charge_for(&result, span)?;
-        if builtin == Builtin::Push {
-            self.charge(8, span)?;
-        }
-        Ok(result)
-    }
-
-    fn eval_builtin_inner(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> EvalResult {
-        let name = builtin.name();
+        // Effect gate before argument evaluation (denied builtins
+        // must not evaluate their arguments — pinned by
+        // denied_builtin_traps_before_evaluating_its_arguments).
+        // execute_builtin re-checks through the host trait for
+        // engines whose callers evaluate args differently.
         if let Some(effect) = builtin.effect() {
             self.require_effect(effect, span)?;
         }
@@ -1795,296 +2127,18 @@ impl<'a> Interpreter<'a> {
         for arg in args {
             values.push(self.eval(&arg.value)?);
         }
-        // Sentinel slot: out-of-range args read as Nil without a
-        // temporary (static promotion no longer applies now that
-        // Value implements Drop).
+        // Sentinel slot: out-of-range reads in execute_builtin
+        // clamp to this Nil (static promotion no longer applies
+        // now that Value implements Drop).
         values.push(Value::Nil);
-        let sentinel = values.len() - 1;
-        let arg = |index: usize| -> &Value { &values[index.min(sentinel)] };
-        match builtin {
-            Builtin::Print => {
-                let rendered = arg(0).display();
-                self.charge(16 + rendered.len() as u64, span)?;
-                self.output.push_str(&rendered);
-                self.output.push('\n');
-                Ok(Value::Nil)
-            }
-            Builtin::Str => Ok(Value::str(arg(0).display())),
-            Builtin::TypeOf => Ok(Value::str(value_type_label(arg(0)))),
-            Builtin::Len => match arg(0) {
-                Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-                Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
-                Value::Map(map) => Ok(Value::Int(map.borrow().len() as i64)),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Push => match arg(0) {
-                Value::List(items) => {
-                    items.borrow_mut().push(arg(1).clone());
-                    Ok(Value::Nil)
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Pop => match arg(0) {
-                Value::List(items) => Ok(pop_value(items)),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Get => match arg(0) {
-                Value::Map(map) => {
-                    self.charge_key(arg(1), args[1].value.span)?;
-                    let key = map_key(arg(1), args[1].value.span)?;
-                    Ok(Value::Option(map.borrow().get(&key).cloned().map(Box::new)))
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Set => match arg(0) {
-                Value::Map(map) => {
-                    self.charge_key(arg(1), args[1].value.span)?;
-                    let key = map_key(arg(1), args[1].value.span)?;
-                    map.borrow_mut().insert(key, arg(2).clone());
-                    Ok(Value::Nil)
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Keys => match arg(0) {
-                Value::Map(map) => {
-                    let keys: Vec<Value> = map
-                        .borrow()
-                        .keys()
-                        .map(|key| match key {
-                            MapKey::Bool(b) => Value::Bool(*b),
-                            MapKey::Int(v) => Value::Int(*v),
-                            MapKey::Str(s) => Value::str(s.clone()),
-                        })
-                        .collect();
-                    Ok(Value::list(keys))
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Has => match arg(0) {
-                Value::Map(map) => {
-                    self.charge_key(arg(1), args[1].value.span)?;
-                    let key = map_key(arg(1), args[1].value.span)?;
-                    Ok(Value::Bool(map.borrow().contains_key(&key)))
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Join => match (arg(0), arg(1)) {
-                (Value::List(items), Value::Str(separator)) => {
-                    let parts: Vec<String> = items
-                        .borrow()
-                        .iter()
-                        .map(|item| match item {
-                            Value::Str(s) => (**s).clone(),
-                            other => other.display(),
-                        })
-                        .collect();
-                    Ok(Value::str(parts.join(separator)))
-                }
-                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Split => match (arg(0), arg(1)) {
-                (Value::Str(text), Value::Str(separator)) => {
-                    let parts: Vec<Value> = if separator.is_empty() {
-                        text.chars().map(|c| Value::str(c.to_string())).collect()
-                    } else {
-                        text.split(separator.as_str())
-                            .map(|piece| Value::str(piece.to_string()))
-                            .collect()
-                    };
-                    Ok(Value::list(parts))
-                }
-                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Trim => match arg(0) {
-                Value::Str(s) => Ok(Value::str(s.trim().to_string())),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Contains => {
-                str_predicate(name, arg(0), arg(1), span, |s, part| s.contains(part))
-            }
-            Builtin::StartsWith => {
-                str_predicate(name, arg(0), arg(1), span, |s, part| s.starts_with(part))
-            }
-            Builtin::EndsWith => {
-                str_predicate(name, arg(0), arg(1), span, |s, part| s.ends_with(part))
-            }
-            Builtin::Chars => match arg(0) {
-                Value::Str(s) => Ok(Value::list(
-                    s.chars().map(|c| Value::str(c.to_string())).collect(),
-                )),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::ParseInt => match arg(0) {
-                Value::Str(s) => Ok(Value::Option(
-                    s.trim()
-                        .parse::<i64>()
-                        .ok()
-                        .map(|v| Box::new(Value::Int(v))),
-                )),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::ParseFloat => match arg(0) {
-                Value::Str(s) => Ok(Value::Option(
-                    s.trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                        .map(|v| Box::new(Value::Float(v))),
-                )),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Abs => match arg(0) {
-                Value::Int(v) => v
-                    .checked_abs()
-                    .map(Value::Int)
-                    .ok_or_else(|| Control::Trap(overflow_trap(span))),
-                Value::Float(v) => Ok(Value::Float(v.abs())),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Min | Builtin::Max => {
-                let order = compare_values(arg(0), arg(1)).ok_or_else(|| {
-                    Trap::new(
-                        E0611,
-                        format!("`{name}` cannot compare its arguments"),
-                        span,
-                    )
-                })?;
-                let pick_first = if builtin == Builtin::Min {
-                    order != std::cmp::Ordering::Greater
-                } else {
-                    order != std::cmp::Ordering::Less
-                };
-                Ok(if pick_first {
-                    arg(0).clone()
-                } else {
-                    arg(1).clone()
-                })
-            }
-            Builtin::Range => match (arg(0), arg(1)) {
-                (Value::Int(start), Value::Int(end)) => {
-                    let mut items = Vec::new();
-                    let mut current = *start;
-                    while current < *end {
-                        items.push(Value::Int(current));
-                        match current.checked_add(1) {
-                            Some(next) => current = next,
-                            None => break,
-                        }
-                        self.tick(span)?;
-                    }
-                    Ok(Value::list(items))
-                }
-                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Assert => match arg(0) {
-                Value::Bool(true) => Ok(Value::Nil),
-                Value::Bool(false) => {
-                    Err(Control::Trap(Trap::new(E0503, "assertion failed", span)))
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::AssertEq => {
-                if values_equal(arg(0), arg(1), span)? {
-                    Ok(Value::Nil)
-                } else {
-                    let message =
-                        format!("assertion failed: {} != {}", arg(0).debug(), arg(1).debug());
-                    self.charge(message.len() as u64, span)?;
-                    Err(Control::Trap(Trap::new(E0503, message, span)))
-                }
-            }
-            Builtin::Panic => Err(Control::Trap(Trap::new(
-                E0605,
-                match arg(0) {
-                    Value::Str(s) => (**s).clone(),
-                    other => other.display(),
-                },
-                span,
-            ))),
-            Builtin::Float => match arg(0) {
-                Value::Int(v) => Ok(Value::Float(*v as f64)),
-                Value::Float(v) => Ok(Value::Float(*v)),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::Int => match arg(0) {
-                Value::Float(v) => {
-                    if v.is_finite() && *v >= i64::MIN as f64 && *v <= i64::MAX as f64 {
-                        Ok(Value::Int(*v as i64))
-                    } else {
-                        Err(Control::Trap(Trap::new(
-                            E0601,
-                            format!("float {v} is outside the Int range"),
-                            span,
-                        )))
-                    }
-                }
-                Value::Int(v) => Ok(Value::Int(*v)),
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::ClockMs => {
-                let millis = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                Ok(Value::Int(millis))
-            }
-            Builtin::RandInt => match (arg(0), arg(1)) {
-                (Value::Int(low), Value::Int(high)) => {
-                    if high <= low {
-                        return Err(Control::Trap(Trap::new(
-                            E0611,
-                            format!("`rand_int` requires low < high, found [{low}, {high})"),
-                            span,
-                        )));
-                    }
-                    let span_width = (*high as i128 - *low as i128) as u64;
-                    let offset = (self.next_rand() % span_width) as i64;
-                    Ok(Value::Int(low + offset))
-                }
-                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::ReadFile => match arg(0) {
-                Value::Str(path) => {
-                    match open_under_root(&self.policy.fs_root, path, span, false) {
-                        Ok(mut file) => {
-                            let mut contents = String::new();
-                            match file.read_to_string(&mut contents) {
-                                Ok(_) => Ok(Value::Result(true, Box::new(Value::str(contents)))),
-                                Err(error) => Ok(Value::Result(
-                                    false,
-                                    Box::new(Value::str(format!("{error}"))),
-                                )),
-                            }
-                        }
-                        Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
-                        Err(FsOpenError::Io(error)) => Ok(Value::Result(
-                            false,
-                            Box::new(Value::str(format!("{error}"))),
-                        )),
-                    }
-                }
-                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
-            Builtin::WriteFile => match (arg(0), arg(1)) {
-                (Value::Str(path), Value::Str(contents)) => {
-                    match open_under_root(&self.policy.fs_root, path, span, true) {
-                        Ok(mut file) => match file.write_all(contents.as_bytes()) {
-                            Ok(()) => Ok(Value::Result(true, Box::new(Value::Nil))),
-                            Err(error) => Ok(Value::Result(
-                                false,
-                                Box::new(Value::str(format!("{error}"))),
-                            )),
-                        },
-                        Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
-                        Err(FsOpenError::Io(error)) => Ok(Value::Result(
-                            false,
-                            Box::new(Value::str(format!("{error}"))),
-                        )),
-                    }
-                }
-                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
-            },
+        let mut arg_spans: Vec<Span> = args.iter().map(|arg| arg.value.span).collect();
+        arg_spans.push(span);
+        let result = execute_builtin(self, builtin, &values, &arg_spans, span)?;
+        self.charge_for(&result, span)?;
+        if builtin == Builtin::Push {
+            self.charge(8, span)?;
         }
+        Ok(result)
     }
 }
 
