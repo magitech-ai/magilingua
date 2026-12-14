@@ -639,6 +639,7 @@ pub fn shift_program_spans(program: &mut Program, delta: usize) {
                 sh(span, delta);
                 for field in fields {
                     sh(&mut field.name_span, delta);
+                    sh(&mut field.span, delta);
                     shift_ty(&mut field.ty, delta);
                 }
             }

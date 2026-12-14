@@ -25,6 +25,15 @@ impl CheckOutput {
 }
 
 pub fn check(program: &Program) -> CheckOutput {
+    check_with_segments(program, &[(0, usize::MAX)])
+}
+
+/// Like [`check`], but the program's spans live in a virtual
+/// multi-file layout: `segments` are (base, end) byte ranges per
+/// source file, used to attribute doc comments to the file they
+/// came from. The loader passes its segment map; single-file
+/// callers get the one-segment default via [`check`].
+pub(crate) fn check_with_segments(program: &Program, segments: &[(usize, usize)]) -> CheckOutput {
     // Host-built ASTs bypass parser depth bounds; validate
     // iteratively before any recursive walk can overflow the stack.
     if let Some(span) = depth_excess_span(program) {
@@ -48,6 +57,7 @@ pub fn check(program: &Program) -> CheckOutput {
         };
     }
     let mut checker = Checker::new(program);
+    checker.segments = segments.to_vec();
     checker.run();
     CheckOutput {
         checked: checker.finish(),
@@ -122,6 +132,7 @@ struct Checker<'a> {
     startup_effects: BTreeSet<Effect>,
     startup_calls: BTreeSet<String>,
     contract_calls: Vec<(String, Span, String)>,
+    segments: Vec<(usize, usize)>,
     resolving_aliases: BTreeSet<String>,
     resolved_aliases: BTreeMap<String, Type>,
     effects: BTreeMap<String, BTreeSet<Effect>>,
@@ -148,6 +159,7 @@ impl<'a> Checker<'a> {
             startup_effects: BTreeSet::new(),
             startup_calls: BTreeSet::new(),
             contract_calls: Vec::new(),
+            segments: vec![(0, usize::MAX)],
             resolving_aliases: BTreeSet::new(),
             resolved_aliases: BTreeMap::new(),
             effects: BTreeMap::new(),
@@ -269,12 +281,13 @@ impl<'a> Checker<'a> {
                             format!("type name `{}` is reserved by the language", e.name),
                             e.name_span,
                         );
-                    } else if let Some(prev) = type_names.get(&e.name) {
+                    } else if let Some(_prev) = type_names.get(&e.name) {
                         self.error_help(
                             E0204,
                             format!("type `{}` is declared more than once", e.name),
                             e.name_span,
-                            format!("The previous declaration is at byte {}.", prev.start),
+                            "The previous declaration appears earlier in the merged program."
+                                .to_string(),
                         );
                     } else {
                         type_names.insert(e.name.clone(), e.name_span);
@@ -288,12 +301,13 @@ impl<'a> Checker<'a> {
                             format!("type name `{}` is reserved by the language", a.name),
                             a.name_span,
                         );
-                    } else if let Some(prev) = type_names.get(&a.name) {
+                    } else if let Some(_prev) = type_names.get(&a.name) {
                         self.error_help(
                             E0204,
                             format!("type `{}` is declared more than once", a.name),
                             a.name_span,
-                            format!("The previous declaration is at byte {}.", prev.start),
+                            "The previous declaration appears earlier in the merged program."
+                                .to_string(),
                         );
                     } else {
                         type_names.insert(a.name.clone(), a.name_span);
@@ -307,12 +321,13 @@ impl<'a> Checker<'a> {
                             format!("`{}` is a reserved built-in function", f.name),
                             f.name_span,
                         );
-                    } else if let Some(prev) = value_names.get(&f.name) {
+                    } else if let Some(_prev) = value_names.get(&f.name) {
                         self.error_help(
                             E0204,
                             format!("name `{}` is declared more than once", f.name),
                             f.name_span,
-                            format!("The previous declaration is at byte {}.", prev.start),
+                            "The previous declaration appears earlier in the merged program."
+                                .to_string(),
                         );
                     } else {
                         value_names.insert(f.name.clone(), f.name_span);
@@ -325,12 +340,13 @@ impl<'a> Checker<'a> {
                             format!("`{}` is a reserved built-in function", g.name),
                             g.name_span,
                         );
-                    } else if let Some(prev) = value_names.get(&g.name) {
+                    } else if let Some(_prev) = value_names.get(&g.name) {
                         self.error_help(
                             E0204,
                             format!("name `{}` is declared more than once", g.name),
                             g.name_span,
-                            format!("The previous declaration is at byte {}.", prev.start),
+                            "The previous declaration appears earlier in the merged program."
+                                .to_string(),
                         );
                     } else {
                         value_names.insert(g.name.clone(), g.name_span);
@@ -348,12 +364,13 @@ impl<'a> Checker<'a> {
                     );
                 }
                 Item::Test(t) => {
-                    if let Some(prev) = test_names.get(&t.name) {
+                    if let Some(_prev) = test_names.get(&t.name) {
                         self.error_help(
                             E0204,
                             format!("test `{}` is declared more than once", t.name),
                             t.name_span,
-                            format!("The previous declaration is at byte {}.", prev.start),
+                            "The previous declaration appears earlier in the merged program."
+                                .to_string(),
                         );
                     } else {
                         test_names.insert(t.name.clone(), t.name_span);
@@ -364,14 +381,32 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_docs(&mut self) {
+        // Doc comments attach within their own file segment:
+        // merged items alternate between files (splice order),
+        // so a single monotonic prev_end would leak one file's
+        // trailing comments onto the next file's first item.
         let program = self.program;
-        let mut prev_end = 0usize;
+        let mut prev_end_by_segment: BTreeMap<usize, usize> = BTreeMap::new();
         for item in &program.items {
+            let start = item.span().start;
+            let (seg_idx, seg_base) = self
+                .segments
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (base, _))| *base <= start)
+                .map(|(i, (base, _))| (i, *base))
+                .unwrap_or((0, 0));
+            let prev_end = prev_end_by_segment
+                .get(&seg_idx)
+                .copied()
+                .unwrap_or(seg_base);
             let mut text = String::new();
             for comment in &program.comments {
                 if comment.doc
+                    && comment.span.start >= seg_base
                     && comment.span.start >= prev_end
-                    && comment.span.end <= item.span().start
+                    && comment.span.end <= start
                 {
                     if !text.is_empty() {
                         text.push('\n');
@@ -382,7 +417,7 @@ impl<'a> Checker<'a> {
             if !text.is_empty() {
                 self.docs.insert(item.name().to_string(), text);
             }
-            prev_end = item.span().end;
+            prev_end_by_segment.insert(seg_idx, item.span().end);
         }
     }
 
@@ -393,7 +428,7 @@ impl<'a> Checker<'a> {
             let mut variants = Vec::new();
             let mut seen: BTreeMap<String, Span> = BTreeMap::new();
             for variant in &decl.variants {
-                if let Some(prev) = seen.get(&variant.name) {
+                if let Some(_prev) = seen.get(&variant.name) {
                     self.error_help(
                         E0204,
                         format!(
@@ -401,7 +436,8 @@ impl<'a> Checker<'a> {
                             name, variant.name
                         ),
                         variant.name_span,
-                        format!("The previous declaration is at byte {}.", prev.start),
+                        "The previous declaration appears earlier in the merged program."
+                            .to_string(),
                     );
                 } else {
                     seen.insert(variant.name.clone(), variant.name_span);

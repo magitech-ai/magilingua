@@ -220,9 +220,14 @@ impl Parser {
         // `import "path"` — the word is only special in item
         // position followed by a plain string literal; the
         // loader expands it before checking.
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "import")
-            && matches!(self.peek_at(1), TokenKind::Str(_))
-        {
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "import") && {
+            // plain string after optional newlines
+            let mut lookahead = 1;
+            while matches!(self.peek_at(lookahead), TokenKind::Newline) {
+                lookahead += 1;
+            }
+            matches!(self.peek_at(lookahead), TokenKind::Str(_))
+        } {
             return self
                 .parse_import()
                 .map(|(path, span)| Item::Import { path, span });
@@ -426,6 +431,7 @@ impl Parser {
 
     fn parse_import(&mut self) -> Result<(String, Span), ()> {
         let keyword = self.advance(); // `import` identifier
+        self.skip_newlines();
         match self.peek().clone() {
             TokenKind::Str(path) => {
                 let token = self.advance();

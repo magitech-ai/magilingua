@@ -187,6 +187,7 @@ pub fn load(name: &str, text: &str) -> Loaded {
 
     struct Loader {
         root_abs: PathBuf,
+        root_canonical: PathBuf,
         segments: Vec<Segment>,
         diagnostics: Vec<Diagnostic>,
         items: Vec<ast::Item>,
@@ -290,6 +291,26 @@ pub fn load(name: &str, text: &str) -> Loaded {
                     return;
                 }
             };
+            // Canonical confinement: symlinks inside the tree
+            // must not smuggle in files from outside it.
+            if !canonical.starts_with(&self.root_canonical) {
+                self.diagnostics.push(Diagnostic::error(
+                    E0319,
+                    format!("import `{raw_path}` escapes the entry file's directory tree"),
+                    span,
+                ));
+                self.failed = true;
+                return;
+            }
+            if canonical.is_dir() {
+                self.diagnostics.push(Diagnostic::error(
+                    E0318,
+                    format!("imported file `{raw_path}` is a directory"),
+                    span,
+                ));
+                self.failed = true;
+                return;
+            }
             if ancestors.contains(&canonical) {
                 self.diagnostics.push(Diagnostic::error(
                     E0317,
@@ -326,8 +347,10 @@ pub fn load(name: &str, text: &str) -> Loaded {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/"));
     let entry_key = std::fs::canonicalize(&entry_abs).unwrap_or_else(|_| entry_abs.clone());
+    let root_canonical = std::fs::canonicalize(&root_abs).unwrap_or_else(|_| root_abs.clone());
     let mut loader = Loader {
         root_abs,
+        root_canonical,
         segments: Vec::new(),
         diagnostics: Vec::new(),
         items: Vec::new(),
@@ -358,7 +381,11 @@ pub fn load(name: &str, text: &str) -> Loaded {
         };
     }
     let program = ast::Program { items, comments };
-    let output = check::check(&program);
+    let seg_ranges: Vec<(usize, usize)> = segments
+        .iter()
+        .map(|s| (s.base, s.base + s.source.text.len()))
+        .collect();
+    let output = check::check_with_segments(&program, &seg_ranges);
     all_diagnostics.extend(output.diagnostics);
     Loaded {
         checked: Some(output.checked),
