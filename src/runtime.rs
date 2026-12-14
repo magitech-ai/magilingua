@@ -180,100 +180,134 @@ impl Value {
     }
 
     pub fn display(&self) -> String {
-        match self {
-            Value::Nil => "nil".to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Int(v) => v.to_string(),
-            Value::Float(v) => format_float(*v),
-            Value::Str(s) => (**s).clone(),
-            Value::List(items) => {
-                let rendered: Vec<String> = items.borrow().iter().map(|v| v.debug()).collect();
-                format!("[{}]", rendered.join(", "))
-            }
-            Value::Map(map) => {
-                let rendered: Vec<String> = map
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k.render(), v.debug()))
-                    .collect();
-                format!("[{}]", rendered.join(", "))
-            }
-            Value::Record(fields) => {
-                let rendered: Vec<String> = fields
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {}", v.debug()))
-                    .collect();
-                format!("{{ {} }}", rendered.join(", "))
-            }
-            Value::Option(None) => "Option.None".to_string(),
-            Value::Option(Some(inner)) => format!("Option.Some({})", inner.debug()),
-            Value::Result(true, inner) => format!("Result.Ok({})", inner.debug()),
-            Value::Result(false, inner) => format!("Result.Err({})", inner.debug()),
-            Value::Enum {
-                enum_name,
-                variant,
-                payload,
-            } => {
-                if payload.is_empty() {
-                    format!("{enum_name}.{variant}")
-                } else {
-                    let rendered: Vec<String> = payload.iter().map(|v| v.debug()).collect();
-                    format!("{enum_name}.{variant}({})", rendered.join(", "))
-                }
-            }
-        }
+        self.render(false)
     }
 
     /// Like `display`, but strings are quoted (used inside containers and in
     /// assertion messages so `["a"]` is distinguishable from `[a]`).
     pub fn debug(&self) -> String {
-        match self {
-            Value::Str(s) => format!("\"{s}\""),
-            Value::List(items) => {
-                let rendered: Vec<String> = items.borrow().iter().map(|v| v.debug()).collect();
-                format!("[{}]", rendered.join(", "))
+        self.render(true)
+    }
+
+    /// The one rendering traversal behind `display` and `debug`
+    /// (differing only in top-level string quoting; container
+    /// elements are always quoted, as before). Depth is owned
+    /// here because rendering walks the same values equality does:
+    /// past depth 512 (the `E0607` bound) subtrees elide to `…`
+    /// instead of recursing unbounded, a container already on the
+    /// ancestor path (a cycle) elides likewise, and a total node
+    /// budget bounds shared-DAG blowup. Ordinary values render
+    /// byte-identically to the former twin traversals.
+    fn render(&self, quoted: bool) -> String {
+        fn go(
+            value: &Value,
+            quoted: bool,
+            depth: usize,
+            ancestors: &mut Vec<usize>,
+            nodes: &mut usize,
+        ) -> String {
+            *nodes += 1;
+            if depth > MAX_RENDER_DEPTH || *nodes > MAX_RENDER_NODES {
+                return "\u{2026}".to_string();
             }
-            Value::Map(map) => {
-                let rendered: Vec<String> = map
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k.render(), v.debug()))
-                    .collect();
-                format!("[{}]", rendered.join(", "))
-            }
-            Value::Record(fields) => {
-                let rendered: Vec<String> = fields
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {}", v.debug()))
-                    .collect();
-                format!("{{ {} }}", rendered.join(", "))
-            }
-            Value::Option(Some(inner)) => format!("Option.Some({})", inner.debug()),
-            Value::Result(ok, inner) => {
-                format!(
+            match value {
+                Value::Nil => "nil".to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Int(v) => v.to_string(),
+                Value::Float(v) => format_float(*v),
+                Value::Str(s) => {
+                    if quoted {
+                        format!("\"{s}\"")
+                    } else {
+                        (**s).clone()
+                    }
+                }
+                Value::List(items) => {
+                    let ptr = Rc::as_ptr(items) as usize;
+                    if ancestors.contains(&ptr) {
+                        return "\u{2026}".to_string();
+                    }
+                    ancestors.push(ptr);
+                    let rendered: Vec<String> = items
+                        .borrow()
+                        .iter()
+                        .map(|v| go(v, true, depth + 1, ancestors, nodes))
+                        .collect();
+                    ancestors.pop();
+                    format!("[{}]", rendered.join(", "))
+                }
+                Value::Map(map) => {
+                    let ptr = Rc::as_ptr(map) as usize;
+                    if ancestors.contains(&ptr) {
+                        return "\u{2026}".to_string();
+                    }
+                    ancestors.push(ptr);
+                    let rendered: Vec<String> = map
+                        .borrow()
+                        .iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "{}: {}",
+                                k.render(),
+                                go(v, true, depth + 1, ancestors, nodes)
+                            )
+                        })
+                        .collect();
+                    ancestors.pop();
+                    format!("[{}]", rendered.join(", "))
+                }
+                Value::Record(fields) => {
+                    let ptr = Rc::as_ptr(fields) as usize;
+                    if ancestors.contains(&ptr) {
+                        return "\u{2026}".to_string();
+                    }
+                    ancestors.push(ptr);
+                    let rendered: Vec<String> = fields
+                        .borrow()
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {}", go(v, true, depth + 1, ancestors, nodes)))
+                        .collect();
+                    ancestors.pop();
+                    format!("{{ {} }}", rendered.join(", "))
+                }
+                Value::Option(None) => "Option.None".to_string(),
+                Value::Option(Some(inner)) => {
+                    format!(
+                        "Option.Some({})",
+                        go(inner, true, depth + 1, ancestors, nodes)
+                    )
+                }
+                Value::Result(ok, inner) => format!(
                     "Result.{}({})",
                     if *ok { "Ok" } else { "Err" },
-                    inner.debug()
-                )
-            }
-            Value::Enum {
-                enum_name,
-                variant,
-                payload,
-            } => {
-                if payload.is_empty() {
-                    format!("{enum_name}.{variant}")
-                } else {
-                    let rendered: Vec<String> = payload.iter().map(|v| v.debug()).collect();
-                    format!("{enum_name}.{variant}({})", rendered.join(", "))
+                    go(inner, true, depth + 1, ancestors, nodes)
+                ),
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload,
+                } => {
+                    if payload.is_empty() {
+                        format!("{enum_name}.{variant}")
+                    } else {
+                        let rendered: Vec<String> = payload
+                            .iter()
+                            .map(|v| go(v, true, depth + 1, ancestors, nodes))
+                            .collect();
+                        format!("{enum_name}.{variant}({})", rendered.join(", "))
+                    }
                 }
             }
-            other => other.display(),
         }
+        go(self, quoted, 0, &mut Vec::new(), &mut 0)
     }
 }
+
+/// Rendering bounds for `Value::render`: depth mirrors the equality
+/// trap bound (512); the node budget bounds total rendered work for
+/// heavily shared values. Beyond either bound a subtree elides to `…`.
+const MAX_RENDER_DEPTH: usize = 512;
+const MAX_RENDER_NODES: usize = 10_000;
 
 fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<bool, Control> {
     if depth > 512 {
@@ -1873,5 +1907,46 @@ mod tests {
             Err(Control::Trap(trap)) => assert_eq!(trap.code, crate::diag::E0607),
             other => panic!("expected E0607 trap, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_list_renders_with_elision_not_recursion() {
+        let cyclic = Value::list(vec![Value::Int(1)]);
+        if let Value::List(items) = &cyclic {
+            items.borrow_mut().push(cyclic.clone());
+        }
+        assert_eq!(cyclic.display(), "[1, …]");
+        assert_eq!(cyclic.debug(), cyclic.display());
+    }
+
+    #[test]
+    fn deep_values_elide_at_the_equality_depth_bound() {
+        let mut deep = Value::Int(0);
+        for _ in 0..600 {
+            deep = Value::list(vec![deep]);
+        }
+        let text = deep.display();
+        assert!(text.contains('…'), "600-deep render must elide: {text:.80}");
+        assert!(
+            !text.contains('0'),
+            "leaf past the bound must be elided: {text:.80}"
+        );
+    }
+
+    #[test]
+    fn shallow_rendering_unchanged() {
+        let value = Value::list(vec![Value::str("a"), Value::Int(1)]);
+        assert_eq!(value.display(), "[\"a\", 1]");
+        assert_eq!(Value::str("a").display(), "a");
+        assert_eq!(Value::str("a").debug(), "\"a\"");
+        assert_eq!(
+            Value::Option(Some(Box::new(Value::str("x")))).display(),
+            "Option.Some(\"x\")"
+        );
     }
 }
