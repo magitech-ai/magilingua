@@ -12,9 +12,10 @@ ease. Nothing here is implied to exist today.
       (set `MAGILINGUA_FUZZ_ITERS` up to 1,000,000 and
       `MAGILINGUA_FUZZ_SEED` locally for deeper campaigns). Missing
       corpus seeds fail closed; each fuzz test has a deadline, and the
-      mutation campaign has a one-hour maximum. Found and fixed unbounded-recursion
-      stack overflows (deep parens/unary/binary chains/types/blocks/
-      else-if/interpolation now produce `E0208`/`E0102` diagnostics);
+      mutation campaign has a thirty-minute maximum. Found and fixed
+      unbounded-recursion stack overflows (deep parens/unary/binary and
+      postfix chains/types/blocks/else-if/interpolation now produce
+      `E0208`/`E0102` diagnostics);
       counterfactual: removing the guards makes the harness abort.
       libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
       against the zero-dependency rule; revisit if a consumer named

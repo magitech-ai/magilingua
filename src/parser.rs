@@ -642,7 +642,23 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, ()> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
+            if !matches!(
+                self.peek(),
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot | TokenKind::Question
+            ) {
+                break;
+            }
+            chain += 1;
+            if chain > MAX_CHAIN {
+                self.error(
+                    "E0208",
+                    "postfix chain too long (limit 512 operations); split it into steps",
+                    self.peek_span(),
+                );
+                return Err(());
+            }
             match self.peek().clone() {
                 TokenKind::LParen => {
                     let open = self.advance();

@@ -23,14 +23,16 @@ const DEFAULT_ITERS: usize = 6_000;
 const MAX_FUZZ_ITERS: usize = 1_000_000;
 const MAX_INPUT_CHARS: usize = 8192;
 const CORPUS_TIMEOUT: Duration = Duration::from_secs(120);
-const REGRESSION_SEEDS: &[&str] = &[
-    "binary-chain.magilingua",
-    "deep-parens.magilingua",
-    "deep-type.magilingua",
-    "nested-blocks.magilingua",
-    "nested-interp.magilingua",
-    "token-soup.magilingua",
-    "unary-chain.magilingua",
+const REGRESSION_SEEDS: &[(&str, Option<&str>)] = &[
+    ("binary-chain.magilingua", Some("E0208")),
+    ("deep-parens.magilingua", Some("E0208")),
+    ("deep-type.magilingua", Some("E0208")),
+    ("else-if-chain.magilingua", Some("E0208")),
+    ("nested-blocks.magilingua", Some("E0208")),
+    ("nested-interp.magilingua", Some("E0102")),
+    ("postfix-chain.magilingua", Some("E0208")),
+    ("token-soup.magilingua", None),
+    ("unary-chain.magilingua", Some("E0208")),
 ];
 
 const FRAGMENTS: &[&str] = &[
@@ -170,12 +172,32 @@ fn corpus_inputs() -> Vec<String> {
             }
         }
     };
-    for seed in REGRESSION_SEEDS {
+    for (seed, _) in REGRESSION_SEEDS {
         let path = root.join("fuzz/corpus").join(seed);
         assert!(
             path.is_file(),
             "required regression seed is missing: {}",
             path.display()
+        );
+    }
+    for (seed, expected_code) in REGRESSION_SEEDS {
+        let Some(expected_code) = expected_code else {
+            continue;
+        };
+        let path = root.join("fuzz/corpus").join(seed);
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let diagnostics = magilingua::load("fuzz", &source).diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == *expected_code),
+            "{} must produce {expected_code}; got {:?}",
+            path.display(),
+            diagnostics
+                .iter()
+                .map(|diagnostic| &diagnostic.code)
+                .collect::<Vec<_>>()
         );
     }
     add_dir(&mut inputs, "fuzz/corpus", "magilingua");
@@ -387,8 +409,8 @@ fn corpus_never_panics_and_is_deterministic() {
 fn mutations_never_panic() {
     let iters = iterations();
     // Allow two seconds per thousand cases plus startup slack, with a fixed
-    // one-hour ceiling. Even user-requested campaigns remain time-bounded.
-    let timeout = Duration::from_secs((30 + (iters as u64 / 1000) * 2).min(3600));
+    // thirty-minute ceiling. Even user-requested campaigns remain bounded.
+    let timeout = Duration::from_secs((30 + (iters as u64 / 1000) * 2).min(1800));
     with_timeout("mutation fuzz test", timeout, move || {
         let corpus = corpus_inputs();
         let seed = std::env::var("MAGILINGUA_FUZZ_SEED")
