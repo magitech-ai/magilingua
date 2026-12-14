@@ -35,7 +35,7 @@ impl Json {
         )
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         let mut out = String::new();
         self.write(&mut out);
         out
@@ -149,6 +149,6 @@ mod tests {
     fn fnv1a64_known_vectors() {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(b"magilingua"), 0x91fc_82e0_2e3b_dbd);
+        assert_eq!(fnv1a64(b"magilingua"), 0x091f_c82e_02e3_bdbd);
     }
 }
