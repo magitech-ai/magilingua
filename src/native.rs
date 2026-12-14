@@ -12,7 +12,7 @@
 //! `Rc`-identity dedup), maps with scalar/container values
 //! (nested maps included, scalar keys only), records with
 //! scalar/container fields,
-//! scalar-payload enums
+//! enums with scalar/container payloads
 //! (generated enums behind `Rc`, mirroring the tree walker's
 //! payload sharing), and `Result` with scalar/container/
 //! `Never`/nested sides plus container `Option`
@@ -240,6 +240,28 @@ fn expr_is_empty_coll(e: &Expr) -> bool {
 /// scalars, scalar lists/options, records, enums. (Deeper
 /// nesting and maps/results inside containers arrive in
 /// later slices.)
+/// Enum names referenced anywhere inside a subset type.
+fn enum_refs(ty: &STy, out: &mut Vec<String>) {
+    match ty {
+        STy::Enum(name) => out.push(name.clone()),
+        STy::List(e) | STy::Option(e) => enum_refs(e, out),
+        STy::Map(k, v) => {
+            enum_refs(k, out);
+            enum_refs(v, out);
+        }
+        STy::Record(fields) => {
+            for (_, f) in fields {
+                enum_refs(f, out);
+            }
+        }
+        STy::Result(o, e) => {
+            enum_refs(o, out);
+            enum_refs(e, out);
+        }
+        _ => {}
+    }
+}
+
 fn size_fn_name(ty: &STy) -> String {
     format!("mgh_size_{}", helper_tag(ty))
 }
@@ -820,15 +842,18 @@ fn compile_to_rust(
             ));
         }
     }
-    // Enum registry: payloads must be scalar subset types.
+    // Enum registry: payloads must be nested_elem_ok types
+    // (scalars and admitted containers).
     let mut enums: BTreeMap<String, Vec<(String, Vec<STy>)>> = BTreeMap::new();
+    let mut enum_spans: BTreeMap<String, Span> = BTreeMap::new();
     for info in checked.enums.values() {
+        enum_spans.insert(info.name.clone(), info.span);
         let mut variants: Vec<(String, Vec<STy>)> = Vec::new();
         for (vname, payload_tys, vspan) in &info.variants {
             let mut payload: Vec<STy> = Vec::new();
             for pty in payload_tys {
                 match subset_ty(pty) {
-                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                    Some(s) if nested_elem_ok(&s) => {
                         payload.push(s);
                     }
                     _ => {
@@ -848,6 +873,65 @@ fn compile_to_rust(
         }
         enums.insert(info.name.clone(), variants);
     }
+    // Recursive enum types are outside the subset: codegen
+    // recursion over payload types (equality/size generation)
+    // would not terminate. Fail closed at the cycle member.
+    {
+        fn visit(
+            name: &str,
+            enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+            state: &mut BTreeMap<String, u8>,
+            cyclic: &mut Option<String>,
+        ) {
+            if cyclic.is_some() {
+                return;
+            }
+            match state.get(name) {
+                Some(1) => {
+                    *cyclic = Some(name.to_string());
+                    return;
+                }
+                Some(_) => return,
+                None => {}
+            }
+            state.insert(name.to_string(), 1);
+            if let Some(variants) = enums.get(name) {
+                for (_, payload) in variants {
+                    let mut refs = Vec::new();
+                    for pty in payload {
+                        enum_refs(pty, &mut refs);
+                    }
+                    for r in refs {
+                        if enums.contains_key(&r) {
+                            visit(&r, enums, state, cyclic);
+                            if cyclic.is_some() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            state.insert(name.to_string(), 2);
+        }
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        let mut cyclic: Option<String> = None;
+        for name in enums.keys() {
+            visit(name, &enums, &mut state, &mut cyclic);
+            if cyclic.is_some() {
+                break;
+            }
+        }
+        if let Some(name) = cyclic {
+            let span = enum_spans
+                .get(&name)
+                .copied()
+                .unwrap_or_else(|| Span::point(0));
+            return Err(e0705(
+                format!("native backend does not support recursive enum `{name}`"),
+                span,
+            ));
+        }
+    }
     let codegen = Gen {
         checked,
         globals_ty,
@@ -857,6 +941,13 @@ fn compile_to_rust(
         display_helpers: std::cell::RefCell::new(BTreeMap::new()),
         size_helpers: std::cell::RefCell::new(BTreeMap::new()),
     };
+    for variants in codegen.enums.values() {
+        for (_, payload) in variants {
+            for pty in payload {
+                codegen.register_sty(pty)?;
+            }
+        }
+    }
     // Pre-register record shapes from signatures/globals/aliases
     // so struct definitions exist for every shape codegen meets.
     for sig in checked.functions.values() {
@@ -1334,10 +1425,17 @@ impl<'a> Gen<'a> {
                     self.need_size(fty);
                 }
             }
-            STy::Enum(_) => {
+            STy::Enum(name) => {
                 self.size_helpers
                     .borrow_mut()
                     .insert(size_fn_name(ty), ty.clone());
+                if let Some(variants) = self.enums.get(name) {
+                    for (_, payload) in variants {
+                        for pty in payload {
+                            self.need_size(pty);
+                        }
+                    }
+                }
             }
             STy::Result(ok, err) => {
                 self.size_helpers
@@ -1502,6 +1600,25 @@ impl<'a> Gen<'a> {
         out
     }
 
+    /// Register every record shape reachable from a subset
+    /// type (used for enum payloads, whose shapes may only
+    /// appear inside the enum registry).
+    fn register_sty(&self, sty: &STy) -> Result<(), Trap> {
+        match sty {
+            STy::List(e) | STy::Option(e) => self.register_sty(e),
+            STy::Map(k, v) => {
+                self.register_sty(k)?;
+                self.register_sty(v)
+            }
+            STy::Record(_) => self.register(sty),
+            STy::Result(o, e) => {
+                self.register_sty(o)?;
+                self.register_sty(e)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn register_type(&self, ty: &Type) -> Result<(), Trap> {
         match ty {
             Type::Record(_) => match subset_ty(ty) {
@@ -1615,7 +1732,7 @@ impl<'a> Gen<'a> {
                     let renders: Vec<String> = payload
                         .iter()
                         .enumerate()
-                        .map(|(i, ty)| render_expr(ty, &format!("p{i}")))
+                        .map(|(i, ty)| self.display_render(ty, &format!("p{i}")))
                         .collect();
                     let ph: Vec<String> = payload.iter().map(|_| "{}".to_string()).collect();
                     out.push_str(&format!(
@@ -3646,19 +3763,17 @@ impl<'a> FnGen<'a> {
                         // Tree values_equal short-circuits ptr_eq
                         // lists (a NaN-containing list equals
                         // itself); mirror before element compare.
-                        STy::List(_) => value_eq_expr(&lt, &lt2, &rt2),
-                        STy::Map(_, _) => value_eq_expr(&lt, &lt2, &rt2),
-                        STy::Enum(_) => {
-                            format!("std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2} == *{rt2}")
-                        }
-                        STy::Result(_, _) => value_eq_expr(&lt, &lt2, &rt2),
+                        STy::List(_) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
+                        STy::Map(_, _) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
+                        STy::Enum(_) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
+                        STy::Result(_, _) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
                         STy::Record(fields) => {
                             if fields.is_empty() {
                                 "true".to_string()
                             } else {
                                 format!(
                                     "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || ({})",
-                                    fields_eq_expr(fields, &lt2, &rt2)
+                                    fields_eq_expr(fields, &lt2, &rt2, &self.g.enums)
                                 )
                             }
                         }
@@ -4290,9 +4405,7 @@ impl<'a> FnGen<'a> {
                 // Lists compare with the tree walker's ptr_eq
                 // shortcut (NaN self-equality); other types use
                 // plain inequality on the temps.
-                let cond = if matches!(lt, STy::Enum(_)) {
-                    "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a == *mg_b)".to_string()
-                } else if let STy::Record(fields) = &lt {
+                let cond = if let STy::Record(fields) = &lt {
                     // Records compare fieldwise (Rc deref) with
                     // the ptr_eq shortcut (NaN field self-eq).
                     if fields.is_empty() {
@@ -4300,11 +4413,14 @@ impl<'a> FnGen<'a> {
                     } else {
                         format!(
                             "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || ({}))",
-                            fields_eq_expr(fields, "mg_a", "mg_b")
+                            fields_eq_expr(fields, "mg_a", "mg_b", &self.g.enums)
                         )
                     }
-                } else if matches!(lt, STy::List(_) | STy::Map(_, _) | STy::Result(_, _)) {
-                    format!("!({})", value_eq_expr(&lt, "mg_a", "mg_b"))
+                } else if matches!(
+                    lt,
+                    STy::List(_) | STy::Map(_, _) | STy::Result(_, _) | STy::Enum(_)
+                ) {
+                    format!("!({})", value_eq_expr(&lt, "mg_a", "mg_b", &self.g.enums))
                 } else {
                     "mg_a != mg_b".to_string()
                 };
@@ -4974,14 +5090,19 @@ impl<'a> FnGen<'a> {
 /// (so NaN-containing shared values self-equal), then compare
 /// contents. Used for record fieldwise comparison, where a
 /// plain `==` on an `Rc` field would be pointer equality.
-fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
+fn value_eq_expr(
+    ty: &STy,
+    a: &str,
+    b: &str,
+    enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+) -> String {
     match ty {
         // Lists compare elementwise (zip) after the ptr_eq
         // shortcut: derived Vec equality would miss the
         // shortcut for shared NaN-containing elements.
         STy::List(elem) => format!(
             "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|(mg_x, mg_y)| {}))",
-            value_eq_expr(elem, "mg_x", "mg_y")
+            value_eq_expr(elem, "mg_x", "mg_y", enums)
         ),
         // Maps compare entrywise in key order (both sides are
         // BTreeMaps over the same MgKey order) after the
@@ -4990,25 +5111,64 @@ fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
         // form, and `&&` binds tighter than `||`.
         STy::Map(_, v) => format!(
             "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && ({})))",
-            value_eq_expr(v, "mg_v1", "mg_v2")
+            value_eq_expr(v, "mg_v1", "mg_v2", enums)
         ),
         STy::Option(inner) => format!(
             "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
-            value_eq_expr(inner, "mg_x", "mg_y")
+            value_eq_expr(inner, "mg_x", "mg_y", enums)
         ),
         STy::Result(ok, err) => format!(
             "match (&{a}, &{b}) {{ (Ok(mg_x), Ok(mg_y)) => {}, (Err(mg_x), Err(mg_y)) => {}, _ => false }}",
-            value_eq_expr(ok, "mg_x", "mg_y"),
-            value_eq_expr(err, "mg_x", "mg_y")
+            value_eq_expr(ok, "mg_x", "mg_y", enums),
+            value_eq_expr(err, "mg_x", "mg_y", enums)
         ),
-        STy::Enum(_) => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
+        STy::Enum(name) => match enums.get(name) {
+            Some(variants) => {
+                // `.as_ref()` normalizes owned Rc places and
+                // reference places alike to `&MgEnum_<name>`.
+                let mut arms = format!("match ({a}.as_ref(), {b}.as_ref()) {{ ");
+                for (vname, payload) in variants {
+                    let rv = enum_variant_rust(vname);
+                    let pbinds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();
+                    let qbinds: Vec<String> = (0..payload.len()).map(|i| format!("q{i}")).collect();
+                    let pat = |binds: &[String]| {
+                        if binds.is_empty() {
+                            format!("MgEnum_{name}::{rv}")
+                        } else {
+                            format!("MgEnum_{name}::{rv}({})", binds.join(", "))
+                        }
+                    };
+                    let conj: Vec<String> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pty)| {
+                            format!("({})", value_eq_expr(pty, &pbinds[i], &qbinds[i], enums))
+                        })
+                        .collect();
+                    let body = if conj.is_empty() {
+                        "true".to_string()
+                    } else {
+                        conj.join(" && ")
+                    };
+                    arms.push_str(&format!(
+                        "({}, {}) => {}, ",
+                        pat(&pbinds),
+                        pat(&qbinds),
+                        body
+                    ));
+                }
+                arms.push_str("_ => false }");
+                format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || {arms}")
+            }
+            None => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
+        },
         STy::Record(fields) => {
             if fields.is_empty() {
                 "true".to_string()
             } else {
                 format!(
                     "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({})",
-                    fields_eq_expr(fields, a, b)
+                    fields_eq_expr(fields, a, b, enums)
                 )
             }
         }
@@ -5016,7 +5176,12 @@ fn value_eq_expr(ty: &STy, a: &str, b: &str) -> String {
     }
 }
 
-fn fields_eq_expr(fields: &[(String, STy)], a: &str, b: &str) -> String {
+fn fields_eq_expr(
+    fields: &[(String, STy)],
+    a: &str,
+    b: &str,
+    enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+) -> String {
     // Each conjunct is parenthesized: field comparisons may
     // be top-level `||` forms, and `&&` binds tighter.
     fields
@@ -5024,7 +5189,7 @@ fn fields_eq_expr(fields: &[(String, STy)], a: &str, b: &str) -> String {
         .map(|(n, ty)| {
             format!(
                 "({})",
-                value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}"))
+                value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}"), enums)
             )
         })
         .collect::<Vec<_>>()

@@ -261,6 +261,16 @@ ease. Nothing here is implied to exist today.
       as list elements, map values, record fields, and
       `Option`/nested-`Result` sides via the same predicate
       recursion. Deep list sides remain E0705.
+      Enum-payloads slice (2026-12-14): enum payloads may be
+      any nested_elem_ok type (lists/maps/records/enums/
+      options/results); display rendering recurses via the
+      on-demand helpers, equality recurses per payload with
+      `ptr_eq` shortcuts, and charged sizes recurse with
+      payload dedup. Deep-list payloads remain E0705.
+      Recursive enum types (self- or mutually-recursive
+      payloads) fail closed E0705 at the registry gate:
+      codegen recursion over payload types would not
+      terminate.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the

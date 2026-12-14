@@ -2256,8 +2256,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n",
         ),
         (
-            "enum-list-payload",
-            "enum E { L(List<Int>) }\nfn main() { print(str(E.L([1]))) }\n",
+            "enum-deep-list-payload",
+            "enum E { L(List<List<Int>>) }\nfn main() { print(str(E.L([[1]]))) }\n",
         ),
         (
             "result-deep-list-payload",
@@ -4606,6 +4606,131 @@ fn native_engine_never_sided_var_fail_closed() {
         assert!(
             stdout(&output).contains("E0705"),
             "{tag} expected clean E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn native_engine_enum_container_payloads() {
+    // Enum payloads may be containers (lists/maps/records/
+    // enums/options/results): display recurses, equality
+    // recurses per payload with ptr_eq shortcuts (shared
+    // NaN list payloads self-equal).
+    let dir = TempDir::new("native-enum-payloads");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { x: Int }\n",
+            "enum E { L(List<Int>), R(P), M(Map<Str, Int>), O(Option<Int>), N }\n",
+            "enum I { A(Int) }\n",
+            "enum O { Wrap(I), Empty }\n",
+            "fn f(e: E) -> Str {\n",
+            " match e {\n",
+            "  E.L(xs) => f\"list {xs}\",\n",
+            "  E.R(p) => f\"rec {p.x}\",\n",
+            "  E.M(m) => f\"map {m}\",\n",
+            "  E.O(o) => f\"opt {o}\",\n",
+            "  E.N => \"none\",\n",
+            " }\n",
+            "}\n",
+            "fn main() {\n",
+            " print(str(E.L([1, 2])))\n",
+            " print(str(E.R(P(x: 3))))\n",
+            " print(str(E.M([\"a\": 1])))\n",
+            " print(str(E.O(Some(3))))\n",
+            " print(str(E.O(None)))\n",
+            " print(str(O.Wrap(I.A(5))))\n",
+            " print(f(E.L([9])))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "E.L([1, 2])\nE.R({ x: 3 })\nE.M([\"a\": 1])\nE.O(Option.Some(3))\nE.O(Option.None)\nO.Wrap(I.A(5))\nlist [9]\n"
+    );
+
+    let dir2 = TempDir::new("native-enum-payloads-nan");
+    let file2 = dir2.write(
+        "prog.magilingua",
+        concat!(
+            "enum EF { V(List<Float>) }\n",
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = [nan]\n",
+            " let a = EF.V(shared)\n",
+            " let b = EF.V(shared)\n",
+            " print(str(a == b))\n",
+            " print(str(EF.V([nan]) == EF.V([nan])))\n",
+            " assert_eq(a, b)\n",
+            " let lst = [a]\n",
+            " print(str(lst == [b]))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file2.to_str().unwrap(), "--engine", "native"],
+        dir2.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nfalse\ntrue\nok\n");
+}
+
+#[test]
+fn native_engine_recursive_enum_fail_closed() {
+    // Recursive enum types would loop codegen recursion over
+    // payload types (equality/size generation): the registry
+    // gate rejects the cycle member cleanly at its decl span.
+    // (Tree/VM accept them; documented subset boundary.)
+    let dir = TempDir::new("native-recursive-enum");
+    for (tag, src, needle) in [
+        (
+            "self",
+            "enum E { V(E), N }\nfn main() { print(str(E.V(E.N) == E.V(E.N))) }\n",
+            "recursive enum `E`",
+        ),
+        (
+            "mutual",
+            "enum A { V(B), N }\nenum B { W(A), M }\nfn main() { print(str(A.V(B.M))) }\n",
+            "recursive enum",
+        ),
+        (
+            "container",
+            "enum E { V(List<E>), N }\nfn main() { print(str(E.V([E.N]))) }\n",
+            "recursive enum `E`",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains(needle),
+            "{tag} expected {needle}: {}",
             stdout(&output)
         );
         assert!(
