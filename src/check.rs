@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::*;
+use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0204, E0205, E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310,
     E0311, E0312, E0313, E0314, E0315, E0402, E0403, E0404, W0001, W0401,
@@ -31,41 +32,6 @@ pub fn check(program: &Program) -> CheckOutput {
         diagnostics: checker.diagnostics,
     }
 }
-
-const BUILTINS: &[&str] = &[
-    "print",
-    "str",
-    "type_of",
-    "len",
-    "push",
-    "pop",
-    "get",
-    "set",
-    "keys",
-    "has",
-    "join",
-    "split",
-    "trim",
-    "contains",
-    "starts_with",
-    "ends_with",
-    "chars",
-    "parse_int",
-    "parse_float",
-    "abs",
-    "min",
-    "max",
-    "range",
-    "assert",
-    "assert_eq",
-    "panic",
-    "float",
-    "int",
-    "clock_ms",
-    "rand_int",
-    "read_file",
-    "write_file",
-];
 
 const RESERVED_TYPES: &[&str] = &[
     "Int", "Float", "Bool", "Str", "Nil", "List", "Map", "Option", "Result",
@@ -118,15 +84,15 @@ struct Checker<'a> {
     current_fn: Option<String>,
     context: Context,
     in_contract: bool,
-    direct_effects: BTreeMap<String, BTreeSet<String>>,
+    direct_effects: BTreeMap<String, BTreeSet<Effect>>,
     call_edges: BTreeMap<String, BTreeSet<String>>,
-    startup_effects: BTreeSet<String>,
+    startup_effects: BTreeSet<Effect>,
     startup_calls: BTreeSet<String>,
     contract_calls: Vec<(String, Span, String)>,
     resolving_aliases: BTreeSet<String>,
     resolved_aliases: BTreeMap<String, Type>,
-    effects: BTreeMap<String, BTreeSet<String>>,
-    main_effects: BTreeSet<String>,
+    effects: BTreeMap<String, BTreeSet<Effect>>,
+    main_effects: BTreeSet<Effect>,
 }
 
 impl<'a> Checker<'a> {
@@ -259,7 +225,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Item::Fn(f) => {
-                    if BUILTINS.contains(&f.name.as_str()) {
+                    if Builtin::lookup(&f.name).is_some() {
                         self.error(
                             E0204,
                             format!("`{}` is a reserved built-in function", f.name),
@@ -277,7 +243,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Item::Global(g) => {
-                    if BUILTINS.contains(&g.name.as_str()) {
+                    if Builtin::lookup(&g.name).is_some() {
                         self.error(
                             E0204,
                             format!("`{}` is a reserved built-in function", g.name),
@@ -515,15 +481,17 @@ impl<'a> Checker<'a> {
             if let Some(effects) = &decl.effects {
                 let mut set = BTreeSet::new();
                 for (i, name) in effects.iter().enumerate() {
-                    if !effect_is_known(name) {
+                    let Some(effect) = Effect::parse(name) else {
                         let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
                         self.error_help(
                             E0404,
                             format!("unknown effect `{name}`"),
                             span,
-                            format!("Known effects: {}.", KNOWN_EFFECTS.join(", ")),
+                            format!("Known effects: {}.", Effect::list(Effect::ALL)),
                         );
-                    } else if !set.insert(name.clone()) {
+                        continue;
+                    };
+                    if !set.insert(effect) {
                         let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
                         self.error(
                             E0204,
@@ -706,7 +674,7 @@ impl<'a> Checker<'a> {
                 let mut found = BTreeSet::new();
                 for callee in callees {
                     if let Some(set) = effects.get(callee) {
-                        found.extend(set.iter().cloned());
+                        found.extend(set.iter().copied());
                     }
                 }
                 if found.is_empty() {
@@ -724,19 +692,19 @@ impl<'a> Checker<'a> {
         // Startup constants must not perform effects; report if one slipped
         // through (the checker rejects direct effectful builtins there).
         if let Some(main) = effects.get("main") {
-            self.startup_effects.extend(main.iter().cloned());
+            self.startup_effects.extend(main.iter().copied());
         }
         for callee in &self.startup_calls {
             if let Some(set) = effects.get(callee) {
-                self.startup_effects.extend(set.iter().cloned());
+                self.startup_effects.extend(set.iter().copied());
             }
         }
 
         let mut main_effects = BTreeSet::new();
         if let Some(set) = effects.get("main") {
-            main_effects.extend(set.iter().cloned());
+            main_effects.extend(set.iter().copied());
         }
-        main_effects.extend(self.startup_effects.iter().cloned());
+        main_effects.extend(self.startup_effects.iter().copied());
 
         self.effects = effects;
         self.main_effects = main_effects;
@@ -750,7 +718,7 @@ impl<'a> Checker<'a> {
                     E0402,
                     format!(
                         "contract of `{caller}` calls `{callee}`, which performs effects: {}",
-                        effects[&callee].iter().cloned().collect::<Vec<_>>().join(", ")
+                        Effect::list(&effects[&callee])
                     ),
                     span,
                     "Contracts must be pure predicates so they can be checked before and after any call.",
@@ -768,19 +736,15 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let inferred = effects.get(&name).cloned().unwrap_or_default();
-            let missing: Vec<String> = inferred
-                .iter()
-                .filter(|e| !declared.contains(*e))
-                .cloned()
-                .collect();
+            let missing = Effect::list(inferred.difference(declared));
             if !missing.is_empty() {
                 self.error_help(
                     E0403,
                     format!(
                         "`{}` declares effects({}) but also performs: {}",
                         name,
-                        declared.iter().cloned().collect::<Vec<_>>().join(", "),
-                        missing.join(", ")
+                        Effect::list(declared),
+                        missing
                     ),
                     sig.name_span,
                     "Either declare the missing effects or remove the effectful calls.",
@@ -1838,8 +1802,8 @@ impl<'a> Checker<'a> {
 
         if path.len() == 1 {
             let name = &path[0];
-            if BUILTINS.contains(&name.as_str()) {
-                return self.check_builtin(name, args, span);
+            if let Some(builtin) = Builtin::lookup(name) {
+                return self.check_builtin(builtin, args, span);
             }
             if let Some(sig) = self.functions.get(name).cloned() {
                 if self.context == Context::Global {
@@ -2081,9 +2045,9 @@ impl<'a> Checker<'a> {
         self.infer_expr(&args[0].value)
     }
 
-    fn check_builtin(&mut self, name: &str, args: &[Arg], span: Span) -> Type {
-        let effect = builtin_effect(name);
-        if let Some(effect) = effect {
+    fn check_builtin(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> Type {
+        let name = builtin.name();
+        if let Some(effect) = builtin.effect() {
             if self.in_contract {
                 self.error(
                     E0402,
@@ -2100,7 +2064,7 @@ impl<'a> Checker<'a> {
                 self.direct_effects
                     .entry(current.clone())
                     .or_default()
-                    .insert(effect.to_string());
+                    .insert(effect);
             } else if self.context == Context::Test {
                 // Tests run under an explicit policy; no function effect to
                 // propagate, and the runtime still enforces the policy.
@@ -2120,22 +2084,22 @@ impl<'a> Checker<'a> {
             }
         };
 
-        match name {
-            "print" => {
+        match builtin {
+            Builtin::Print => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Nil
             }
-            "str" | "type_of" => {
+            Builtin::Str | Builtin::TypeOf => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.infer_expr(&args[0].value);
                 }
                 Type::Str
             }
-            "len" => {
+            Builtin::Len => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     let ty = self.infer_expr(&args[0].value);
@@ -2149,7 +2113,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Int
             }
-            "push" => {
+            Builtin::Push => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2163,15 +2127,15 @@ impl<'a> Checker<'a> {
                             args[0].value.span,
                         );
                     }
-                    self.require_mutable_arg(&args[0].value, "push");
+                    self.require_mutable_arg(&args[0].value, name);
                 }
                 Type::Nil
             }
-            "pop" => {
+            Builtin::Pop => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     let list_ty = self.infer_expr(&args[0].value);
-                    self.require_mutable_arg(&args[0].value, "pop");
+                    self.require_mutable_arg(&args[0].value, name);
                     return match list_ty {
                         Type::List(inner) => Type::Option(inner),
                         Type::Never => Type::Option(Box::new(Type::Never)),
@@ -2187,7 +2151,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Option(Box::new(Type::Never))
             }
-            "get" => {
+            Builtin::Get => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2209,7 +2173,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Option(Box::new(Type::Never))
             }
-            "set" => {
+            Builtin::Set => {
                 if arity(self, 3) {
                     for arg in args {
                         self.reject_named(arg, "built-in functions");
@@ -2232,11 +2196,11 @@ impl<'a> Checker<'a> {
                             args[0].value.span,
                         );
                     }
-                    self.require_mutable_arg(&args[0].value, "set");
+                    self.require_mutable_arg(&args[0].value, name);
                 }
                 Type::Nil
             }
-            "keys" => {
+            Builtin::Keys => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     let map_ty = self.infer_expr(&args[0].value);
@@ -2253,7 +2217,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::List(Box::new(Type::Never))
             }
-            "has" => {
+            Builtin::Has => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2270,7 +2234,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Bool
             }
-            "join" => {
+            Builtin::Join => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2279,7 +2243,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Str
             }
-            "split" => {
+            Builtin::Split => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2288,14 +2252,14 @@ impl<'a> Checker<'a> {
                 }
                 Type::List(Box::new(Type::Str))
             }
-            "trim" => {
+            Builtin::Trim => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Str
             }
-            "contains" | "starts_with" | "ends_with" => {
+            Builtin::Contains | Builtin::StartsWith | Builtin::EndsWith => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2304,28 +2268,28 @@ impl<'a> Checker<'a> {
                 }
                 Type::Bool
             }
-            "chars" => {
+            Builtin::Chars => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::List(Box::new(Type::Str))
             }
-            "parse_int" => {
+            Builtin::ParseInt => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Option(Box::new(Type::Int))
             }
-            "parse_float" => {
+            Builtin::ParseFloat => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Option(Box::new(Type::Float))
             }
-            "abs" => {
+            Builtin::Abs => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     let ty = self.infer_expr(&args[0].value);
@@ -2345,7 +2309,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Int
             }
-            "min" | "max" => {
+            Builtin::Min | Builtin::Max => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2368,7 +2332,7 @@ impl<'a> Checker<'a> {
                 }
                 Type::Int
             }
-            "range" => {
+            Builtin::Range => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2377,14 +2341,14 @@ impl<'a> Checker<'a> {
                 }
                 Type::List(Box::new(Type::Int))
             }
-            "assert" => {
+            Builtin::Assert => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Bool);
                 }
                 Type::Nil
             }
-            "assert_eq" => {
+            Builtin::AssertEq => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2404,32 +2368,32 @@ impl<'a> Checker<'a> {
                 }
                 Type::Nil
             }
-            "panic" => {
+            Builtin::Panic => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Never
             }
-            "float" => {
+            Builtin::Float => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Int);
                 }
                 Type::Float
             }
-            "int" => {
+            Builtin::Int => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Float);
                 }
                 Type::Int
             }
-            "clock_ms" => {
+            Builtin::ClockMs => {
                 arity(self, 0);
                 Type::Int
             }
-            "rand_int" => {
+            Builtin::RandInt => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2438,14 +2402,14 @@ impl<'a> Checker<'a> {
                 }
                 Type::Int
             }
-            "read_file" => {
+            Builtin::ReadFile => {
                 if arity(self, 1) {
                     self.reject_named(&args[0], "built-in functions");
                     self.check_expr_against(&args[0].value, &Type::Str);
                 }
                 Type::Result(Box::new(Type::Str), Box::new(Type::Str))
             }
-            "write_file" => {
+            Builtin::WriteFile => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");
                     self.reject_named(&args[1], "built-in functions");
@@ -2453,10 +2417,6 @@ impl<'a> Checker<'a> {
                     self.check_expr_against(&args[1].value, &Type::Str);
                 }
                 Type::Result(Box::new(Type::Nil), Box::new(Type::Str))
-            }
-            _ => {
-                self.error(E0301, format!("unknown function `{name}`"), span);
-                Type::Never
             }
         }
     }
@@ -2486,15 +2446,5 @@ fn needs_annotation(ty: &Type) -> bool {
         Type::Option(inner) => matches!(**inner, Type::Never),
         Type::Map(key, value) => matches!(**key, Type::Never) || matches!(**value, Type::Never),
         _ => false,
-    }
-}
-
-fn builtin_effect(name: &str) -> Option<&'static str> {
-    match name {
-        "print" => Some("io"),
-        "clock_ms" => Some("time"),
-        "rand_int" => Some("rand"),
-        "read_file" | "write_file" => Some("fs"),
-        _ => None,
     }
 }

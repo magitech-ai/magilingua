@@ -17,16 +17,17 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::*;
+use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0605,
     E0606, E0607, E0701, E0702, E0703,
 };
 use crate::span::Span;
-use crate::types::Checked;
+use crate::types::{Checked, Effect};
 
 #[derive(Clone, Debug)]
 pub struct Policy {
-    pub allowed_effects: BTreeSet<String>,
+    pub allowed_effects: BTreeSet<Effect>,
     pub fs_root: PathBuf,
     pub max_steps: u64,
     pub max_depth: usize,
@@ -36,7 +37,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Policy {
-            allowed_effects: ["io".to_string()].into_iter().collect(),
+            allowed_effects: [Effect::Io].into_iter().collect(),
             fs_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             max_steps: 5_000_000,
             max_depth: 256,
@@ -569,8 +570,8 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    fn require_effect(&self, effect: &str, span: Span) -> Result<(), Trap> {
-        if self.policy.allowed_effects.contains(effect) {
+    fn require_effect(&self, effect: Effect, span: Span) -> Result<(), Trap> {
+        if self.policy.allowed_effects.contains(&effect) {
             Ok(())
         } else {
             Err(Trap::new(
@@ -1395,8 +1396,8 @@ impl<'a> Interpreter<'a> {
         };
         if path.len() == 1 {
             let name = path[0].clone();
-            if is_builtin(&name) {
-                return self.eval_builtin(&name, args, span);
+            if let Some(builtin) = Builtin::lookup(&name) {
+                return self.eval_builtin(builtin, args, span);
             }
             if self.functions.contains_key(&name) {
                 let mut values = Vec::with_capacity(args.len());
@@ -1680,55 +1681,49 @@ impl<'a> Interpreter<'a> {
 
     // --------------------------------------------------------------- builtins
 
-    fn eval_builtin(&mut self, name: &str, args: &[Arg], span: Span) -> EvalResult {
-        // Effect gates fire before argument evaluation would be surprising;
-        // evaluate arguments first is also fine because effectful arguments
-        // gate themselves. Gate first for a clear E0401.
-        match name {
-            "print" => self.require_effect("io", span)?,
-            "clock_ms" => self.require_effect("time", span)?,
-            "rand_int" => self.require_effect("rand", span)?,
-            "read_file" | "write_file" => self.require_effect("fs", span)?,
-            _ => {}
+    fn eval_builtin(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> EvalResult {
+        let name = builtin.name();
+        if let Some(effect) = builtin.effect() {
+            self.require_effect(effect, span)?;
         }
         let mut values: Vec<Value> = Vec::with_capacity(args.len());
         for arg in args {
             values.push(self.eval(&arg.value)?);
         }
         let arg = |index: usize| -> &Value { values.get(index).unwrap_or(&Value::Nil) };
-        match name {
-            "print" => {
+        match builtin {
+            Builtin::Print => {
                 self.output.push_str(&arg(0).display());
                 self.output.push('\n');
                 Ok(Value::Nil)
             }
-            "str" => Ok(Value::str(arg(0).display())),
-            "type_of" => Ok(Value::str(value_type_label(arg(0)))),
-            "len" => match arg(0) {
+            Builtin::Str => Ok(Value::str(arg(0).display())),
+            Builtin::TypeOf => Ok(Value::str(value_type_label(arg(0)))),
+            Builtin::Len => match arg(0) {
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
                 Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
                 Value::Map(map) => Ok(Value::Int(map.borrow().len() as i64)),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "push" => match arg(0) {
+            Builtin::Push => match arg(0) {
                 Value::List(items) => {
                     items.borrow_mut().push(arg(1).clone());
                     Ok(Value::Nil)
                 }
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "pop" => match arg(0) {
+            Builtin::Pop => match arg(0) {
                 Value::List(items) => Ok(pop_value(items)),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "get" => match arg(0) {
+            Builtin::Get => match arg(0) {
                 Value::Map(map) => {
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Option(map.borrow().get(&key).cloned().map(Box::new)))
                 }
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "set" => match arg(0) {
+            Builtin::Set => match arg(0) {
                 Value::Map(map) => {
                     let key = map_key(arg(1), args[1].value.span)?;
                     map.borrow_mut().insert(key, arg(2).clone());
@@ -1736,7 +1731,7 @@ impl<'a> Interpreter<'a> {
                 }
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "keys" => match arg(0) {
+            Builtin::Keys => match arg(0) {
                 Value::Map(map) => {
                     let keys: Vec<Value> = map
                         .borrow()
@@ -1751,14 +1746,14 @@ impl<'a> Interpreter<'a> {
                 }
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "has" => match arg(0) {
+            Builtin::Has => match arg(0) {
                 Value::Map(map) => {
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Bool(map.borrow().contains_key(&key)))
                 }
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "join" => match (arg(0), arg(1)) {
+            Builtin::Join => match (arg(0), arg(1)) {
                 (Value::List(items), Value::Str(separator)) => {
                     let parts: Vec<String> = items
                         .borrow()
@@ -1772,7 +1767,7 @@ impl<'a> Interpreter<'a> {
                 }
                 (other, _) => Err(builtin_type_trap(name, other, span)),
             },
-            "split" => match (arg(0), arg(1)) {
+            Builtin::Split => match (arg(0), arg(1)) {
                 (Value::Str(text), Value::Str(separator)) => {
                     let parts: Vec<Value> = if separator.is_empty() {
                         text.chars().map(|c| Value::str(c.to_string())).collect()
@@ -1785,20 +1780,26 @@ impl<'a> Interpreter<'a> {
                 }
                 (other, _) => Err(builtin_type_trap(name, other, span)),
             },
-            "trim" => match arg(0) {
+            Builtin::Trim => match arg(0) {
                 Value::Str(s) => Ok(Value::str(s.trim().to_string())),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "contains" => str_predicate(name, arg(0), arg(1), span),
-            "starts_with" => str_predicate(name, arg(0), arg(1), span),
-            "ends_with" => str_predicate(name, arg(0), arg(1), span),
-            "chars" => match arg(0) {
+            Builtin::Contains => {
+                str_predicate(name, arg(0), arg(1), span, |s, part| s.contains(part))
+            }
+            Builtin::StartsWith => {
+                str_predicate(name, arg(0), arg(1), span, |s, part| s.starts_with(part))
+            }
+            Builtin::EndsWith => {
+                str_predicate(name, arg(0), arg(1), span, |s, part| s.ends_with(part))
+            }
+            Builtin::Chars => match arg(0) {
                 Value::Str(s) => Ok(Value::list(
                     s.chars().map(|c| Value::str(c.to_string())).collect(),
                 )),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "parse_int" => match arg(0) {
+            Builtin::ParseInt => match arg(0) {
                 Value::Str(s) => Ok(Value::Option(
                     s.trim()
                         .parse::<i64>()
@@ -1807,7 +1808,7 @@ impl<'a> Interpreter<'a> {
                 )),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "parse_float" => match arg(0) {
+            Builtin::ParseFloat => match arg(0) {
                 Value::Str(s) => Ok(Value::Option(
                     s.trim()
                         .parse::<f64>()
@@ -1817,7 +1818,7 @@ impl<'a> Interpreter<'a> {
                 )),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "abs" => match arg(0) {
+            Builtin::Abs => match arg(0) {
                 Value::Int(v) => v
                     .checked_abs()
                     .map(Value::Int)
@@ -1825,7 +1826,7 @@ impl<'a> Interpreter<'a> {
                 Value::Float(v) => Ok(Value::Float(v.abs())),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "min" | "max" => {
+            Builtin::Min | Builtin::Max => {
                 let order = compare_values(arg(0), arg(1)).ok_or_else(|| {
                     Trap::new(
                         E0606,
@@ -1833,7 +1834,7 @@ impl<'a> Interpreter<'a> {
                         span,
                     )
                 })?;
-                let pick_first = if name == "min" {
+                let pick_first = if builtin == Builtin::Min {
                     order != std::cmp::Ordering::Greater
                 } else {
                     order != std::cmp::Ordering::Less
@@ -1844,7 +1845,7 @@ impl<'a> Interpreter<'a> {
                     arg(1).clone()
                 })
             }
-            "range" => match (arg(0), arg(1)) {
+            Builtin::Range => match (arg(0), arg(1)) {
                 (Value::Int(start), Value::Int(end)) => {
                     let mut items = Vec::new();
                     let mut current = *start;
@@ -1860,12 +1861,12 @@ impl<'a> Interpreter<'a> {
                 }
                 (other, _) => Err(builtin_type_trap(name, other, span)),
             },
-            "assert" => match arg(0) {
+            Builtin::Assert => match arg(0) {
                 Value::Bool(true) => Ok(Value::Nil),
                 Value::Bool(false) => Err(Trap::new(E0503, "assertion failed", span)),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "assert_eq" => {
+            Builtin::AssertEq => {
                 if values_equal(arg(0), arg(1), span)? {
                     Ok(Value::Nil)
                 } else {
@@ -1876,7 +1877,7 @@ impl<'a> Interpreter<'a> {
                     ))
                 }
             }
-            "panic" => Err(Trap::new(
+            Builtin::Panic => Err(Trap::new(
                 E0605,
                 match arg(0) {
                     Value::Str(s) => (**s).clone(),
@@ -1884,12 +1885,12 @@ impl<'a> Interpreter<'a> {
                 },
                 span,
             )),
-            "float" => match arg(0) {
+            Builtin::Float => match arg(0) {
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Float(v) => Ok(Value::Float(*v)),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "int" => match arg(0) {
+            Builtin::Int => match arg(0) {
                 Value::Float(v) => {
                     if v.is_finite() && *v >= i64::MIN as f64 && *v <= i64::MAX as f64 {
                         Ok(Value::Int(*v as i64))
@@ -1904,14 +1905,14 @@ impl<'a> Interpreter<'a> {
                 Value::Int(v) => Ok(Value::Int(*v)),
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "clock_ms" => {
+            Builtin::ClockMs => {
                 let millis = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
                 Ok(Value::Int(millis))
             }
-            "rand_int" => match (arg(0), arg(1)) {
+            Builtin::RandInt => match (arg(0), arg(1)) {
                 (Value::Int(low), Value::Int(high)) => {
                     if high <= low {
                         return Err(Trap::new(
@@ -1926,7 +1927,7 @@ impl<'a> Interpreter<'a> {
                 }
                 (other, _) => Err(builtin_type_trap(name, other, span)),
             },
-            "read_file" => match arg(0) {
+            Builtin::ReadFile => match arg(0) {
                 Value::Str(path) => match self.open_under_root(path, span, false) {
                     Ok(mut file) => {
                         let mut contents = String::new();
@@ -1946,7 +1947,7 @@ impl<'a> Interpreter<'a> {
                 },
                 other => Err(builtin_type_trap(name, other, span)),
             },
-            "write_file" => match (arg(0), arg(1)) {
+            Builtin::WriteFile => match (arg(0), arg(1)) {
                 (Value::Str(path), Value::Str(contents)) => {
                     match self.open_under_root(path, span, true) {
                         Ok(mut file) => match file.write_all(contents.as_bytes()) {
@@ -1965,7 +1966,6 @@ impl<'a> Interpreter<'a> {
                 }
                 (other, _) => Err(builtin_type_trap(name, other, span)),
             },
-            _ => Err(Trap::new(E0606, format!("unknown builtin `{name}`"), span)),
         }
     }
 }
@@ -1988,16 +1988,15 @@ fn value_type_label(value: &Value) -> String {
     }
 }
 
-fn str_predicate(name: &str, haystack: &Value, needle: &Value, span: Span) -> EvalResult {
+fn str_predicate(
+    name: &str,
+    haystack: &Value,
+    needle: &Value,
+    span: Span,
+    predicate: fn(&str, &str) -> bool,
+) -> EvalResult {
     match (haystack, needle) {
-        (Value::Str(text), Value::Str(part)) => {
-            let result = match name {
-                "contains" => text.contains(part.as_str()),
-                "starts_with" => text.starts_with(part.as_str()),
-                _ => text.ends_with(part.as_str()),
-            };
-            Ok(Value::Bool(result))
-        }
+        (Value::Str(text), Value::Str(part)) => Ok(Value::Bool(predicate(text, part))),
         (other, _) => Err(builtin_type_trap(name, other, span)),
     }
 }
@@ -2051,44 +2050,6 @@ fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
         E0606,
         format!("`{name}` cannot be applied to a {}", value.type_name()),
         span,
-    )
-}
-
-fn is_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "print"
-            | "str"
-            | "type_of"
-            | "len"
-            | "push"
-            | "pop"
-            | "get"
-            | "set"
-            | "keys"
-            | "has"
-            | "join"
-            | "split"
-            | "trim"
-            | "contains"
-            | "starts_with"
-            | "ends_with"
-            | "chars"
-            | "parse_int"
-            | "parse_float"
-            | "abs"
-            | "min"
-            | "max"
-            | "range"
-            | "assert"
-            | "assert_eq"
-            | "panic"
-            | "float"
-            | "int"
-            | "clock_ms"
-            | "rand_int"
-            | "read_file"
-            | "write_file"
     )
 }
 

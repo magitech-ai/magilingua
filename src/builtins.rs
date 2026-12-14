@@ -1,0 +1,62 @@
+//! Source names and capability requirements shared by the checker and interpreter.
+
+use crate::types::Effect;
+
+macro_rules! builtins {
+    ($( $variant:ident => ($name:literal, $effect:expr) ),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Builtin { $( $variant ),+ }
+
+        impl Builtin {
+            pub(crate) fn lookup(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn name(self) -> &'static str {
+                match self { $( Self::$variant => $name, )+ }
+            }
+
+            pub(crate) fn effect(self) -> Option<Effect> {
+                match self { $( Self::$variant => $effect, )+ }
+            }
+        }
+    };
+}
+
+builtins! {
+    Print => ("print", Some(Effect::Io)),
+    Str => ("str", None),
+    TypeOf => ("type_of", None),
+    Len => ("len", None),
+    Push => ("push", None),
+    Pop => ("pop", None),
+    Get => ("get", None),
+    Set => ("set", None),
+    Keys => ("keys", None),
+    Has => ("has", None),
+    Join => ("join", None),
+    Split => ("split", None),
+    Trim => ("trim", None),
+    Contains => ("contains", None),
+    StartsWith => ("starts_with", None),
+    EndsWith => ("ends_with", None),
+    Chars => ("chars", None),
+    ParseInt => ("parse_int", None),
+    ParseFloat => ("parse_float", None),
+    Abs => ("abs", None),
+    Min => ("min", None),
+    Max => ("max", None),
+    Range => ("range", None),
+    Assert => ("assert", None),
+    AssertEq => ("assert_eq", None),
+    Panic => ("panic", None),
+    Float => ("float", None),
+    Int => ("int", None),
+    ClockMs => ("clock_ms", Some(Effect::Time)),
+    RandInt => ("rand_int", Some(Effect::Rand)),
+    ReadFile => ("read_file", Some(Effect::Fs)),
+    WriteFile => ("write_file", Some(Effect::Fs)),
+}

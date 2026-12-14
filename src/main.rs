@@ -183,24 +183,14 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         }
     });
-    let allowed_effects = match &opts.allow {
-        Some(raw) => parse_effects(raw)?,
-        None => {
-            if is_test {
-                magilingua::types::KNOWN_EFFECTS
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect()
-            } else {
-                ["io".to_string()].into_iter().collect()
-            }
-        }
+    let mut policy = if is_test {
+        magilingua::default_test_policy(fs_root)
+    } else {
+        magilingua::default_run_policy(fs_root)
     };
-    let mut policy = Policy {
-        allowed_effects,
-        fs_root,
-        ..Policy::default()
-    };
+    if let Some(raw) = &opts.allow {
+        policy.allowed_effects = parse_effects(raw)?;
+    }
     if let Some(steps) = opts.max_steps {
         policy.max_steps = steps;
     }
@@ -417,7 +407,7 @@ fn describe_human(checked: &magilingua::types::Checked) -> String {
             let effects = checked
                 .effects
                 .get(name)
-                .map(|s| s.iter().cloned().collect::<Vec<_>>().join(", "))
+                .map(magilingua::types::Effect::list)
                 .unwrap_or_default();
             out.push_str(&format!(
                 "  fn {name}({}) -> {}  effects: [{}]\n",

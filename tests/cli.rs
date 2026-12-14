@@ -164,6 +164,71 @@ fn runtime_policy_denies_effects() {
 }
 
 #[test]
+fn builtin_effects_reach_callers_and_require_the_corresponding_grant() {
+    let dir = TempDir::new("builtin-policy");
+    for (call, effect) in [
+        (r#"print("hello")"#, "io"),
+        ("clock_ms()", "time"),
+        ("rand_int(0, 1)", "rand"),
+        (r#"read_file("prog.magilingua")"#, "fs"),
+        (r#"write_file("result.txt", "ok")"#, "fs"),
+    ] {
+        dir.write(
+            "prog.magilingua",
+            &format!("fn work() {{ let result = {call} }}\nfn main() {{ work() }}\n"),
+        );
+        let description = run(&["describe", "prog.magilingua", "--json"], dir.path());
+        assert!(
+            description.status.success(),
+            "{call}: {}",
+            stdout(&description)
+        );
+        assert!(
+            stdout(&description).contains(&format!(r#""main_effects":["{effect}"]"#)),
+            "{call}: {}",
+            stdout(&description)
+        );
+
+        let denied = run(
+            &["run", "prog.magilingua", "--allow", "none", "--json"],
+            dir.path(),
+        );
+        assert_eq!(denied.status.code(), Some(1), "{call}: {}", stdout(&denied));
+        assert!(
+            stdout(&denied).contains(r#""code":"E0401""#),
+            "{call}: {}",
+            stdout(&denied)
+        );
+        assert!(
+            stdout(&denied).contains(&format!("effect `{effect}` is denied")),
+            "{call}: {}",
+            stdout(&denied)
+        );
+
+        let granted = run(
+            &["run", "prog.magilingua", "--allow", effect, "--json"],
+            dir.path(),
+        );
+        assert!(granted.status.success(), "{call}: {}", stdout(&granted));
+    }
+}
+
+#[test]
+fn denied_builtin_traps_before_evaluating_its_arguments() {
+    let (_, output) = run_src(
+        "denied-args",
+        "fn main() { print(panic(\"argument was evaluated\")) }\n",
+        &["--allow", "none", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stdout(&output).contains(r#""code":"E0401""#),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn requires_contract_traps() {
     let (_dir, output) = run_src(
         "requires",
