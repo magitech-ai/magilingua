@@ -4215,6 +4215,10 @@ fn native_engine_list_containers_basics() {
             " let os = [Some(1), None]\n",
             " print(str(os))\n",
             " print(type_of(os))\n",
+            " let mut rs = [P(x: 9, xs: [\"z\"])]\n",
+            " print(str(pop(rs)))\n",
+            " let z = [[]]\n",
+            " print(str(z))\n",
             "}\n",
         ),
     );
@@ -4225,7 +4229,7 @@ fn native_engine_list_containers_basics() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "[[1, 2], [], [3]]\nList<List<Int>>\nOption.Some([3])\n[[1, 2, 99], []]\n[{ x: 1, xs: [\"a\"] }, { x: 2, xs: [] }]\nList<Record>\n[\"a\"]\n1\n2\n[E.A(1), E.B]\n[Option.Some(1), Option.None]\nList<Option>\n"
+        "[[1, 2], [], [3]]\nList<List<Int>>\nOption.Some([3])\n[[1, 2, 99], []]\n[{ x: 1, xs: [\"a\"] }, { x: 2, xs: [] }]\nList<Record>\n[\"a\"]\n1\n2\n[E.A(1), E.B]\n[Option.Some(1), Option.None]\nList<Option>\nOption.Some({ x: 9, xs: [\"z\"] })\n[[]]\n"
     );
 }
 
@@ -4299,6 +4303,51 @@ fn native_engine_list_container_concat_charge() {
             );
             assert!(
                 stdout(&output).contains("314 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_list_containers_shared_enum_charge() {
+    // Enum payload dedup in charged_size: the header counts
+    // per occurrence but the shared Str payload counts once.
+    // e charge 26 + [e] 24 + concat (32 + 2*18 header + 21
+    // payload-once) 89 + str 29 + print 29+16 = 264 total.
+    let dir = TempDir::new("native-list-enum-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum E { S(Str) }\nfn main() {\n let e = E.S(\"hello\")\n let a = [e]\n let c = a + a\n print(str(c))\n}\n",
+    );
+    for (budget, ok) in [("263", false), ("264", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("264 bytes charged"),
                 "got: {}",
                 stdout(&output)
             );

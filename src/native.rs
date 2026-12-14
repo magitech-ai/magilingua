@@ -1363,8 +1363,7 @@ impl<'a> Gen<'a> {
                             .iter()
                             .map(|(n, fty)| {
                                 format!(
-                                    "{}.len() as u64 + {}",
-                                    n,
+                                    "{n:?}.len() as u64 + {}",
                                     self.size_of_expr(fty, &format!("&v.f_{n}"))
                                 )
                             })
@@ -1374,14 +1373,27 @@ impl<'a> Gen<'a> {
                 }
                 STy::Enum(ename) => {
                     let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                    // Tree parity: the enum header counts per
+                    // occurrence, but payload children dedup by
+                    // payload-Rc identity via `seen` — native
+                    // enum identity is the Rc itself.
+                    out.push_str(
+                        "    let mg_first = mg_seen.insert(std::rc::Rc::as_ptr(v) as usize);\n",
+                    );
                     out.push_str("    match &**v {\n");
                     for (vname, payload) in &variants {
                         let rv = enum_variant_rust(vname);
                         let mut expr = format!("16 + {} + {}", ename.len(), vname.len());
-                        for (i, pty) in payload.iter().enumerate() {
-                            let psz = self.size_of_expr(pty, &format!("p{i}"));
-                            expr.push_str(" + ");
-                            expr.push_str(&psz);
+                        if !payload.is_empty() {
+                            let sizes: Vec<String> = payload
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pty)| self.size_of_expr(pty, &format!("p{i}")))
+                                .collect();
+                            expr.push_str(&format!(
+                                " + if mg_first {{ {} }} else {{ 0 }}",
+                                sizes.join(" + ")
+                            ));
                         }
                         if payload.is_empty() {
                             out.push_str(&format!("        MgEnum_{ename}::{rv} => {expr},\n"));
@@ -2823,18 +2835,100 @@ impl<'a> FnGen<'a> {
                         }
                     }
                 }
-                // No element evidence: borrow the expect hint if
-                // any, else an Int placeholder (only sound where
-                // the element type is unobservable — len/type_of/
-                // display of empty, eq of empties; real uses are
-                // still type-checked against it downstream).
-                let elem_ty = match &elem_ty {
-                    Some(STy::Never) | None => match &self.expect {
-                        Some(STy::List(elem)) => (**elem).clone(),
-                        _ => STy::Int,
+                // Evidence-based element type, if any: from
+                // non-empty items, else the expect hint. With
+                // no evidence at all (e.g. `[[]]`), empty items
+                // generate unguided (their own placeholder
+                // types) and define the element type by
+                // consensus — the placeholder is only sound
+                // where the element type is unobservable
+                // downstream, as before.
+                let guided: Option<STy> = match &elem_ty {
+                    Some(t) if *t != STy::Never => Some(t.clone()),
+                    _ => match &self.expect {
+                        Some(STy::List(elem)) => Some((**elem).clone()),
+                        _ => None,
                     },
-                    Some(ty) => ty.clone(),
                 };
+                if let Some(et) = &guided {
+                    if *et == STy::Never {
+                        return Err(
+                            self.unsupported("list literal with diverging elements", expr.span)
+                        );
+                    }
+                    if !nested_elem_ok(et) {
+                        return Err(self.unsupported(
+                            "list literal with non-scalar elements (native subset)",
+                            expr.span,
+                        ));
+                    }
+                }
+                let mut final_elem: Option<STy> = guided.clone();
+                let mut temps: Vec<String> = Vec::new();
+                let mut stmts = String::new();
+                for (idx, item) in items.iter().enumerate() {
+                    // Items whose inferred type differs from the
+                    // unified element type (e.g. `None` beside
+                    // `Some(1)`) regenerate guided by it so ctor
+                    // annotations line up.
+                    let (e, _ty) = match &results[idx] {
+                        Some(r) => match &guided {
+                            Some(et) if r.1 != *et && r.1 != STy::Never => {
+                                let saved = self.expect.replace(et.clone());
+                                let regen = self.gen_expr(item, operand_ctx);
+                                self.expect = saved;
+                                let (e, ty) = regen?;
+                                if ty != *et && ty != STy::Never {
+                                    return Err(self.unsupported(
+                                        "list literal with mixed element types",
+                                        item.span,
+                                    ));
+                                }
+                                (e, ty)
+                            }
+                            _ => r.clone(),
+                        },
+                        None => match &guided {
+                            Some(et) => {
+                                // The item's own type is the
+                                // element type; empty-list items
+                                // read their hint from expect.
+                                let saved = self.expect.replace(et.clone());
+                                let guided_item = self.gen_expr(item, operand_ctx);
+                                self.expect = saved;
+                                let (e, ty) = guided_item?;
+                                if ty != *et {
+                                    return Err(self.unsupported(
+                                        "list literal with mixed element types",
+                                        item.span,
+                                    ));
+                                }
+                                (e, ty)
+                            }
+                            None => {
+                                let saved = self.expect.take();
+                                let unguided = self.gen_expr(item, operand_ctx);
+                                self.expect = saved;
+                                let (e, ty) = unguided?;
+                                match &final_elem {
+                                    None => final_elem = Some(ty.clone()),
+                                    Some(et) if *et == ty => {}
+                                    Some(_) => {
+                                        return Err(self.unsupported(
+                                            "list literal with mixed element types",
+                                            item.span,
+                                        ));
+                                    }
+                                }
+                                (e, ty)
+                            }
+                        },
+                    };
+                    let tmp = self.fresh("e");
+                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                    temps.push(tmp);
+                }
+                let elem_ty = final_elem.unwrap_or(STy::Int);
                 if elem_ty == STy::Never {
                     return Err(self.unsupported("list literal with diverging elements", expr.span));
                 }
@@ -2843,50 +2937,6 @@ impl<'a> FnGen<'a> {
                         "list literal with non-scalar elements (native subset)",
                         expr.span,
                     ));
-                }
-                let mut temps: Vec<String> = Vec::new();
-                let mut stmts = String::new();
-                for (idx, item) in items.iter().enumerate() {
-                    let (e, ty) = match &results[idx] {
-                        // Items whose inferred type differs from
-                        // the unified element type (e.g. `None`
-                        // beside `Some(1)`) regenerate guided by
-                        // it so ctor annotations line up.
-                        Some(r) if r.1 == elem_ty || r.1 == STy::Never => r.clone(),
-                        Some(_) => {
-                            let saved = self.expect.replace(elem_ty.clone());
-                            let guided = self.gen_expr(item, operand_ctx);
-                            self.expect = saved;
-                            let (e, ty) = guided?;
-                            if ty != elem_ty && ty != STy::Never {
-                                return Err(self.unsupported(
-                                    "list literal with mixed element types",
-                                    item.span,
-                                ));
-                            }
-                            (e, ty)
-                        }
-                        None => {
-                            // The item's own type is elem_ty;
-                            // empty-list items read their element
-                            // hint from expect = List<elem>.
-                            let saved = self.expect.replace(elem_ty.clone());
-                            let guided = self.gen_expr(item, operand_ctx);
-                            self.expect = saved;
-                            let (e, ty) = guided?;
-                            if ty != elem_ty {
-                                return Err(self.unsupported(
-                                    "list literal with mixed element types",
-                                    item.span,
-                                ));
-                            }
-                            (e, ty)
-                        }
-                    };
-                    let _ = ty;
-                    let tmp = self.fresh("e");
-                    stmts.push_str(&format!("let {tmp} = {e}; "));
-                    temps.push(tmp);
                 }
                 let vec_ty = elem_ty.rust();
                 let vec_expr = if temps.is_empty() {
