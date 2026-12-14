@@ -1186,8 +1186,11 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                     )));
                 }
                 let span_width = (*high as i128 - *low as i128) as u64;
-                let offset = (host.next_rand() % span_width) as i64;
-                Ok(Value::Int(low + offset))
+                // i128 offset: the u64 remainder can exceed
+                // i64::MAX at full range; the sum fits i64 by
+                // construction (offset < span_width).
+                let offset = (host.next_rand() % span_width) as i128;
+                Ok(Value::Int((*low as i128 + offset) as i64))
             }
             (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },

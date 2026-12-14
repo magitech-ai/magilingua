@@ -5435,7 +5435,7 @@ impl<'a> FnGen<'a> {
                 let rt = self.fresh("r");
                 Ok((
                     format!(
-                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_rand(st, {s}, {e})?; let {lot} = {le}; let {hit} = {he}; if {hit} <= {lot} {{ return Err(MgTrap::coded({E0611:?}, format!(\"\x60rand_int\x60 requires low < high, found [{{}}, {{}})\", {lot}, {hit}), {s}, {e}, None)); }} let {wt} = ({hit} as i128 - {lot} as i128) as u64; let {ot} = (mgh_next_rand(st) % {wt}) as i64; let {rt} = {lot} + {ot}; mgh_charge(st, 16, {s}, {e})?; {rt} }}"
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_rand(st, {s}, {e})?; let {lot} = {le}; let {hit} = {he}; if {hit} <= {lot} {{ return Err(MgTrap::coded({E0611:?}, format!(\"\x60rand_int\x60 requires low < high, found [{{}}, {{}})\", {lot}, {hit}), {s}, {e}, None)); }} let {wt} = ({hit} as i128 - {lot} as i128) as u64; let {ot} = (mgh_next_rand(st) % {wt}) as i128; let {rt} = ({lot} as i128 + {ot}) as i64; mgh_charge(st, 16, {s}, {e})?; {rt} }}"
                     ),
                     STy::Int,
                 ))
