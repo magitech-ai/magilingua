@@ -178,6 +178,11 @@ pub const E0604: &str = "E0604";
 pub const E0605: &str = "E0605";
 pub const E0606: &str = "E0606";
 pub const E0607: &str = "E0607";
+pub const E0608: &str = "E0608";
+pub const E0609: &str = "E0609";
+pub const E0610: &str = "E0610";
+pub const E0611: &str = "E0611";
+pub const E0612: &str = "E0612";
 pub const E0701: &str = "E0701";
 pub const E0702: &str = "E0702";
 pub const E0703: &str = "E0703";
@@ -190,7 +195,8 @@ pub const ALL_CODES: &[&str] = &[
     E0101, E0102, E0103, E0104, E0105, E0201, E0202, E0203, E0204, E0205, E0206, E0207, E0208,
     E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310, E0311, E0312, E0313,
     E0314, E0315, E0401, E0402, E0403, E0404, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
-    E0605, E0606, E0607, E0701, E0702, E0703, E0704, W0001, W0401,
+    E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701, E0702, E0703, E0704, W0001,
+    W0401,
 ];
 
 const CODE_TABLE: &[(&str, &str)] = &[
@@ -332,7 +338,27 @@ const CODE_TABLE: &[(&str, &str)] = &[
     (E0605, "The program called `panic`."),
     (
         E0606,
-        "A runtime failure without a narrower code: internal type mismatch, an invalid runtime operation, or loop control outside a loop.",
+        "A runtime failure without a narrower code: an internal invariant was violated (checker/runtime disagreement).",
+    ),
+    (
+        E0608,
+        "Loop control (`break`/`continue`) or `return` escaped the loop or function that owns it at runtime.",
+    ),
+    (
+        E0609,
+        "`?` was applied to a value that is neither `Result` nor `Option` at runtime.",
+    ),
+    (
+        E0610,
+        "No `match` arm matched at runtime (exhaustiveness was proven statically).",
+    ),
+    (
+        E0611,
+        "An operation was applied to a value of the wrong type at runtime (operand, index, iteration, field access, or comparison).",
+    ),
+    (
+        E0612,
+        "A name, function, path, or record field was not found at runtime (the checker should have caught this).",
     ),
     (
         E0607,
