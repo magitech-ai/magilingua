@@ -266,7 +266,15 @@ ease. Nothing here is implied to exist today.
       options/results); display rendering recurses via the
       on-demand helpers, equality recurses per payload with
       `ptr_eq` shortcuts, and charged sizes recurse with
-      payload dedup. Deep-list payloads remain E0705.
+      payload dedup. Deep-list payloads remain E0705 at this
+      slice.
+      Deep-lists slice (2026-12-14): list nesting is fully
+      recursive and `[None]` singleton literals are admitted,
+      bounded by a container depth cap of 16 (rustc's
+      drop-check overflows E0320 on generated type nesting
+      around depth 31–33; deeper types fail closed E0705).
+      The parser's own depth limit (100) keeps host recursion
+      over admitted types terminating.
       Recursive enum types (self- or mutually-recursive
       payloads) fail closed E0705 at the registry gate:
       codegen recursion over payload types would not

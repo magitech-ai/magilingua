@@ -6,7 +6,8 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), lists of
-//! scalars/scalar-lists/records/enums/options/maps
+//! scalars/lists/records/enums/options/maps (container
+//! nesting depth capped at 16)
 //! (on-demand display and recursive charged-size helpers
 //! mirror the tree walker's `charged_size` incl.
 //! `Rc`-identity dedup), maps with scalar/container values
@@ -236,10 +237,9 @@ fn expr_is_empty_coll(e: &Expr) -> bool {
         || matches!(&e.kind, ExprKind::MapLit(entries) if entries.is_empty())
 }
 
-/// Element/inner types admitted inside `List`/`Option`:
-/// scalars, scalar lists/options, records, enums. (Deeper
-/// nesting and maps/results inside containers arrive in
-/// later slices.)
+/// Element/inner types admitted inside containers (see
+/// `nested_elem_ok` below): recursive over admitted
+/// contents; depth is parser-bounded (E0208).
 /// Enum names referenced anywhere inside a subset type.
 fn enum_refs(ty: &STy, out: &mut Vec<String>) {
     match ty {
@@ -266,31 +266,42 @@ fn size_fn_name(ty: &STy) -> String {
     format!("mgh_size_{}", helper_tag(ty))
 }
 
+/// Maximum container nesting depth admitted by
+/// `nested_elem_ok`. Generated Rust types nest one
+/// `Rc<RefCell<...>>` layer per container level along a
+/// type path, and rustc's drop-check overflows (E0320) at
+/// syntactic depths around 31–33 (measured); 16 keeps a
+/// 2× margin. Deeper types fail closed E0705.
+const MAX_CONTAINER_DEPTH: usize = 16;
+
 fn nested_elem_ok(ty: &STy) -> bool {
+    nested_elem_ok_depth(ty, 0)
+}
+
+fn nested_elem_ok_depth(ty: &STy, depth: usize) -> bool {
+    if depth > MAX_CONTAINER_DEPTH {
+        return false;
+    }
     match ty {
         STy::Int | STy::Float | STy::Bool | STy::Str => true,
-        // List contents: scalars, records, enums, maps — but
-        // not lists of lists beyond depth 2 (an inner List is
-        // only admitted when it holds scalars). This bounds
-        // list nesting while letting containers hold lists of
-        // records/maps.
-        STy::List(inner) => match &**inner {
-            STy::Int | STy::Float | STy::Bool | STy::Str => true,
-            STy::Record(_) | STy::Enum(_) => true,
-            STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
-            _ => false,
-        },
+        STy::List(inner) => nested_elem_ok_depth(inner, depth + 1),
         // Option wrappers recurse: pop results (Option<List>,
-        // Option<Record>) are first-class contents.
-        STy::Option(inner) => nested_elem_ok(inner),
+        // Option<Record>) are first-class contents; a `Never`
+        // inner (`[None]` literals) is admitted too.
+        STy::Option(inner) => **inner == STy::Never || nested_elem_ok_depth(inner, depth + 1),
         // Maps nest anywhere scalar keys hold (values are
         // themselves nested_elem_ok types).
-        STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
-        STy::Record(_) | STy::Enum(_) => true,
+        STy::Map(k, v) => {
+            matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok_depth(v, depth + 1)
+        }
+        STy::Record(fields) => fields
+            .iter()
+            .all(|(_, f)| nested_elem_ok_depth(f, depth + 1)),
+        STy::Enum(_) => true,
         // Results nest as contents when both sides are
         // themselves admissible contents (or `Never`).
         STy::Result(ok, err) => {
-            let side = |t: &STy| *t == STy::Never || nested_elem_ok(t);
+            let side = |t: &STy| *t == STy::Never || nested_elem_ok_depth(t, depth + 1);
             side(ok) && side(err)
         }
         _ => false,
