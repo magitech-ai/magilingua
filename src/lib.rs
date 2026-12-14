@@ -5,6 +5,7 @@
 //! can check, run, describe, and format programs without shelling out.
 
 pub mod ast;
+mod builtins;
 pub mod check;
 pub mod diag;
 pub mod fmt;
@@ -21,7 +22,7 @@ use std::path::PathBuf;
 
 use diag::Diagnostic;
 use span::Source;
-use types::Checked;
+use types::{Checked, Effect};
 
 /// Everything learned from loading one source file.
 pub struct Loaded {
@@ -104,12 +105,12 @@ pub fn describe_json(checked: &Checked) -> json::Json {
         let declared: Vec<json::Json> = sig
             .declared_effects
             .as_ref()
-            .map(|set| set.iter().map(|e| json::Json::str(e.clone())).collect())
+            .map(|set| set.iter().map(|e| json::Json::str(e.name())).collect())
             .unwrap_or_default();
         let inferred: Vec<json::Json> = checked
             .effects
             .get(name)
-            .map(|set| set.iter().map(|e| json::Json::str(e.clone())).collect())
+            .map(|set| set.iter().map(|e| json::Json::str(e.name())).collect())
             .unwrap_or_default();
         functions.push(json::Json::obj(vec![
             ("name", json::Json::str(name.clone())),
@@ -202,7 +203,7 @@ pub fn describe_json(checked: &Checked) -> json::Json {
                 checked
                     .startup_effects
                     .iter()
-                    .map(|e| json::Json::str(e.clone()))
+                    .map(|e| json::Json::str(e.name()))
                     .collect(),
             ),
         ),
@@ -212,7 +213,7 @@ pub fn describe_json(checked: &Checked) -> json::Json {
                 checked
                     .main_effects
                     .iter()
-                    .map(|e| json::Json::str(e.clone()))
+                    .map(|e| json::Json::str(e.name()))
                     .collect(),
             ),
         ),
@@ -227,7 +228,7 @@ pub fn describe_json(checked: &Checked) -> json::Json {
 }
 
 /// Parse an `--allow` effect list: comma separated, `none` for empty.
-pub fn parse_effects(raw: &str) -> Result<BTreeSet<String>, String> {
+pub fn parse_effects(raw: &str) -> Result<BTreeSet<Effect>, String> {
     if raw == "none" {
         return Ok(BTreeSet::new());
     }
@@ -237,20 +238,19 @@ pub fn parse_effects(raw: &str) -> Result<BTreeSet<String>, String> {
         if effect.is_empty() {
             continue;
         }
-        if !types::effect_is_known(effect) {
+        let Some(effect) = Effect::parse(effect) else {
             return Err(format!(
                 "unknown effect `{effect}` (known: {})",
-                types::KNOWN_EFFECTS.join(", ")
+                Effect::list(Effect::ALL)
             ));
-        }
-        set.insert(effect.to_string());
+        };
+        set.insert(effect);
     }
     Ok(set)
 }
 
 pub fn default_run_policy(fs_root: PathBuf) -> runtime::Policy {
     runtime::Policy {
-        allowed_effects: ["io".to_string()].into_iter().collect(),
         fs_root,
         ..runtime::Policy::default()
     }
@@ -258,7 +258,7 @@ pub fn default_run_policy(fs_root: PathBuf) -> runtime::Policy {
 
 pub fn default_test_policy(fs_root: PathBuf) -> runtime::Policy {
     runtime::Policy {
-        allowed_effects: types::KNOWN_EFFECTS.iter().map(|e| e.to_string()).collect(),
+        allowed_effects: Effect::ALL.iter().copied().collect(),
         fs_root,
         ..runtime::Policy::default()
     }

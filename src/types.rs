@@ -127,7 +127,7 @@ pub struct FnSig {
     pub name: String,
     pub params: Vec<(String, Type, Span)>,
     pub ret: Type,
-    pub declared_effects: Option<BTreeSet<String>>,
+    pub declared_effects: Option<BTreeSet<Effect>>,
     pub effect_spans: Vec<Span>,
     pub requires_spans: Vec<Span>,
     pub ensures_spans: Vec<Span>,
@@ -150,13 +150,53 @@ pub struct Checked {
     pub globals: BTreeMap<String, Type>,
     pub tests: Vec<TestInfo>,
     pub docs: BTreeMap<String, String>,
-    pub effects: BTreeMap<String, BTreeSet<String>>,
-    pub startup_effects: BTreeSet<String>,
-    pub main_effects: BTreeSet<String>,
+    pub effects: BTreeMap<String, BTreeSet<Effect>>,
+    pub startup_effects: BTreeSet<Effect>,
+    pub main_effects: BTreeSet<Effect>,
 }
 
-pub const KNOWN_EFFECTS: &[&str] = &["fs", "io", "rand", "time"];
+macro_rules! effects {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        /// Capabilities in lexical order, as exposed by describe and its interface hash.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Effect { $( $variant ),+ }
 
-pub fn effect_is_known(name: &str) -> bool {
-    KNOWN_EFFECTS.contains(&name)
+        impl Effect {
+            pub const ALL: &'static [Self] = &[ $( Self::$variant ),+ ];
+
+            pub fn name(self) -> &'static str {
+                match self { $( Self::$variant => $name, )+ }
+            }
+
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $( $name => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+effects! {
+    Fs => "fs",
+    Io => "io",
+    Rand => "rand",
+    Time => "time",
+}
+
+impl Effect {
+    pub fn list<'a>(effects: impl IntoIterator<Item = &'a Self>) -> String {
+        effects
+            .into_iter()
+            .map(|effect| effect.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl std::fmt::Display for Effect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }

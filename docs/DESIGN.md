@@ -17,9 +17,9 @@ evidence — silence is not an exception.
 - **Single source of truth.** Every fact has exactly one authoritative
   home — the diagnostic catalogue, the effect list, the interface hash
   inputs — and everything else *references* it. Derived copies drift;
-  references cannot. (Known debt, tracked: effect names are currently
-  stringly repeated across checker, runtime, and CLI; they should be
-  one enum defined once.)
+  references cannot. The checker and interpreter read each builtin’s
+  capability requirement from the catalogue in `src/builtins.rs`.
+  The `Effect` type carries that capability through inference and policy.
 - **Don't repeat yourself — knowledge, not keystrokes.** Restating the
   same *decision* in two places is the defect; coincidentally similar
   code is not. DRY is constrained by the no-dead-code law: an
