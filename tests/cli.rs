@@ -572,6 +572,26 @@ fn explain_known_and_unknown_codes() {
 }
 
 #[test]
+fn block_scope_shadowing_does_not_leak() {
+    // Pins the single executor's scope discipline: bindings made
+    // inside a block frame must not leak into the enclosing scope
+    // (removing exec_block's pop_scope flips the second print to 2).
+    let dir = TempDir::new("block-scope");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let x = 1\n if true {\n  let x = 2\n  print(str(x))\n }\n print(str(x))\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "2\n1\n");
+}
+
+#[test]
 fn deep_equality_traps_e0607() {
     let dir = TempDir::new("deep-eq");
     let file = dir.write(

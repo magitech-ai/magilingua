@@ -46,11 +46,34 @@ impl Default for Policy {
     }
 }
 
+/// The single control channel for execution: ordinary failures are
+/// traps; `return`/`break`/`continue` and `?`-propagation travel the
+/// same channel as `Return`, unwrapped only where the construct that
+/// owns them sits (function body, loop body). One channel, one block
+/// executor — no sentinel codes, no conversions between spellings.
 #[derive(Clone, Debug)]
-pub enum Flow {
+pub enum Control {
+    Trap(Trap),
     Return(Value),
     Break,
     Continue,
+}
+
+impl From<Trap> for Control {
+    fn from(trap: Trap) -> Control {
+        Control::Trap(trap)
+    }
+}
+
+/// Collapse a control outcome that has escaped its owner (a whole
+/// program or test run) into the trap reported to the host.
+fn control_into_trap(control: Control, span: Span) -> Trap {
+    match control {
+        Control::Trap(trap) => trap,
+        Control::Return(_) => Trap::new(E0606, "return escaped its function", span),
+        Control::Break => Trap::new(E0606, "`break` outside a loop", span),
+        Control::Continue => Trap::new(E0606, "`continue` outside a loop", span),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -59,7 +82,6 @@ pub struct Trap {
     pub message: String,
     pub span: Option<Span>,
     pub help: Option<String>,
-    pub flow: Option<Box<Flow>>,
 }
 
 impl Trap {
@@ -69,7 +91,6 @@ impl Trap {
             message: message.into(),
             span: Some(span),
             help: None,
-            flow: None,
         }
     }
 
@@ -253,13 +274,13 @@ impl Value {
     }
 }
 
-fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<bool, Trap> {
+fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<bool, Control> {
     if depth > 512 {
-        return Err(Trap::new(
+        return Err(Control::Trap(Trap::new(
             E0607,
             "values are nested too deeply to compare for equality",
             span,
-        ));
+        )));
     }
     match (a, b) {
         (Value::Nil, Value::Nil) => Ok(true),
@@ -355,7 +376,7 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
     }
 }
 
-pub fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Trap> {
+pub fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
     values_equal_at(a, b, 0, span)
 }
 
@@ -412,15 +433,8 @@ fn is_loop_error(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(40)
 }
 
-enum Signal {
-    Normal,
-    Return(Value),
-    Break,
-    Continue,
-}
-
-type EvalResult = Result<Value, Trap>;
-type StmtResult = Result<Signal, Trap>;
+type EvalResult = Result<Value, Control>;
+type StmtResult = Result<(), Control>;
 
 pub struct Interpreter<'a> {
     program: &'a Program,
@@ -456,7 +470,6 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
                 message: "`main` is not defined".to_string(),
                 span: None,
                 help: Some("Add `fn main() { ... }` or use `magilingua test`.".to_string()),
-                flow: None,
             }),
         };
     }
@@ -466,10 +479,10 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
             value: Some(value),
             trap: None,
         },
-        Err(trap) => RunResult {
+        Err(control) => RunResult {
             output: interp.output,
             value: None,
-            trap: Some(trap),
+            trap: Some(control_into_trap(control, Span::point(0))),
         },
     }
 }
@@ -501,21 +514,20 @@ pub fn run_test(
                 message: format!("test `{test_name}` does not exist"),
                 span: None,
                 help: None,
-                flow: None,
             }),
         };
     };
     interp.env = vec![BTreeMap::new()];
-    match interp.exec_block(&decl.body) {
-        Ok(_) => RunResult {
+    match interp.exec_block(&decl.body, true) {
+        Ok(_) | Err(Control::Return(_)) => RunResult {
             output: interp.output,
             value: Some(Value::Nil),
             trap: None,
         },
-        Err(trap) => RunResult {
+        Err(control) => RunResult {
             output: interp.output,
             value: None,
-            trap: Some(trap),
+            trap: Some(control_into_trap(control, decl.body.span)),
         },
     }
 }
@@ -547,7 +559,10 @@ impl<'a> Interpreter<'a> {
         for item in &self.program.items {
             if let Item::Global(decl) = item {
                 self.tick(decl.span)?;
-                let value = self.eval(&decl.value)?;
+                let value = match self.eval(&decl.value) {
+                    Ok(value) => value,
+                    Err(control) => return Err(control_into_trap(control, decl.span)),
+                };
                 self.globals.insert(decl.name.clone(), value);
             }
         }
@@ -835,17 +850,30 @@ impl<'a> Interpreter<'a> {
 
     // ------------------------------------------------------------- statements
 
-    fn exec_block(&mut self, block: &Block) -> Result<Value, Trap> {
-        match self.exec_block_signal(block) {
-            Ok(Signal::Normal) => Ok(Value::Nil),
-            Ok(Signal::Return(value)) => Ok(value),
-            Ok(Signal::Break) => Err(Trap::new(E0606, "`break` outside a loop", block.span)),
-            Ok(Signal::Continue) => Err(Trap::new(E0606, "`continue` outside a loop", block.span)),
-            Err(trap) => match trap.flow.clone().map(|f| *f) {
-                Some(Flow::Return(value)) => Ok(value),
-                Some(_) => Err(Trap::new(E0606, "loop control outside a loop", block.span)),
-                None => Err(trap),
-            },
+    /// The one block executor. Runs statements, then the tail
+    /// expression as the block's value. `enter_scope` distinguishes
+    /// function bodies (parameter frame already pushed by the caller)
+    /// from block/loop bodies (own frame). Control outcomes travel
+    /// in the single `Control` channel: loops consume Break/Continue,
+    /// function bodies unwrap Return, value contexts propagate all.
+    fn exec_block(&mut self, block: &Block, enter_scope: bool) -> EvalResult {
+        if enter_scope {
+            self.push_scope();
+        }
+        let result = self.exec_block_inner(block);
+        if enter_scope {
+            self.pop_scope();
+        }
+        result
+    }
+
+    fn exec_block_inner(&mut self, block: &Block) -> EvalResult {
+        for stmt in &block.stmts {
+            self.exec_stmt(stmt)?;
+        }
+        match &block.tail {
+            Some(expr) => self.eval(expr),
+            None => Ok(Value::Nil),
         }
     }
 
@@ -855,23 +883,23 @@ impl<'a> Interpreter<'a> {
             Stmt::Let { name, value, .. } => {
                 let evaluated = self.eval(value)?;
                 self.bind(name, evaluated);
-                Ok(Signal::Normal)
+                Ok(())
             }
             Stmt::Assign { target, value, .. } => {
                 let evaluated = self.eval(value)?;
                 self.assign_place(target, evaluated)?;
-                Ok(Signal::Normal)
+                Ok(())
             }
             Stmt::Expr(expr) => {
                 self.eval(expr)?;
-                Ok(Signal::Normal)
+                Ok(())
             }
             Stmt::Return { value, .. } => {
                 let evaluated = match value {
                     Some(expr) => self.eval(expr)?,
                     None => Value::Nil,
                 };
-                Ok(Signal::Return(evaluated))
+                Err(Control::Return(evaluated))
             }
             Stmt::While { cond, body, .. } => {
                 loop {
@@ -880,13 +908,13 @@ impl<'a> Interpreter<'a> {
                     if !matches!(condition, Value::Bool(true)) {
                         break;
                     }
-                    match self.exec_block_signal(body)? {
-                        Signal::Normal | Signal::Continue => {}
-                        Signal::Break => break,
-                        Signal::Return(value) => return Ok(Signal::Return(value)),
+                    match self.exec_block(body, true) {
+                        Ok(_) | Err(Control::Continue) => {}
+                        Err(Control::Break) => break,
+                        Err(control) => return Err(control),
                     }
                 }
-                Ok(Signal::Normal)
+                Ok(())
             }
             Stmt::For {
                 name, iter, body, ..
@@ -895,72 +923,42 @@ impl<'a> Interpreter<'a> {
                 let items = match iterable {
                     Value::List(items) => items.borrow().clone(),
                     other => {
-                        return Err(Trap::new(
+                        return Err(Control::Trap(Trap::new(
                             E0606,
                             format!("`for` cannot iterate over {}", other.type_name()),
                             iter.span,
-                        ));
+                        )));
                     }
                 };
                 for item in items {
                     self.push_scope();
                     self.bind(name, item);
-                    let signal = self.exec_block_signal(body);
+                    let result = self.exec_block(body, true);
                     self.pop_scope();
-                    match signal? {
-                        Signal::Normal | Signal::Continue => {}
-                        Signal::Break => break,
-                        Signal::Return(value) => return Ok(Signal::Return(value)),
+                    match result {
+                        Ok(_) | Err(Control::Continue) => {}
+                        Err(Control::Break) => break,
+                        Err(control) => return Err(control),
                     }
                 }
-                Ok(Signal::Normal)
+                Ok(())
             }
-            Stmt::Break(_) => Ok(Signal::Break),
-            Stmt::Continue(_) => Ok(Signal::Continue),
+            Stmt::Break(_) => Err(Control::Break),
+            Stmt::Continue(_) => Err(Control::Continue),
         }
     }
 
-    /// Execute a block that may raise control-flow signals, returning the
-    /// signal instead of flattening it into a value.
-    fn exec_block_signal(&mut self, block: &Block) -> StmtResult {
-        self.push_scope();
-        let result = self.exec_block_signal_inner(block);
-        self.pop_scope();
-        result
-    }
-
-    fn exec_block_signal_inner(&mut self, block: &Block) -> StmtResult {
-        for stmt in &block.stmts {
-            match self.exec_stmt(stmt) {
-                Ok(Signal::Normal) => {}
-                Ok(signal) => return Ok(signal),
-                Err(trap) => match trap.flow.clone().map(|f| *f) {
-                    Some(Flow::Return(value)) => return Ok(Signal::Return(value)),
-                    Some(Flow::Break) => return Ok(Signal::Break),
-                    Some(Flow::Continue) => return Ok(Signal::Continue),
-                    None => return Err(trap),
-                },
-            }
-        }
-        if let Some(tail) = &block.tail {
-            // A tail expression in a loop body is discarded; evaluate it for
-            // its effects/errors, then continue normally.
-            self.eval(tail)?;
-        }
-        Ok(Signal::Normal)
-    }
-
-    fn assign_place(&mut self, target: &Expr, value: Value) -> Result<(), Trap> {
+    fn assign_place(&mut self, target: &Expr, value: Value) -> StmtResult {
         match &target.kind {
             ExprKind::Path(path) if path.len() == 1 => {
                 if self.assign(&path[0], value) {
                     Ok(())
                 } else {
-                    Err(Trap::new(
+                    Err(Control::Trap(Trap::new(
                         E0606,
                         format!("cannot assign to unknown name `{}`", path[0]),
                         target.span,
-                    ))
+                    )))
                 }
             }
             ExprKind::Index(base, index) => {
@@ -971,19 +969,23 @@ impl<'a> Interpreter<'a> {
                         let position = match index_value {
                             Value::Int(v) => v,
                             _ => {
-                                return Err(Trap::new(E0606, "list index must be Int", index.span));
+                                return Err(Control::Trap(Trap::new(
+                                    E0606,
+                                    "list index must be Int",
+                                    index.span,
+                                )));
                             }
                         };
                         let mut guard = items.borrow_mut();
                         if position < 0 || position as usize >= guard.len() {
-                            return Err(Trap::new(
+                            return Err(Control::Trap(Trap::new(
                                 E0603,
                                 format!(
                                     "list index {position} out of bounds (length {})",
                                     guard.len()
                                 ),
                                 target.span,
-                            ));
+                            )));
                         }
                         guard[position as usize] = value;
                         Ok(())
@@ -993,18 +995,18 @@ impl<'a> Interpreter<'a> {
                         map.borrow_mut().insert(key, value);
                         Ok(())
                     }
-                    other => Err(Trap::new(
+                    other => Err(Control::Trap(Trap::new(
                         E0606,
                         format!("cannot index a {}", other.type_name()),
                         base.span,
-                    )),
+                    ))),
                 }
             }
-            _ => Err(Trap::new(
+            _ => Err(Control::Trap(Trap::new(
                 E0606,
                 "invalid assignment target at runtime",
                 target.span,
-            )),
+            ))),
         }
     }
 
@@ -1056,18 +1058,18 @@ impl<'a> Interpreter<'a> {
                         let guard = fields.borrow();
                         match guard.get(field) {
                             Some(value) => Ok(value.clone()),
-                            None => Err(Trap::new(
+                            None => Err(Control::Trap(Trap::new(
                                 E0606,
                                 format!("record has no field `{field}`"),
                                 *field_span,
-                            )),
+                            ))),
                         }
                     }
-                    other => Err(Trap::new(
+                    other => Err(Control::Trap(Trap::new(
                         E0606,
                         format!("type `{}` has no field `{field}`", other.type_name()),
                         *field_span,
-                    )),
+                    ))),
                 }
             }
             ExprKind::Index(base, index) => {
@@ -1078,19 +1080,23 @@ impl<'a> Interpreter<'a> {
                         let position = match index_value {
                             Value::Int(v) => v,
                             _ => {
-                                return Err(Trap::new(E0606, "list index must be Int", index.span));
+                                return Err(Control::Trap(Trap::new(
+                                    E0606,
+                                    "list index must be Int",
+                                    index.span,
+                                )));
                             }
                         };
                         let guard = items.borrow();
                         if position < 0 || position as usize >= guard.len() {
-                            return Err(Trap::new(
+                            return Err(Control::Trap(Trap::new(
                                 E0603,
                                 format!(
                                     "list index {position} out of bounds (length {})",
                                     guard.len()
                                 ),
                                 expr.span,
-                            ));
+                            )));
                         }
                         Ok(guard[position as usize].clone())
                     }
@@ -1099,19 +1105,21 @@ impl<'a> Interpreter<'a> {
                         let guard = map.borrow();
                         match guard.get(&key) {
                             Some(value) => Ok(value.clone()),
-                            None => Err(Trap::new(
-                                E0604,
-                                format!("map has no key {}", key.render()),
-                                expr.span,
-                            )
-                            .help("Use `get(map, key)` when a missing key is expected.")),
+                            None => Err(Control::Trap(
+                                Trap::new(
+                                    E0604,
+                                    format!("map has no key {}", key.render()),
+                                    expr.span,
+                                )
+                                .help("Use `get(map, key)` when a missing key is expected."),
+                            )),
                         }
                     }
-                    other => Err(Trap::new(
+                    other => Err(Control::Trap(Trap::new(
                         E0606,
                         format!("cannot index a {}", other.type_name()),
                         base.span,
-                    )),
+                    ))),
                 }
             }
             ExprKind::Call(callee, args) => self.eval_call(callee, args, expr.span),
@@ -1122,22 +1130,22 @@ impl<'a> Interpreter<'a> {
                     (UnOp::Neg, Value::Int(v)) => v
                         .checked_neg()
                         .map(Value::Int)
-                        .ok_or_else(|| overflow_trap(expr.span)),
+                        .ok_or_else(|| Control::Trap(overflow_trap(expr.span))),
                     (UnOp::Neg, Value::Float(v)) => Ok(Value::Float(-v)),
-                    (_, other) => Err(Trap::new(
+                    (_, other) => Err(Control::Trap(Trap::new(
                         E0606,
                         format!("operator cannot be applied to {}", other.type_name()),
                         expr.span,
-                    )),
+                    ))),
                 }
             }
             ExprKind::Binary(op, lhs, rhs) => self.eval_binary(*op, lhs, rhs, expr.span),
             ExprKind::If(cond, then_block, else_block) => {
                 let condition = self.eval(cond)?;
                 if matches!(condition, Value::Bool(true)) {
-                    self.eval_block_value(then_block)
+                    self.exec_block(then_block, true)
                 } else if let Some(block) = else_block {
-                    self.eval_block_value(block)
+                    self.exec_block(block, true)
                 } else {
                     Ok(Value::Nil)
                 }
@@ -1170,49 +1178,27 @@ impl<'a> Interpreter<'a> {
                         return result;
                     }
                 }
-                Err(Trap::new(
+                Err(Control::Trap(Trap::new(
                     E0606,
                     "no match arm matched at runtime (checker should have caught this)",
                     expr.span,
-                ))
+                )))
             }
-            ExprKind::Block(block) => self.eval_block_value(block),
+            ExprKind::Block(block) => self.exec_block(block, true),
             ExprKind::Try(inner) => {
                 let value = self.eval(inner)?;
                 match value {
                     Value::Result(true, payload) => Ok(*payload),
-                    Value::Result(false, _) => Err(Trap::flow_return(value, expr.span)),
+                    Value::Result(false, _) => Err(Control::Return(value)),
                     Value::Option(Some(payload)) => Ok(*payload),
-                    Value::Option(None) => Err(Trap::flow_return(value, expr.span)),
-                    _ => Err(Trap::new(
+                    Value::Option(None) => Err(Control::Return(value)),
+                    _ => Err(Control::Trap(Trap::new(
                         E0606,
                         "`?` applied to a non-Result/Option value",
                         expr.span,
-                    )),
+                    ))),
                 }
             }
-        }
-    }
-
-    fn eval_block_value(&mut self, block: &Block) -> EvalResult {
-        self.push_scope();
-        let result = self.eval_block_value_inner(block);
-        self.pop_scope();
-        result
-    }
-
-    fn eval_block_value_inner(&mut self, block: &Block) -> EvalResult {
-        for stmt in &block.stmts {
-            match self.exec_stmt(stmt)? {
-                Signal::Normal => {}
-                Signal::Return(value) => return Err(Trap::flow_return(value, stmt.span())),
-                Signal::Break => return Err(Trap::flow_break(stmt.span())),
-                Signal::Continue => return Err(Trap::flow_continue(stmt.span())),
-            }
-        }
-        match &block.tail {
-            Some(expr) => self.eval(expr),
-            None => Ok(Value::Nil),
         }
     }
 
@@ -1263,7 +1249,7 @@ impl<'a> Interpreter<'a> {
                 (Value::Int(a), Value::Int(b)) => a
                     .checked_add(*b)
                     .map(Value::Int)
-                    .ok_or_else(|| overflow_trap(span)),
+                    .ok_or_else(|| Control::Trap(overflow_trap(span))),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
                 (Value::Str(a), Value::Str(b)) => {
                     let mut combined = (**a).clone();
@@ -1275,46 +1261,46 @@ impl<'a> Interpreter<'a> {
                     combined.extend(b.borrow().iter().cloned());
                     Ok(Value::list(combined))
                 }
-                _ => Err(binop_type_trap(op, &left, &right, span)),
+                _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
             BinOp::Sub => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => a
                     .checked_sub(*b)
                     .map(Value::Int)
-                    .ok_or_else(|| overflow_trap(span)),
+                    .ok_or_else(|| Control::Trap(overflow_trap(span))),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-                _ => Err(binop_type_trap(op, &left, &right, span)),
+                _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
             BinOp::Mul => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => a
                     .checked_mul(*b)
                     .map(Value::Int)
-                    .ok_or_else(|| overflow_trap(span)),
+                    .ok_or_else(|| Control::Trap(overflow_trap(span))),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-                _ => Err(binop_type_trap(op, &left, &right, span)),
+                _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
             BinOp::Div => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => {
                     if *b == 0 {
-                        return Err(div_zero_trap(span));
+                        return Err(Control::Trap(div_zero_trap(span)));
                     }
                     a.checked_div(*b)
                         .map(Value::Int)
-                        .ok_or_else(|| overflow_trap(span))
+                        .ok_or_else(|| Control::Trap(overflow_trap(span)))
                 }
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a / b)),
-                _ => Err(binop_type_trap(op, &left, &right, span)),
+                _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
             BinOp::Rem => match (&left, &right) {
                 (Value::Int(a), Value::Int(b)) => {
                     if *b == 0 {
-                        return Err(div_zero_trap(span));
+                        return Err(Control::Trap(div_zero_trap(span)));
                     }
                     a.checked_rem(*b)
                         .map(Value::Int)
-                        .ok_or_else(|| overflow_trap(span))
+                        .ok_or_else(|| Control::Trap(overflow_trap(span)))
                 }
-                _ => Err(binop_type_trap(op, &left, &right, span)),
+                _ => Err(Control::Trap(binop_type_trap(op, &left, &right, span))),
             },
             BinOp::And | BinOp::Or => unreachable!("handled above"),
         }
@@ -1332,11 +1318,11 @@ impl<'a> Interpreter<'a> {
             if name.as_str() == "None" {
                 return Ok(Value::Option(None));
             }
-            return Err(Trap::new(
+            return Err(Control::Trap(Trap::new(
                 E0606,
                 format!("unknown name `{name}` at runtime"),
                 span,
-            ));
+            )));
         }
         // Dotted: variable field chain first, then enum/Option namespaces.
         if let Some(mut value) = self.lookup(&path[0]) {
@@ -1347,20 +1333,20 @@ impl<'a> Interpreter<'a> {
                         match guard.get(field) {
                             Some(inner) => inner.clone(),
                             None => {
-                                return Err(Trap::new(
+                                return Err(Control::Trap(Trap::new(
                                     E0606,
                                     format!("record has no field `{field}`"),
                                     span,
-                                ));
+                                )));
                             }
                         }
                     }
                     other => {
-                        return Err(Trap::new(
+                        return Err(Control::Trap(Trap::new(
                             E0606,
                             format!("type `{}` has no field `{field}`", other.type_name()),
                             span,
-                        ));
+                        )));
                     }
                 };
             }
@@ -1379,20 +1365,20 @@ impl<'a> Interpreter<'a> {
                 });
             }
         }
-        Err(Trap::new(
+        Err(Control::Trap(Trap::new(
             E0606,
             format!("unknown path `{}` at runtime", path.join(".")),
             span,
-        ))
+        )))
     }
 
     fn eval_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> EvalResult {
         let ExprKind::Path(path) = &callee.kind else {
-            return Err(Trap::new(
+            return Err(Control::Trap(Trap::new(
                 E0606,
                 "expression is not callable at runtime",
                 callee.span,
-            ));
+            )));
         };
         if path.len() == 1 {
             let name = path[0].clone();
@@ -1437,11 +1423,11 @@ impl<'a> Interpreter<'a> {
                 }
                 return Ok(Value::Record(Rc::new(RefCell::new(fields))));
             }
-            return Err(Trap::new(
+            return Err(Control::Trap(Trap::new(
                 E0606,
                 format!("unknown function `{name}` at runtime"),
                 span,
-            ));
+            )));
         }
         if path.len() == 2 {
             match (path[0].as_str(), path[1].as_str()) {
@@ -1472,17 +1458,21 @@ impl<'a> Interpreter<'a> {
                 });
             }
         }
-        Err(Trap::new(
+        Err(Control::Trap(Trap::new(
             E0606,
             format!("unknown callable `{}` at runtime", path.join(".")),
             span,
-        ))
+        )))
     }
 
     fn eval_single(&mut self, args: &[Arg], span: Span) -> EvalResult {
         match args.first() {
             Some(arg) => self.eval(&arg.value),
-            None => Err(Trap::new(E0606, "constructor requires an argument", span)),
+            None => Err(Control::Trap(Trap::new(
+                E0606,
+                "constructor requires an argument",
+                span,
+            ))),
         }
     }
 
@@ -1492,11 +1482,11 @@ impl<'a> Interpreter<'a> {
             .get(name)
             .ok_or_else(|| Trap::new(E0606, format!("unknown function `{name}`"), span))?;
         if self.depth >= self.policy.max_depth {
-            return Err(Trap::new(
+            return Err(Control::Trap(Trap::new(
                 E0702,
                 format!("maximum call depth ({}) exceeded", self.policy.max_depth),
                 span,
-            ));
+            )));
         }
         self.depth += 1;
         let result = self.call_function_inner(decl, arg_values, span);
@@ -1521,11 +1511,11 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Bool(true)) => {}
                 Ok(_) => {
                     self.pop_scope();
-                    return Err(Trap::new(
+                    return Err(Control::Trap(Trap::new(
                         E0501,
                         format!("`requires` of `{}` evaluated to false", decl.name),
                         condition.span,
-                    ));
+                    )));
                 }
                 Err(trap) => {
                     self.pop_scope();
@@ -1533,27 +1523,25 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        // Body. `return` signals and `?` propagations arrive as traps.
-        let body_result = self.exec_block_as_function(&decl.body);
+        // Body. `return` statements and `?` propagations arrive on
+        // the Control channel; postconditions still run for both.
+        let body_result = self.exec_block(&decl.body, false);
         let value = match body_result {
             Ok(value) => value,
-            Err(trap) => match trap.flow.clone().map(|f| *f) {
-                Some(Flow::Return(value)) => value,
-                Some(_) => {
-                    self.pop_scope();
-                    return Err(Trap::new(
-                        E0606,
-                        "loop control escaped its function",
-                        trap.span.unwrap_or(span),
-                    ));
-                }
-                None => {
-                    self.pop_scope();
-                    return Err(trap);
-                }
-            },
+            Err(Control::Return(value)) => value,
+            Err(Control::Break) | Err(Control::Continue) => {
+                self.pop_scope();
+                return Err(Control::Trap(Trap::new(
+                    E0606,
+                    "loop control escaped its function",
+                    span,
+                )));
+            }
+            Err(control) => {
+                self.pop_scope();
+                return Err(control);
+            }
         };
-        let _ = span;
         // Postconditions see `result`.
         if !decl.ensures.is_empty() {
             self.bind("result", value.clone());
@@ -1562,11 +1550,11 @@ impl<'a> Interpreter<'a> {
                     Ok(Value::Bool(true)) => {}
                     Ok(_) => {
                         self.pop_scope();
-                        return Err(Trap::new(
+                        return Err(Control::Trap(Trap::new(
                             E0502,
                             format!("`ensures` of `{}` evaluated to false", decl.name),
                             condition.span,
-                        ));
+                        )));
                     }
                     Err(trap) => {
                         self.pop_scope();
@@ -1577,35 +1565,6 @@ impl<'a> Interpreter<'a> {
         }
         self.pop_scope();
         Ok(value)
-    }
-
-    fn exec_block_as_function(&mut self, block: &Block) -> EvalResult {
-        // The function body block itself introduces no extra scope beyond the
-        // parameter frame already pushed (checker modeled it the same way).
-        for stmt in &block.stmts {
-            match self.exec_stmt(stmt)? {
-                Signal::Normal => {}
-                Signal::Return(value) => return Err(Trap::flow_return(value, stmt.span())),
-                Signal::Break => {
-                    return Err(Trap::new(
-                        E0606,
-                        "`break` outside a loop at runtime",
-                        stmt.span(),
-                    ));
-                }
-                Signal::Continue => {
-                    return Err(Trap::new(
-                        E0606,
-                        "`continue` outside a loop at runtime",
-                        stmt.span(),
-                    ));
-                }
-            }
-        }
-        match &block.tail {
-            Some(expr) => self.eval(expr),
-            None => Ok(Value::Nil),
-        }
     }
 
     fn match_pattern(&mut self, pattern: &Pattern, value: &Value) -> bool {
@@ -1703,25 +1662,25 @@ impl<'a> Interpreter<'a> {
                 Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
                 Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
                 Value::Map(map) => Ok(Value::Int(map.borrow().len() as i64)),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Push => match arg(0) {
                 Value::List(items) => {
                     items.borrow_mut().push(arg(1).clone());
                     Ok(Value::Nil)
                 }
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Pop => match arg(0) {
                 Value::List(items) => Ok(pop_value(items)),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Get => match arg(0) {
                 Value::Map(map) => {
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Option(map.borrow().get(&key).cloned().map(Box::new)))
                 }
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Set => match arg(0) {
                 Value::Map(map) => {
@@ -1729,7 +1688,7 @@ impl<'a> Interpreter<'a> {
                     map.borrow_mut().insert(key, arg(2).clone());
                     Ok(Value::Nil)
                 }
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Keys => match arg(0) {
                 Value::Map(map) => {
@@ -1744,14 +1703,14 @@ impl<'a> Interpreter<'a> {
                         .collect();
                     Ok(Value::list(keys))
                 }
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Has => match arg(0) {
                 Value::Map(map) => {
                     let key = map_key(arg(1), args[1].value.span)?;
                     Ok(Value::Bool(map.borrow().contains_key(&key)))
                 }
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Join => match (arg(0), arg(1)) {
                 (Value::List(items), Value::Str(separator)) => {
@@ -1765,7 +1724,7 @@ impl<'a> Interpreter<'a> {
                         .collect();
                     Ok(Value::str(parts.join(separator)))
                 }
-                (other, _) => Err(builtin_type_trap(name, other, span)),
+                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Split => match (arg(0), arg(1)) {
                 (Value::Str(text), Value::Str(separator)) => {
@@ -1778,11 +1737,11 @@ impl<'a> Interpreter<'a> {
                     };
                     Ok(Value::list(parts))
                 }
-                (other, _) => Err(builtin_type_trap(name, other, span)),
+                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Trim => match arg(0) {
                 Value::Str(s) => Ok(Value::str(s.trim().to_string())),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Contains => {
                 str_predicate(name, arg(0), arg(1), span, |s, part| s.contains(part))
@@ -1797,7 +1756,7 @@ impl<'a> Interpreter<'a> {
                 Value::Str(s) => Ok(Value::list(
                     s.chars().map(|c| Value::str(c.to_string())).collect(),
                 )),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::ParseInt => match arg(0) {
                 Value::Str(s) => Ok(Value::Option(
@@ -1806,7 +1765,7 @@ impl<'a> Interpreter<'a> {
                         .ok()
                         .map(|v| Box::new(Value::Int(v))),
                 )),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::ParseFloat => match arg(0) {
                 Value::Str(s) => Ok(Value::Option(
@@ -1816,15 +1775,15 @@ impl<'a> Interpreter<'a> {
                         .filter(|v| v.is_finite())
                         .map(|v| Box::new(Value::Float(v))),
                 )),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Abs => match arg(0) {
                 Value::Int(v) => v
                     .checked_abs()
                     .map(Value::Int)
-                    .ok_or_else(|| overflow_trap(span)),
+                    .ok_or_else(|| Control::Trap(overflow_trap(span))),
                 Value::Float(v) => Ok(Value::Float(v.abs())),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Min | Builtin::Max => {
                 let order = compare_values(arg(0), arg(1)).ok_or_else(|| {
@@ -1859,51 +1818,53 @@ impl<'a> Interpreter<'a> {
                     }
                     Ok(Value::list(items))
                 }
-                (other, _) => Err(builtin_type_trap(name, other, span)),
+                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Assert => match arg(0) {
                 Value::Bool(true) => Ok(Value::Nil),
-                Value::Bool(false) => Err(Trap::new(E0503, "assertion failed", span)),
-                other => Err(builtin_type_trap(name, other, span)),
+                Value::Bool(false) => {
+                    Err(Control::Trap(Trap::new(E0503, "assertion failed", span)))
+                }
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::AssertEq => {
                 if values_equal(arg(0), arg(1), span)? {
                     Ok(Value::Nil)
                 } else {
-                    Err(Trap::new(
+                    Err(Control::Trap(Trap::new(
                         E0503,
                         format!("assertion failed: {} != {}", arg(0).debug(), arg(1).debug()),
                         span,
-                    ))
+                    )))
                 }
             }
-            Builtin::Panic => Err(Trap::new(
+            Builtin::Panic => Err(Control::Trap(Trap::new(
                 E0605,
                 match arg(0) {
                     Value::Str(s) => (**s).clone(),
                     other => other.display(),
                 },
                 span,
-            )),
+            ))),
             Builtin::Float => match arg(0) {
                 Value::Int(v) => Ok(Value::Float(*v as f64)),
                 Value::Float(v) => Ok(Value::Float(*v)),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::Int => match arg(0) {
                 Value::Float(v) => {
                     if v.is_finite() && *v >= i64::MIN as f64 && *v <= i64::MAX as f64 {
                         Ok(Value::Int(*v as i64))
                     } else {
-                        Err(Trap::new(
+                        Err(Control::Trap(Trap::new(
                             E0601,
                             format!("float {v} is outside the Int range"),
                             span,
-                        ))
+                        )))
                     }
                 }
                 Value::Int(v) => Ok(Value::Int(*v)),
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::ClockMs => {
                 let millis = SystemTime::now()
@@ -1915,17 +1876,17 @@ impl<'a> Interpreter<'a> {
             Builtin::RandInt => match (arg(0), arg(1)) {
                 (Value::Int(low), Value::Int(high)) => {
                     if high <= low {
-                        return Err(Trap::new(
+                        return Err(Control::Trap(Trap::new(
                             E0606,
                             format!("`rand_int` requires low < high, found [{low}, {high})"),
                             span,
-                        ));
+                        )));
                     }
                     let span_width = (*high as i128 - *low as i128) as u64;
                     let offset = (self.next_rand() % span_width) as i64;
                     Ok(Value::Int(low + offset))
                 }
-                (other, _) => Err(builtin_type_trap(name, other, span)),
+                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::ReadFile => match arg(0) {
                 Value::Str(path) => match self.open_under_root(path, span, false) {
@@ -1939,13 +1900,13 @@ impl<'a> Interpreter<'a> {
                             )),
                         }
                     }
-                    Err(FsOpenError::Escape(trap)) => Err(trap),
+                    Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
                     Err(FsOpenError::Io(error)) => Ok(Value::Result(
                         false,
                         Box::new(Value::str(format!("{error}"))),
                     )),
                 },
-                other => Err(builtin_type_trap(name, other, span)),
+                other => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
             Builtin::WriteFile => match (arg(0), arg(1)) {
                 (Value::Str(path), Value::Str(contents)) => {
@@ -1957,14 +1918,14 @@ impl<'a> Interpreter<'a> {
                                 Box::new(Value::str(format!("{error}"))),
                             )),
                         },
-                        Err(FsOpenError::Escape(trap)) => Err(trap),
+                        Err(FsOpenError::Escape(trap)) => Err(Control::Trap(trap)),
                         Err(FsOpenError::Io(error)) => Ok(Value::Result(
                             false,
                             Box::new(Value::str(format!("{error}"))),
                         )),
                     }
                 }
-                (other, _) => Err(builtin_type_trap(name, other, span)),
+                (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
             },
         }
     }
@@ -1997,7 +1958,7 @@ fn str_predicate(
 ) -> EvalResult {
     match (haystack, needle) {
         (Value::Str(text), Value::Str(part)) => Ok(Value::Bool(predicate(text, part))),
-        (other, _) => Err(builtin_type_trap(name, other, span)),
+        (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
     }
 }
 
@@ -2051,46 +2012,4 @@ fn builtin_type_trap(name: &str, value: &Value, span: Span) -> Trap {
         format!("`{name}` cannot be applied to a {}", value.type_name()),
         span,
     )
-}
-
-// `?` propagation and `return` travel through the same channel as traps so
-// expression evaluation stays simple; `call_function_inner` unwraps them and
-// still runs postconditions on the propagated value.
-impl Trap {
-    fn flow_return(value: Value, span: Span) -> Trap {
-        Trap {
-            code: "__return__".to_string(),
-            message: String::new(),
-            span: Some(span),
-            help: None,
-            flow: Some(Box::new(Flow::Return(value))),
-        }
-    }
-
-    fn flow_break(span: Span) -> Trap {
-        Trap {
-            code: "__break__".to_string(),
-            message: String::new(),
-            span: Some(span),
-            help: None,
-            flow: Some(Box::new(Flow::Break)),
-        }
-    }
-
-    fn flow_continue(span: Span) -> Trap {
-        Trap {
-            code: "__continue__".to_string(),
-            message: String::new(),
-            span: Some(span),
-            help: None,
-            flow: Some(Box::new(Flow::Continue)),
-        }
-    }
-
-    pub fn flow_value(&self) -> Option<Value> {
-        match self.flow.as_deref() {
-            Some(Flow::Return(value)) => Some(value.clone()),
-            _ => None,
-        }
-    }
 }
