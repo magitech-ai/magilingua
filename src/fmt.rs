@@ -7,8 +7,6 @@
 //! (documented v0.1 limitation — formatting never loses a comment).
 
 use crate::ast::*;
-use crate::span::Span;
-use crate::token::Comment;
 
 pub fn format_program(program: &Program) -> String {
     let mut out = String::new();
@@ -422,13 +420,4 @@ fn escape_interp_text(s: &str) -> String {
         }
     }
     out
-}
-
-/// Span of a top-level item, re-exported for the CLI's comment handling.
-pub fn item_span(item: &Item) -> Span {
-    item.span()
-}
-
-pub fn comment_render(comment: &Comment) -> String {
-    comment.render()
 }
