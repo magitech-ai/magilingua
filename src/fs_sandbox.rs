@@ -93,9 +93,7 @@ pub fn open_under_root(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let resolved = self
-            .resolve_fs_path(raw, span)
-            .map_err(FsOpenError::Escape)?;
+        let resolved = resolve_fs_path(root, raw, span).map_err(FsOpenError::Escape)?;
         if write && let Some(parent) = resolved.parent() {
             // Preserve the historical create-parents semantics the
             // old callers had before this refactor.
@@ -232,7 +230,7 @@ fn resolve_fs_path(root: &Path, raw: &str, span: Span) -> Result<PathBuf, Trap> 
     // Lexical normalization: collapse `.`/`..` without touching the disk,
     // then require the result to stay under the canonical root.
     let normalized = lexical_normalize(&joined);
-    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let root_canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     // Resolve symlinks in whatever prefix exists: the full path when it
     // exists (an in-root symlink pointing outside must not leak), else
     // the parent directory (for files about to be created).
