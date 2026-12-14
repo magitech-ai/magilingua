@@ -36,10 +36,11 @@ and protecting secrets the operator deliberately placed inside
    fds with `O_NOFOLLOW` on every component, so a symlink swapped in at
    any depth — final component, intermediate directory, or dangling
    target of a write — fails closed as `E0703` instead of redirecting
-   access. Any symlink component is denied, even one pointing back
-   inside the root. Writes create parent directories only inside the
-   root, anchored the same way. Other platforms keep a
-   canonicalize-then-open check (see Residual risks).
+   access. On Linux, any symlink component is denied, even one
+   pointing back inside the root. Writes create parent directories
+   only inside the root, anchored the same way. Other platforms keep
+   a canonicalize-then-open check that still follows symlinks landing
+   inside the root (see Residual risks).
 5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks)
    and call-depth cap (`E0702`, default 256) bound CPU and stack for any
    single run. `range(a, b)` ticks per element while materializing.

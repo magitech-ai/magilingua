@@ -592,6 +592,11 @@ impl<'a> Interpreter<'a> {
             let resolved = self
                 .resolve_fs_path(raw, span)
                 .map_err(FsOpenError::Escape)?;
+            if write && let Some(parent) = resolved.parent() {
+                // Preserve the historical create-parents semantics the
+                // old callers had before this refactor.
+                std::fs::create_dir_all(parent).map_err(FsOpenError::Io)?;
+            }
             let mut opts = std::fs::OpenOptions::new();
             if write {
                 opts.write(true).create(true).truncate(true);
