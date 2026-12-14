@@ -2260,8 +2260,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "enum E { L(List<Int>) }\nfn main() { print(str(E.L([1]))) }\n",
         ),
         (
-            "result-list-payload",
-            "fn f() -> Result<List<Int>, Str> { Ok([1]) }\nfn main() { print(str(f())) }\n",
+            "result-deep-list-payload",
+            "fn f() -> Result<List<List<Int>>, Str> { Ok([[1]]) }\nfn main() { print(str(f())) }\n",
         ),
         (
             "option-result-sig",
@@ -4466,6 +4466,53 @@ fn native_engine_nested_maps() {
     assert_eq!(
         stdout(&output),
         "[[\"a\": 1], [\"b\": 2]]\nList<Map>\nOption.Some([\"a\": 1])\n[\"outer\": [\"inner\": 42]]\n42\nOption.Some([\"a\": 1])\ntrue\nfalse\n[\"a\": [], \"b\": [\"x\": 1]]\n[\"y\": []]\n[[]]\n[]\nok\n"
+    );
+}
+
+#[test]
+fn native_engine_result_container_sides() {
+    // Result sides may be lists/records/maps (nested_elem_ok
+    // types): on-demand display helpers, recursive equality
+    // (shared NaN payloads self-equal via ptr_eq shortcuts).
+    let dir = TempDir::new("native-result-containers");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { x: Int }\n",
+            "fn f(ok: Bool) -> Result<List<Int>, Str> { if ok { Ok([1]) } else { Err(\"no\") } }\n",
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn g(x: Int) -> Result<List<Int>, Str> { Ok([may(x)?]) }\n",
+            "type RP = { r: Result<List<Int>, Str> }\n",
+            "fn main() {\n",
+            " print(str(Ok([1, 2])))\n",
+            " print(str(Err([\"a\"])))\n",
+            " print(str(Ok(P(x: 3))))\n",
+            " print(str(f(true)))\n",
+            " print(str(f(false)))\n",
+            " match g(-1) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = [nan]\n",
+            " let a = Ok(shared)\n",
+            " let b = Ok(shared)\n",
+            " print(str(a == b))\n",
+            " print(str(Ok([nan]) == Ok([nan])))\n",
+            " assert_eq(a, b)\n",
+            " print(str(RP(r: Ok([1]))))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "Result.Ok([1, 2])\nResult.Err([\"a\"])\nResult.Ok({ x: 3 })\nResult.Ok([1])\nResult.Err(\"no\")\nerr neg\ntrue\nfalse\n{ r: Result.Ok([1]) }\nok\n"
     );
 }
 
