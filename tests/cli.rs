@@ -2252,8 +2252,8 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn main() {\n let xs = [Ok(1)]\n print(str(xs))\n}\n",
         ),
         (
-            "map-in-list",
-            "fn main() {\n let xs = [[\"a\": 1]]\n print(str(xs))\n}\n",
+            "map-list-key-sig",
+            "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n",
         ),
         (
             "enum-list-payload",
@@ -4413,6 +4413,49 @@ fn native_engine_map_container_values() {
     assert_eq!(
         stdout(&output),
         "[\"a\": [1, 2], \"b\": []]\n[1, 2]\n[1: E.A(9), 2: E.B]\n[\"x\": { v: 1.5 }]\ntrue\nfalse\nOption.Some([3])\nfalse\nfalse\nfalse\ntrue\nOption.Some(Option.None)\nok\n"
+    );
+}
+
+#[test]
+fn native_engine_nested_maps() {
+    // Maps as list elements, map values, and Option inners;
+    // list-of-records/maps as map values. List nesting stays
+    // bounded (triple-nested lists remain E0705).
+    let dir = TempDir::new("native-nested-maps");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { v: Float }\n",
+            "fn f() -> Option<Map<Str, Int>> { Some([\"a\": 1]) }\n",
+            "fn main() {\n",
+            " let xs = [[\"a\": 1], [\"b\": 2]]\n",
+            " print(str(xs))\n",
+            " print(type_of(xs))\n",
+            " let mut ys = [[\"a\": 1]]\n",
+            " print(str(pop(ys)))\n",
+            " let m = [\"outer\": [\"inner\": 42]]\n",
+            " print(str(m))\n",
+            " print(str(m[\"outer\"][\"inner\"]))\n",
+            " print(str(f()))\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = [P(v: nan)]\n",
+            " let a = [\"x\": shared]\n",
+            " let b = [\"x\": shared]\n",
+            " print(str(a == b))\n",
+            " print(str([\"x\": [P(v: nan)]] == [\"x\": [P(v: nan)]]))\n",
+            " assert_eq(a, b)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[[\"a\": 1], [\"b\": 2]]\nList<Map>\nOption.Some([\"a\": 1])\n[\"outer\": [\"inner\": 42]]\n42\nOption.Some([\"a\": 1])\ntrue\nfalse\nok\n"
     );
 }
 

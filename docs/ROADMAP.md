@@ -238,7 +238,14 @@ ease. Nothing here is implied to exist today.
       Display helpers for container values are generated on
       demand; map equality is entrywise zipwise with
       per-value `ptr_eq` shortcuts. Maps inside containers
-      and non-scalar keys remain E0705.
+      and non-scalar keys remain E0705 at this slice.
+      Nested-maps slice (2026-12-14): maps nest as list
+      elements, map values, and `Option` inners (scalar keys
+      only); list contents extend to records/enums/maps of
+      admitted types, keeping list-nesting depth bounded at
+      2. All display/size/equality machinery is recursive,
+      so admission is predicate-only. Triple-nested lists
+      remain E0705.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the

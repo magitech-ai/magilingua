@@ -6,10 +6,11 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), lists of
-//! scalars/scalar-lists/records/enums/options (on-demand
-//! display and recursive charged-size helpers mirror the
-//! tree walker's `charged_size` incl. `Rc`-identity dedup),
-//! maps with scalar/container values, records with
+//! scalars/scalar-lists/records/enums/options/maps
+//! (on-demand display and recursive charged-size helpers
+//! mirror the tree walker's `charged_size` incl.
+//! `Rc`-identity dedup), maps with scalar/container values
+//! (nested maps included, scalar keys only), records with
 //! scalar/container fields,
 //! scalar-payload enums
 //! (generated enums behind `Rc`, mirroring the tree walker's
@@ -241,10 +242,23 @@ fn size_fn_name(ty: &STy) -> String {
 fn nested_elem_ok(ty: &STy) -> bool {
     match ty {
         STy::Int | STy::Float | STy::Bool | STy::Str => true,
-        STy::List(inner) => matches!(**inner, STy::Int | STy::Float | STy::Bool | STy::Str),
+        // List contents: scalars, records, enums, maps — but
+        // not lists of lists beyond depth 2 (an inner List is
+        // only admitted when it holds scalars). This bounds
+        // list nesting while letting containers hold lists of
+        // records/maps.
+        STy::List(inner) => match &**inner {
+            STy::Int | STy::Float | STy::Bool | STy::Str => true,
+            STy::Record(_) | STy::Enum(_) => true,
+            STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
+            _ => false,
+        },
         // Option wrappers recurse: pop results (Option<List>,
         // Option<Record>) are first-class contents.
         STy::Option(inner) => nested_elem_ok(inner),
+        // Maps nest anywhere scalar keys hold (values are
+        // themselves nested_elem_ok types).
+        STy::Map(k, v) => matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok(v),
         STy::Record(_) | STy::Enum(_) => true,
         _ => false,
     }
