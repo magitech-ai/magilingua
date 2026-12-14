@@ -4562,47 +4562,55 @@ fn native_engine_result_in_containers() {
 }
 
 #[test]
-fn native_engine_never_sided_var_fail_closed() {
+fn native_engine_never_sided_var_widening() {
     // Guidance cannot retype a variable carrying a Never-sided
     // literal type ([Ok(1)] binds Result<Int, Never>): mixing
     // it with concrete-sided counterparts at Eq/assert_eq/
-    // match/if sites must fail closed with a clean spanned
-    // E0705 — never a rustc dump. (Tree runs these; the subset
-    // boundary is documented in docs/ROADMAP.md.)
+    // match/if sites widen by generated conversion functions
+    // (identity-preserving for unchanged subtrees), matching
+    // tree outcomes exactly.
     let dir = TempDir::new("native-never-var");
-    for (tag, src) in [
+    for (tag, src, ok, expected) in [
         (
             "eq",
-            "fn main() {\n let a = [Ok(1)]\n print(str(a == [Err(\"x\")]))\n}\n",
+            "fn main() {\n let a = [Ok(1)]\n print(str(a == [Err(\"x\")]))\n print(str(a == [Ok(1)]))\n}\n",
+            true,
+            "false\ntrue\n",
         ),
         (
             "assert-eq",
             "fn main() {\n let a = [Ok(1)]\n assert_eq(a, [Err(\"x\")])\n print(\"ok\")\n}\n",
+            false,
+            "assertion failed: [Result.Ok(1)] != [Result.Err(\"x\")]",
         ),
         (
             "match",
             "fn f(s: Str) -> List<Result<Int, Str>> {\n let a = [Ok(1)]\n match s { \"x\" => a, _ => [Err(\"e\")] }\n}\nfn main() { print(str(f(\"x\"))) }\n",
+            true,
+            "[Result.Ok(1)]\n",
         ),
         (
             "if",
             "fn main() {\n let a = [Ok(1)]\n let m = if true { a } else { [Err(\"e\")] }\n print(str(m))\n}\n",
+            true,
+            "[Result.Ok(1)]\n",
+        ),
+        (
+            "shared-nan-through-widening",
+            "fn main() {\n let nan = 0.0 / 0.0\n let shared = [nan]\n let a = [Ok(shared)]\n print(str(a == [Err(\"x\")]))\n print(str(a == [Ok(shared)]))\n}\n",
+            true,
+            "false\ntrue\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
         let output = run(
-            &[
-                "run",
-                file.to_str().unwrap(),
-                "--engine",
-                "native",
-                "--json",
-            ],
+            &["run", file.to_str().unwrap(), "--engine", "native"],
             dir.path(),
         );
-        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert_eq!(output.status.success(), ok, "{tag}: {}", stdout(&output));
         assert!(
-            stdout(&output).contains("E0705"),
-            "{tag} expected clean E0705: {}",
+            stdout(&output).contains(expected),
+            "{tag} expected {expected:?}: {}",
             stdout(&output)
         );
         assert!(

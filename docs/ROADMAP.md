@@ -257,9 +257,9 @@ ease. Nothing here is implied to exist today.
       `Result` values inside lists/maps remain E0705 at this
       slice. Mixing a variable that carries an inferred
       Never-sided literal type with concrete-sided counterparts
-      at Eq/`assert_eq`/`if`/match sites fails closed E0705
-      (guidance cannot retype already-bound values); literal
-      counterparts unify and run.
+      at Eq/`assert_eq`/`if`/match sites first failed closed
+      E0705 (guidance cannot retype already-bound values);
+      widening conversions (below) now handle them.
       Result-contents slice (2026-12-14): `Result` values nest
       as list elements, map values, record fields, and
       `Option`/nested-`Result` sides via the same predicate
@@ -278,6 +278,12 @@ ease. Nothing here is implied to exist today.
       around depth 31–33; deeper types fail closed E0705).
       The parser's own depth limit (100) keeps host recursion
       over admitted types terminating.
+      Widening slice (2026-12-14): variable-carried
+      Never-sided values widen by generated conversion
+      functions at Eq/`assert_eq`/`if`/match/list/map literal
+      sites (identity-preserving for unchanged subtrees, so
+      shared-payload equalities keep their `ptr_eq`
+      shortcuts). Ununifiable mixes still fail closed E0705.
       Recursive enum types (self- or mutually-recursive
       payloads) fail closed E0705 at the registry gate:
       codegen recursion over payload types would not
