@@ -84,6 +84,16 @@ fn formatter_is_idempotent_over_corpus() {
             "formatting {name} changed its diagnostics"
         );
     }
+    // Non-empty case: a parseable program with a checker diagnostic
+    // must keep the identical code multiset after formatting (the
+    // shipped corpus is diagnostic-clean, so [] == [] alone would
+    // not catch a formatter that drops or invents a diagnostic).
+    let invalid = "fn main() { let x: Int = \"hi\" }\n";
+    let program = parse_ok(invalid).expect("snippet must parse");
+    let formatted = format_program(&program);
+    let before = diagnostic_codes(invalid);
+    assert!(!before.is_empty(), "snippet must carry a diagnostic");
+    assert_eq!(before, diagnostic_codes(&formatted));
     // 4 examples + 2 bench programs parse; fuzz seeds are
     // intentionally malformed and skip.
     assert!(
@@ -196,8 +206,10 @@ fn checker_soundness_spots_over_corpus_and_snippets() {
             );
         }
     }
+    // Floor is today's actual count (6 corpus + 11 snippets):
+    // thinning coverage must fail closed, not pass vacuously.
     assert!(
-        checked_count >= 8,
+        checked_count >= 17,
         "soundness corpus too small: {checked_count}"
     );
 }
@@ -313,6 +325,7 @@ fn gen_expr(rng: &mut Rng, ty: GenTy, depth: usize) -> String {
 fn generated_expressions_load_and_run_soundly() {
     let catalogue: BTreeSet<&str> = magilingua::diag::ALL_CODES.iter().copied().collect();
     let mut rng = Rng(0xC0FF_EE12_3456_789A);
+    let mut accepted = 0usize;
     for case in 0..400 {
         let ty = [GenTy::Int, GenTy::Bool, GenTy::Str][rng.below(3)];
         let expr = gen_expr(&mut rng, ty, 3);
@@ -332,6 +345,7 @@ fn generated_expressions_load_and_run_soundly() {
             }
             continue;
         };
+        accepted += 1;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_main(program, checked, Policy::default())
         }));
@@ -344,4 +358,11 @@ fn generated_expressions_load_and_run_soundly() {
             );
         }
     }
+    // Generator is well-typed by construction: nearly every case
+    // must be accepted. A collapse here means the checker started
+    // rejecting valid generated programs (or the generator broke).
+    assert!(
+        accepted >= 300,
+        "only {accepted}/400 generated cases accepted"
+    );
 }
