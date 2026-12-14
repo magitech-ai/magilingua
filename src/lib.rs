@@ -12,6 +12,7 @@ pub mod fmt;
 pub(crate) mod fs_sandbox;
 pub mod json;
 pub mod lexer;
+pub(crate) mod native;
 pub mod parser;
 pub mod runtime;
 pub mod span;

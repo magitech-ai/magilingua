@@ -71,6 +71,18 @@ and protecting secrets the operator deliberately placed inside
    walker, `--engine vm`) enforce the same budgets and charges;
    only step-trap *points* differ (per-evaluation vs
    per-instruction ticks).
+   The native backend (`--engine native`) compiles the *checked*
+   program to a Rust binary via the host `rustc` and executes it
+   as a subprocess. Only the documented subset compiles
+   (Int/Bool/Nil, loops, calls, print/str/assert, contracts);
+   anything else fails closed with E0705 before any code is
+   generated. Generated code bakes in the same budgets and gates
+   (checked arithmetic, step ticks, call-depth cap, io gate);
+   trap codes/messages/spans match the interpreters. Trust
+   boundary: the generated binary is host-trusted code compiled
+   from a checked program, and `rustc` itself is part of the
+   trusted toolchain (its absence or failure is E0705).
+
 6. **Determinism.** `rand_int` uses xorshift64* seeded by `--seed`
    (default fixed), so any run is reproducible from (source, policy, seed).
    `clock_ms` is the only nondeterministic builtin and is `time`-gated.

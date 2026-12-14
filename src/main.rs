@@ -38,7 +38,7 @@ run/test options:
   --max-depth <n>                       call-depth cap (default 256)
   --max-memory <bytes>                  cumulative allocation budget (default 268435456)
   --seed <n>                            deterministic rand seed
-  --engine tree|vm                    execution engine (default tree)
+  --engine tree|vm|native             execution engine (default tree)
   --filter <text>                       test only names containing <text> (test)
 
 exit codes: 0 success, 1 diagnostics/trap/test failure, 2 usage/IO error
@@ -170,8 +170,9 @@ fn parse_engine(text: &str) -> Result<Engine, String> {
     match text {
         "tree" => Ok(Engine::Tree),
         "vm" => Ok(Engine::Vm),
+        "native" => Ok(Engine::Native),
         other => Err(format!(
-            "unknown engine `{other}` (expected `tree` or `vm`)"
+            "unknown engine `{other}` (expected `tree`, `vm`, or `native`)"
         )),
     }
 }

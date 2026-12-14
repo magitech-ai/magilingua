@@ -14,6 +14,22 @@ is the signal.
 
 Add `--engine vm` to either command for the VM numbers.
 
+The native backend (`--engine native`, subset only — see
+`docs/ROADMAP.md` v0.5) transpiles the checked program to Rust,
+compiles it with `rustc -O` (about 0.18 s for these tiny
+programs), and runs the binary. One-shot wall time therefore
+includes compilation:
+
+| Program | Native total (compile + run) | Compiled binary alone |
+| --- | --- | --- |
+| `sum.magilingua` (1M iterations) | 0.22 s | 0.003 s |
+| `fib.magilingua` (fib(25)) | 0.23 s | 0.004 s |
+
+(Medians, 2026-12-14, same machine; binary-only measured on the
+preserved temp binary.) The binary itself is roughly 20-70x
+faster than the VM on these programs; the compile step dominates
+one-shot runs and amortizes across repeated executions.
+
 Debug builds are roughly 5–7× slower (fib25: ~0.6 s).
 
 Notes:

@@ -1,0 +1,1464 @@
+//! Native (AOT) backend prototype: compiles the checked program
+//! to a self-contained Rust source file (std only), builds it
+//! with `rustc -O`, and runs the resulting binary as a
+//! subprocess, mapping its trap protocol back to `RunResult`.
+//!
+//! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
+//! `Nil` values only, user function calls, while/for-range loops,
+//! if/match on scalars, `print`/`str`/`assert`/`assert_eq`
+//! builtins, and contracts. The tree walker and VM remain the
+//! differential oracles; generated-code trap *points* for the
+//! step budget follow the native tick policy (per arithmetic
+//! op, per call, per loop iteration), the same documented
+//! divergence class as the VM's per-instruction ticks. All
+//! other trap codes/messages/spans are constructed identically.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::ast::*;
+use crate::builtins::Builtin;
+use crate::diag::{
+    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0606, E0701, E0702, E0705,
+};
+use crate::runtime::{Policy, RunResult, Trap, Value};
+use crate::span::Span;
+use crate::types::{Checked, Effect, Type};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum STy {
+    Int,
+    Bool,
+    Nil,
+    /// Diverging expression (return/break-terminated block);
+    /// unifies with any expected type, binds without annotation.
+    Never,
+    /// A string literal / `str()` result: usable only as a
+    /// `print`/`str` argument, never bindable in the subset.
+    StrLit,
+}
+
+impl STy {
+    fn rust(self) -> &'static str {
+        match self {
+            STy::Int => "i64",
+            STy::Bool => "bool",
+            STy::Nil => "()",
+            STy::Never => "!",
+            STy::StrLit => "&str",
+        }
+    }
+    fn default_expr(self) -> &'static str {
+        match self {
+            STy::Int | STy::StrLit => "0",
+            STy::Bool => "false",
+            STy::Nil | STy::Never => "()",
+        }
+    }
+}
+
+fn subset_ty(ty: &Type) -> Option<STy> {
+    match ty {
+        Type::Int => Some(STy::Int),
+        Type::Bool => Some(STy::Bool),
+        Type::Nil => Some(STy::Nil),
+        _ => None,
+    }
+}
+
+fn e0705(message: String, span: Span) -> Trap {
+    Trap::new(E0705, message, span)
+}
+
+enum Entry {
+    Main,
+    Test(String),
+    BootOnly {
+        code: &'static str,
+        message: String,
+        help: Option<String>,
+    },
+}
+
+fn depth_gate(program: &Program) -> Option<RunResult> {
+    depth_excess_span(program).map(|span| RunResult {
+        output: String::new(),
+        value: None,
+        trap: Some(Trap::new(
+            E0208,
+            format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+            span,
+        )),
+    })
+}
+
+pub(crate) fn run_main_native(program: &Program, checked: &Checked, policy: Policy) -> RunResult {
+    if let Some(gated) = depth_gate(program) {
+        return gated;
+    }
+    let entry = if checked.functions.contains_key("main") {
+        Entry::Main
+    } else {
+        Entry::BootOnly {
+            code: E0308,
+            message: "`main` is not defined".to_string(),
+            help: Some("Add `fn main() { ... }` or use `magilingua test`.".to_string()),
+        }
+    };
+    run_native(program, checked, &policy, &entry)
+}
+
+pub(crate) fn run_test_native(
+    program: &Program,
+    checked: &Checked,
+    policy: Policy,
+    test_name: &str,
+) -> RunResult {
+    if let Some(gated) = depth_gate(program) {
+        return gated;
+    }
+    let entry = if checked.tests.iter().any(|t| t.name == test_name) {
+        Entry::Test(test_name.to_string())
+    } else {
+        Entry::BootOnly {
+            code: E0301,
+            message: format!("test `{test_name}` does not exist"),
+            help: None,
+        }
+    };
+    let mut result = run_native(program, checked, &policy, &entry);
+    if result.trap.is_none() {
+        result.value = Some(Value::Nil);
+    }
+    result
+}
+
+fn run_native(program: &Program, checked: &Checked, policy: &Policy, entry: &Entry) -> RunResult {
+    let source = match compile_to_rust(program, checked, policy, entry) {
+        Ok(source) => source,
+        Err(trap) => {
+            return RunResult {
+                output: String::new(),
+                value: None,
+                trap: Some(trap),
+            };
+        }
+    };
+    run_native_source(&source)
+}
+
+fn run_native_source(source: &str) -> RunResult {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("magilingua-native-{}-{nanos}", std::process::id()));
+    let finish = |result: RunResult| -> RunResult {
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return finish(RunResult {
+            output: String::new(),
+            value: None,
+            trap: Some(Trap::new(
+                E0705,
+                format!("native backend could not create a temp directory: {error}"),
+                Span::point(0),
+            )),
+        });
+    }
+    let src_path = dir.join("main.rs");
+    let bin_path = dir.join("prog");
+    if let Err(error) = std::fs::write(&src_path, source) {
+        return finish(RunResult {
+            output: String::new(),
+            value: None,
+            trap: Some(Trap::new(
+                E0705,
+                format!("native backend could not write generated source: {error}"),
+                Span::point(0),
+            )),
+        });
+    }
+    let compiled = Command::new("rustc")
+        .args(["-O", "--edition", "2021", "-o"])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .output();
+    let compiled = match compiled {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let excerpt: String = stderr.chars().take(4000).collect();
+            return finish(RunResult {
+                output: String::new(),
+                value: None,
+                trap: Some(Trap::new(
+                    E0705,
+                    format!("rustc failed to compile the native program: {excerpt}"),
+                    Span::point(0),
+                )),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return finish(RunResult {
+                output: String::new(),
+                value: None,
+                trap: Some(Trap::new(
+                    E0705,
+                    "rustc was not found on PATH; the native backend requires a Rust toolchain",
+                    Span::point(0),
+                )),
+            });
+        }
+        Err(error) => {
+            return finish(RunResult {
+                output: String::new(),
+                value: None,
+                trap: Some(Trap::new(
+                    E0705,
+                    format!("rustc could not be started: {error}"),
+                    Span::point(0),
+                )),
+            });
+        }
+    };
+    let _ = compiled;
+    let ran = match Command::new(&bin_path).output() {
+        Ok(out) => out,
+        Err(error) => {
+            return finish(RunResult {
+                output: String::new(),
+                value: None,
+                trap: Some(Trap::new(
+                    E0705,
+                    format!("native binary could not be run: {error}"),
+                    Span::point(0),
+                )),
+            });
+        }
+    };
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("MAGILINGUA_TRAP\u{1f}") {
+            let fields: Vec<&str> = rest.split('\u{1f}').collect();
+            if fields.len() == 5 {
+                let start: usize = fields[2].parse().unwrap_or(0);
+                let end: usize = fields[3].parse().unwrap_or(0);
+                let span = if start == usize::MAX {
+                    None
+                } else {
+                    Some(Span::new(start, end))
+                };
+                return finish(RunResult {
+                    output: stdout,
+                    value: None,
+                    trap: Some(Trap {
+                        code: fields[0].to_string(),
+                        message: fields[1].to_string(),
+                        span,
+                        help: if fields[4].is_empty() {
+                            None
+                        } else {
+                            Some(fields[4].to_string())
+                        },
+                    }),
+                });
+            }
+        }
+        if let Some(rest) = line.strip_prefix("MAGILINGUA_OK\u{1f}") {
+            let fields: Vec<&str> = rest.split('\u{1f}').collect();
+            let value = match fields.first().copied() {
+                Some("Int") => fields
+                    .get(1)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(Value::Int),
+                Some("Bool") => fields.get(1).map(|s| Value::Bool(*s == "true")),
+                _ => Some(Value::Nil),
+            };
+            return finish(RunResult {
+                output: stdout,
+                value,
+                trap: None,
+            });
+        }
+    }
+    finish(RunResult {
+        output: stdout,
+        value: None,
+        trap: Some(Trap::new(
+            E0705,
+            format!(
+                "native binary ended without a result report (exit {})",
+                ran.status.code().unwrap_or(-1)
+            ),
+            Span::point(0),
+        )),
+    })
+}
+
+// ------------------------------------------------------------------ codegen
+
+struct Gen<'a> {
+    checked: &'a Checked,
+    globals_ty: BTreeMap<String, STy>,
+    globals_order: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Ctx {
+    stmt_pos: bool,
+    breakable: bool,
+    in_contract: bool,
+}
+
+struct FnGen<'a> {
+    g: &'a Gen<'a>,
+    scopes: Vec<BTreeMap<String, STy>>,
+    ret: STy,
+    counter: usize,
+}
+
+fn compile_to_rust(
+    program: &Program,
+    checked: &Checked,
+    policy: &Policy,
+    entry: &Entry,
+) -> Result<String, Trap> {
+    let mut globals_ty: BTreeMap<String, STy> = BTreeMap::new();
+    let mut globals_order: Vec<String> = Vec::new();
+    for item in &program.items {
+        if let Item::Global(decl) = item {
+            let ty = checked
+                .globals
+                .get(&decl.name)
+                .and_then(subset_ty)
+                .ok_or_else(|| {
+                    e0705(
+                        format!(
+                            "native backend does not support the type of global `{}`",
+                            decl.name
+                        ),
+                        decl.span,
+                    )
+                })?;
+            globals_ty.insert(decl.name.clone(), ty);
+            globals_order.push(decl.name.clone());
+        }
+    }
+    for sig in checked.functions.values() {
+        for (pname, pty, pspan) in &sig.params {
+            if subset_ty(pty).is_none() {
+                return Err(e0705(
+                    format!(
+                        "native backend does not support type {} of parameter `{pname}`",
+                        pty.render()
+                    ),
+                    *pspan,
+                ));
+            }
+        }
+        if subset_ty(&sig.ret).is_none() {
+            return Err(e0705(
+                format!(
+                    "native backend does not support return type {} of `{}`",
+                    sig.ret.render(),
+                    sig.name
+                ),
+                sig.span,
+            ));
+        }
+    }
+    let codegen = Gen {
+        checked,
+        globals_ty,
+        globals_order,
+    };
+    codegen.generate(program, policy, entry)
+}
+
+const PRELUDE_HEAD: &str = r#"#![allow(warnings)]
+use std::io::{BufWriter, Write as _};
+struct MgTrap { code: &'static str, message: String, start: usize, end: usize, help: Option<String> }
+impl MgTrap {
+    fn coded(code: &'static str, message: impl Into<String>, start: usize, end: usize, help: Option<String>) -> MgTrap {
+        MgTrap { code, message: message.into(), start, end, help }
+    }
+}
+type R<T> = Result<T, MgTrap>;
+struct State {
+    steps: u64,
+    depth: usize,
+    max_steps: u64,
+    max_depth: usize,
+    allow_io: bool,
+    out: BufWriter<std::io::Stdout>,
+"#;
+
+const PRELUDE_TAIL: &str = r#"}
+fn mgh_tick(st: &mut State, start: usize, end: usize) -> R<()> {
+    st.steps += 1;
+    if st.steps > st.max_steps {
+        return Err(MgTrap::coded(__MG_E0701__, format!("step budget exceeded ({} steps)", st.max_steps), start, end, Some("Run with a higher `--max-steps`, or restructure the loop so total work is bounded.".to_string())));
+    }
+    Ok(())
+}
+fn mgh_overflow(start: usize, end: usize) -> MgTrap {
+    MgTrap::coded(__MG_E0601__, "integer overflow", start, end, Some("Magilingua never wraps silently; restructure the computation or use Float.".to_string()))
+}
+fn mgh_add(st: &mut State, a: i64, b: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    a.checked_add(b).ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_sub(st: &mut State, a: i64, b: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    a.checked_sub(b).ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_mul(st: &mut State, a: i64, b: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    a.checked_mul(b).ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_div(st: &mut State, a: i64, b: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    if b == 0 {
+        return Err(MgTrap::coded(__MG_E0602__, "division by zero", start, end, None));
+    }
+    a.checked_div(b).ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_rem(st: &mut State, a: i64, b: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    if b == 0 {
+        return Err(MgTrap::coded(__MG_E0602__, "division by zero", start, end, None));
+    }
+    a.checked_rem(b).ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_neg(st: &mut State, a: i64, start: usize, end: usize) -> R<i64> {
+    mgh_tick(st, start, end)?;
+    a.checked_neg().ok_or_else(|| mgh_overflow(start, end))
+}
+fn mgh_enter(st: &mut State, start: usize, end: usize) -> R<()> {
+    if st.depth >= st.max_depth {
+        return Err(MgTrap::coded(__MG_E0702__, format!("maximum call depth ({}) exceeded", st.max_depth), start, end, None));
+    }
+    st.depth += 1;
+    Ok(())
+}
+fn mgh_gate_io(st: &mut State, start: usize, end: usize) -> R<()> {
+    if !st.allow_io {
+        return Err(MgTrap::coded(__MG_E0401__, "effect `io` is denied by the run policy", start, end, Some("Re-run with `--allow io` only if this program should be trusted with it.".to_string())));
+    }
+    Ok(())
+}
+fn mgh_print(st: &mut State, s: &str, start: usize, end: usize) -> R<()> {
+    mgh_gate_io(st, start, end)?;
+    let _ = writeln!(st.out, "{}", s);
+    Ok(())
+}
+fn mgh_str_int(v: i64) -> String { v.to_string() }
+fn mgh_str_bool(v: bool) -> String { v.to_string() }
+fn mgh_emit_trap(t: &MgTrap) {
+    eprintln!("MAGILINGUA_TRAP\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", t.code, t.message, t.start, t.end, t.help.as_deref().unwrap_or(""));
+}
+"#;
+
+impl<'a> Gen<'a> {
+    fn generate(&self, program: &Program, policy: &Policy, entry: &Entry) -> Result<String, Trap> {
+        let mut out = String::new();
+        out.push_str(PRELUDE_HEAD);
+        for name in &self.globals_order {
+            let ty = self.globals_ty[name];
+            out.push_str(&format!("    g_{name}: {},\n", ty.rust()));
+        }
+        let prelude_tail = PRELUDE_TAIL
+            .replace("__MG_E0701__", &format!("\"{E0701}\""))
+            .replace("__MG_E0601__", &format!("\"{E0601}\""))
+            .replace("__MG_E0602__", &format!("\"{E0602}\""))
+            .replace("__MG_E0702__", &format!("\"{E0702}\""))
+            .replace("__MG_E0401__", &format!("\"{E0401}\""));
+        out.push_str(&prelude_tail);
+        // User functions.
+        for item in &program.items {
+            if let Item::Fn(decl) = item {
+                out.push_str(&self.gen_function(decl)?);
+                out.push('\n');
+            }
+        }
+        // Selected test function (only the entry test is compiled).
+        let entry_ret: STy = match entry {
+            Entry::Main => {
+                if let Some(sig) = self.checked.functions.get("main") {
+                    subset_ty(&sig.ret).expect("validated above")
+                } else {
+                    unreachable!("BootOnly handles missing main")
+                }
+            }
+            Entry::Test(name) => {
+                let decl = program.items.iter().find_map(|item| match item {
+                    Item::Test(t) if &t.name == name => Some(t),
+                    _ => None,
+                });
+                match decl {
+                    Some(decl) => {
+                        out.push_str(&self.gen_test_function(decl)?);
+                        out.push('\n');
+                    }
+                    None => {
+                        return Err(e0705(
+                            format!("test `{name}` not found in program items"),
+                            Span::point(0),
+                        ));
+                    }
+                }
+                STy::Nil
+            }
+            Entry::BootOnly { .. } => STy::Nil,
+        };
+        // mg_program: global initializers in order, then entry.
+        out.push_str(&format!(
+            "fn mg_program(st: &mut State) -> R<{}> {{\n",
+            entry_ret.rust()
+        ));
+        {
+            let mut fg = FnGen {
+                g: self,
+                scopes: vec![BTreeMap::new()],
+                ret: STy::Nil,
+                counter: 0,
+            };
+            for item in &program.items {
+                if let Item::Global(decl) = item {
+                    let (expr, _ty) = fg.gen_expr(
+                        &decl.value,
+                        Ctx {
+                            stmt_pos: false,
+                            breakable: false,
+                            in_contract: false,
+                        },
+                    )?;
+                    out.push_str(&format!("    st.g_{} = {};\n", decl.name, expr));
+                }
+            }
+        }
+        match entry {
+            Entry::Main => {
+                out.push_str("    mgh_enter(st, 0, 0)?;\n");
+                out.push_str("    let mg_r = mgf_main(st);\n    st.depth -= 1;\n    mg_r\n");
+            }
+            Entry::Test(name) => {
+                let idx = program
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Test(t) => Some(t.name.clone()),
+                        _ => None,
+                    })
+                    .position(|n| &n == name)
+                    .expect("test exists (checked by caller)");
+                out.push_str(&format!("    mgf_test_{idx}(st)\n"));
+            }
+            Entry::BootOnly {
+                code,
+                message,
+                help,
+            } => {
+                let help_expr = match help {
+                    Some(h) => format!("Some({h:?}.to_string())"),
+                    None => "None".to_string(),
+                };
+                out.push_str(&format!(
+                    "    Err(MgTrap::coded({code:?}, {message:?}, usize::MAX, usize::MAX, {help_expr}))\n"
+                ));
+            }
+        }
+        out.push_str("}\n");
+        // main(): state init, run, protocol report.
+        out.push_str("fn main() {\n");
+        out.push_str("    let mut st = State {\n");
+        out.push_str("        steps: 0,\n        depth: 0,\n");
+        out.push_str(&format!("        max_steps: {},\n", policy.max_steps));
+        out.push_str(&format!("        max_depth: {},\n", policy.max_depth));
+        out.push_str(&format!(
+            "        allow_io: {},\n",
+            policy.allowed_effects.contains(&Effect::Io)
+        ));
+        out.push_str("        out: BufWriter::new(std::io::stdout()),\n");
+        for name in &self.globals_order {
+            let ty = self.globals_ty[name];
+            out.push_str(&format!("        g_{name}: {},\n", ty.default_expr()));
+        }
+        out.push_str("    };\n");
+        out.push_str("    let mg_result = mg_program(&mut st);\n");
+        out.push_str("    let _ = st.out.flush();\n");
+        out.push_str("    match mg_result {\n");
+        match entry_ret {
+            STy::Int => out.push_str(
+                "        Ok(mg_v) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Int\\u{1f}{}\", mg_v); }\n",
+            ),
+            STy::Bool => out.push_str(
+                "        Ok(mg_v) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Bool\\u{1f}{}\", mg_v); }\n",
+            ),
+            _ => out
+                .push_str("        Ok(_) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Nil\\u{1f}\"); }\n"),
+        }
+        out.push_str("        Err(mg_t) => { mgh_emit_trap(&mg_t); std::process::exit(1); }\n");
+        out.push_str("    }\n");
+        out.push_str("}\n");
+        Ok(out)
+    }
+
+    fn gen_function(&self, decl: &FnDecl) -> Result<String, Trap> {
+        let sig = &self.checked.functions[&decl.name];
+        let ret = subset_ty(&sig.ret).expect("validated above");
+        let mut fg = FnGen {
+            g: self,
+            scopes: vec![BTreeMap::new()],
+            ret,
+            counter: 0,
+        };
+        let mut params = String::from("st: &mut State");
+        for (pname, pty, _) in &sig.params {
+            let sty = subset_ty(pty).expect("validated above");
+            fg.bind(pname, sty);
+            params.push_str(&format!(", v_{pname}: {}", sty.rust()));
+        }
+        let mut out = format!(
+            "fn mgf_{}( {} ) -> R<{}> {{\n",
+            decl.name,
+            params,
+            ret.rust()
+        );
+        // Requires (before body; scopes[0] holds params).
+        for condition in &decl.requires {
+            let (cond, ty) = fg.gen_expr(
+                condition,
+                Ctx {
+                    stmt_pos: false,
+                    breakable: false,
+                    in_contract: true,
+                },
+            )?;
+            if ty != STy::Bool {
+                return Err(e0705(
+                    "native backend: `requires` condition is not Bool".to_string(),
+                    condition.span,
+                ));
+            }
+            out.push_str(&format!(
+                "    if !({cond}) {{ return Err(MgTrap::coded({E0501:?}, {msg:?}, {}, {}, None)); }}\n",
+                condition.span.start,
+                condition.span.end,
+                msg = format!("`requires` of `{}` evaluated to false", decl.name),
+            ));
+        }
+        // Body as an immediately-invoked closure returning
+        // R<Ret>: Magilingua `return` statements become closure
+        // returns, so ensures below run on the produced value
+        // (and are skipped on trap propagation), exactly like
+        // the tree walker's Control::Return unwrapping.
+        // Body stmts and tail share one scope (the tail is
+        // generated before the scope pops).
+        fg.scopes.push(BTreeMap::new());
+        let mut body_stmts = String::new();
+        for stmt in &decl.body.stmts {
+            body_stmts.push_str(&fg.gen_stmt(
+                stmt,
+                Ctx {
+                    stmt_pos: true,
+                    breakable: false,
+                    in_contract: false,
+                },
+            )?);
+            body_stmts.push('\n');
+        }
+        out.push_str(&format!(
+            "    let mg_result = (|| -> R<{}> {{\n",
+            ret.rust()
+        ));
+        out.push_str(&body_stmts);
+        match &decl.body.tail {
+            Some(tail) => {
+                let (e, ty) = fg.gen_expr(
+                    tail,
+                    Ctx {
+                        stmt_pos: true,
+                        breakable: false,
+                        in_contract: false,
+                    },
+                )?;
+                if ty != ret && ty != STy::Never {
+                    return Err(e0705(
+                        format!(
+                            "native backend: body of `{}` does not produce its declared type",
+                            decl.name
+                        ),
+                        tail.span,
+                    ));
+                }
+                out.push_str(&format!("    Ok({e})\n"));
+            }
+            None => {
+                if ret == STy::Nil {
+                    out.push_str("    Ok(())\n");
+                } else {
+                    out.push_str(
+                        &format!("    return Err(MgTrap::coded({E0606:?}, \"unreachable native result\", 0, 0, None));\n"),
+                    );
+                }
+            }
+        }
+        out.push_str("    })();\n");
+        fg.scopes.pop();
+        out.push_str("    let v_result = mg_result?;\n");
+        if decl.ensures.is_empty() {
+            out.push_str("    Ok(v_result)\n");
+        } else {
+            fg.scopes.push(BTreeMap::new());
+            fg.bind("result", ret);
+            for condition in &decl.ensures {
+                let (cond, ty) = fg.gen_expr(
+                    condition,
+                    Ctx {
+                        stmt_pos: false,
+                        breakable: false,
+                        in_contract: true,
+                    },
+                )?;
+                if ty != STy::Bool {
+                    return Err(e0705(
+                        "native backend: `ensures` condition is not Bool".to_string(),
+                        condition.span,
+                    ));
+                }
+                out.push_str(&format!(
+                    "    if !({cond}) {{ return Err(MgTrap::coded({E0502:?}, {msg:?}, {}, {}, None)); }}\n",
+                    condition.span.start,
+                    condition.span.end,
+                    msg = format!("`ensures` of `{}` evaluated to false", decl.name),
+                ));
+            }
+            fg.scopes.pop();
+            out.push_str("    Ok(v_result)\n");
+        }
+        out.push_str("}\n");
+        Ok(out)
+    }
+
+    fn gen_test_function(&self, decl: &TestDecl) -> Result<String, Trap> {
+        let idx = self
+            .checked
+            .tests
+            .iter()
+            .position(|t| t.name == decl.name)
+            .expect("test in checked");
+        let mut fg = FnGen {
+            g: self,
+            scopes: vec![BTreeMap::new()],
+            ret: STy::Nil,
+            counter: 0,
+        };
+        let mut out = format!("fn mgf_test_{idx}(st: &mut State) -> R<()> {{\n");
+        let body = fg.gen_block_stmts(
+            &decl.body,
+            Ctx {
+                stmt_pos: true,
+                breakable: false,
+                in_contract: false,
+            },
+            true,
+        )?;
+        out.push_str(&body);
+        out.push_str("    Ok(())\n}\n");
+        Ok(out)
+    }
+}
+
+impl<'a> FnGen<'a> {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("mg_{prefix}{}", self.counter)
+    }
+
+    fn bind(&mut self, name: &str, ty: STy) {
+        self.scopes
+            .last_mut()
+            .expect("scope")
+            .insert(name.to_string(), ty);
+    }
+
+    fn lookup(&self, name: &str) -> Option<STy> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(ty) = scope.get(name) {
+                return Some(*ty);
+            }
+        }
+        None
+    }
+
+    fn unsupported(&self, what: &str, span: Span) -> Trap {
+        e0705(format!("native backend does not support {what}"), span)
+    }
+}
+
+impl<'a> FnGen<'a> {
+    fn int_lit(v: i64) -> String {
+        if v == i64::MIN {
+            "i64::MIN".to_string()
+        } else {
+            format!("{v}i64")
+        }
+    }
+
+    fn gen_block_value(&mut self, block: &Block, ctx: Ctx) -> Result<(String, STy), Trap> {
+        let inner_breakable = ctx.breakable && ctx.stmt_pos;
+        self.scopes.push(BTreeMap::new());
+        let mut stmts = String::new();
+        for stmt in &block.stmts {
+            stmts.push_str(&self.gen_stmt(
+                stmt,
+                Ctx {
+                    stmt_pos: true,
+                    breakable: inner_breakable,
+                    in_contract: ctx.in_contract,
+                },
+            )?);
+            stmts.push('\n');
+        }
+        let (tail, ty) = match &block.tail {
+            Some(tail) => self.gen_expr(
+                tail,
+                Ctx {
+                    stmt_pos: true,
+                    breakable: inner_breakable,
+                    in_contract: ctx.in_contract,
+                },
+            )?,
+            None => {
+                let diverging = block
+                    .stmts
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_)));
+                (
+                    "()".to_string(),
+                    if diverging { STy::Never } else { STy::Nil },
+                )
+            }
+        };
+        self.scopes.pop();
+        Ok((format!("{{ {stmts}{tail} }}"), ty))
+    }
+
+    fn gen_block_stmts(
+        &mut self,
+        block: &Block,
+        ctx: Ctx,
+        discard_tail: bool,
+    ) -> Result<String, Trap> {
+        self.scopes.push(BTreeMap::new());
+        let mut out = String::new();
+        for stmt in &block.stmts {
+            out.push_str(&self.gen_stmt(stmt, ctx)?);
+            out.push('\n');
+        }
+        if discard_tail && let Some(tail) = &block.tail {
+            let (e, _ty) = self.gen_expr(tail, ctx)?;
+            out.push_str(&format!("let _ = {e};\n"));
+        }
+        self.scopes.pop();
+        Ok(out)
+    }
+
+    fn gen_stmt(&mut self, stmt: &Stmt, ctx: Ctx) -> Result<String, Trap> {
+        let operand_ctx = Ctx {
+            stmt_pos: false,
+            breakable: false,
+            in_contract: ctx.in_contract,
+        };
+        match stmt {
+            Stmt::Let {
+                name, value, span, ..
+            } => {
+                let (e, ty) = self.gen_expr(value, operand_ctx)?;
+                if ty == STy::StrLit {
+                    return Err(self.unsupported(
+                        "binding Str values (native subset is Int/Bool/Nil)",
+                        value.span,
+                    ));
+                }
+                let out = if ty == STy::Never {
+                    format!("let mut v_{name} = {e};")
+                } else {
+                    format!("let mut v_{name}: {} = {e};", ty.rust())
+                };
+                self.bind(name, ty);
+                let _ = span;
+                Ok(out)
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let (e, ty) = self.gen_expr(value, operand_ctx)?;
+                let ExprKind::Path(path) = &target.kind else {
+                    return Err(self.unsupported("index assignment", target.span));
+                };
+                if path.len() != 1 {
+                    return Err(self.unsupported("field assignment", target.span));
+                }
+                let name = &path[0];
+                let place = if self.lookup(name).is_some() {
+                    // Type must match the existing binding.
+                    let existing = self.lookup(name).expect("checked above");
+                    if ty != existing && ty != STy::Never {
+                        return Err(self.unsupported("assignment of a mismatched type", *span));
+                    }
+                    format!("v_{name}")
+                } else if let Some(gty) = self.g.globals_ty.get(name) {
+                    if ty != *gty && ty != STy::Never {
+                        return Err(self.unsupported("assignment of a mismatched type", *span));
+                    }
+                    format!("st.g_{name}")
+                } else {
+                    return Err(self.unsupported("assignment to an unknown name", target.span));
+                };
+                Ok(format!("{place} = {e};"))
+            }
+            Stmt::Expr(expr) => {
+                let (e, _ty) = self.gen_expr(expr, ctx)?;
+                Ok(format!("{e};"))
+            }
+            Stmt::Return { value, span } => match value {
+                Some(expr) => {
+                    let (e, ty) = self.gen_expr(expr, operand_ctx)?;
+                    if ty != self.ret && ty != STy::Never {
+                        return Err(self.unsupported(
+                            "returning a value outside the native subset types",
+                            *span,
+                        ));
+                    }
+                    Ok(format!("return Ok({e});"))
+                }
+                None => {
+                    if self.ret != STy::Nil {
+                        return Err(self.unsupported("bare return in a non-Nil function", *span));
+                    }
+                    Ok("return Ok(());".to_string())
+                }
+            },
+            Stmt::While { cond, body, span } => {
+                let (c, cty) = self.gen_expr(cond, operand_ctx)?;
+                if cty != STy::Bool {
+                    return Err(self.unsupported("non-Bool while condition", cond.span));
+                }
+                let body_stmts = self.gen_block_stmts(
+                    body,
+                    Ctx {
+                        stmt_pos: true,
+                        breakable: true,
+                        in_contract: ctx.in_contract,
+                    },
+                    true,
+                )?;
+                let _ = span;
+                Ok(format!(
+                    "loop {{ mgh_tick(st, {}, {})?; if !({c}) {{ break; }} {body_stmts} }}",
+                    cond.span.start, cond.span.end
+                ))
+            }
+            Stmt::For {
+                name, iter, body, ..
+            } => {
+                let (low, high) = self.lazy_range_bounds(iter)?;
+                let n = self.counter;
+                self.counter += 1;
+                self.scopes.push(BTreeMap::new());
+                self.bind(name, STy::Int);
+                let body_stmts = self.gen_block_stmts(
+                    body,
+                    Ctx {
+                        stmt_pos: true,
+                        breakable: true,
+                        in_contract: ctx.in_contract,
+                    },
+                    true,
+                );
+                self.scopes.pop();
+                let body_stmts = body_stmts?;
+                Ok(format!(
+                    "let mut mg_cur_{n}: i64 = {low}; let mg_high_{n}: i64 = {high}; \
+                     loop {{ mgh_tick(st, {}, {})?; if !(mg_cur_{n} < mg_high_{n}) {{ break; }} \
+                     let mut v_{name}: i64 = mg_cur_{n}; {body_stmts} \
+                     mg_cur_{n} = mgh_add(st, mg_cur_{n}, 1i64, {}, {})?; }}",
+                    iter.span.start, iter.span.end, iter.span.start, iter.span.end,
+                ))
+            }
+            Stmt::Break(span) => {
+                if !ctx.breakable {
+                    return Err(self
+                        .unsupported("`break` inside a nested expression (native subset)", *span));
+                }
+                Ok("break;".to_string())
+            }
+            Stmt::Continue(span) => {
+                if !ctx.breakable {
+                    return Err(self.unsupported(
+                        "`continue` inside a nested expression (native subset)",
+                        *span,
+                    ));
+                }
+                Ok("continue;".to_string())
+            }
+        }
+    }
+
+    fn lazy_range_bounds(&mut self, iter: &Expr) -> Result<(String, String), Trap> {
+        let operand_ctx = Ctx {
+            stmt_pos: false,
+            breakable: false,
+            in_contract: false,
+        };
+        let ExprKind::Call(callee, args) = &iter.kind else {
+            return Err(self.unsupported(
+                "`for` over non-range iterables (native subset is lazy range only)",
+                iter.span,
+            ));
+        };
+        let ExprKind::Path(path) = &callee.kind else {
+            return Err(self.unsupported("`for` over non-range iterables", iter.span));
+        };
+        if path.len() != 1
+            || Builtin::lookup(&path[0]) != Some(Builtin::Range)
+            || args.len() != 2
+            || args.iter().any(|a| a.name.is_some())
+        {
+            return Err(self.unsupported(
+                "`for` over non-range iterables (native subset is lazy range only)",
+                iter.span,
+            ));
+        }
+        let (low, lty) = self.gen_expr(&args[0].value, operand_ctx)?;
+        let (high, hty) = self.gen_expr(&args[1].value, operand_ctx)?;
+        if lty != STy::Int || hty != STy::Int {
+            return Err(self.unsupported("non-Int range bounds", iter.span));
+        }
+        Ok((low, high))
+    }
+
+    fn gen_expr(&mut self, expr: &Expr, ctx: Ctx) -> Result<(String, STy), Trap> {
+        let operand_ctx = Ctx {
+            stmt_pos: false,
+            breakable: false,
+            in_contract: ctx.in_contract,
+        };
+        match &expr.kind {
+            ExprKind::Int(v) => Ok((Self::int_lit(*v), STy::Int)),
+            ExprKind::Bool(v) => Ok((v.to_string(), STy::Bool)),
+            ExprKind::Str(s) => Ok((format!("{s:?}"), STy::StrLit)),
+            ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
+            ExprKind::Path(path) => {
+                if path.len() != 1 {
+                    return Err(self.unsupported("dotted paths", expr.span));
+                }
+                let name = &path[0];
+                if let Some(ty) = self.lookup(name) {
+                    Ok((format!("v_{name}"), ty))
+                } else if let Some(ty) = self.g.globals_ty.get(name) {
+                    Ok((format!("st.g_{name}"), *ty))
+                } else {
+                    Err(self.unsupported(
+                        &format!("resolving the name `{name}` as a value"),
+                        expr.span,
+                    ))
+                }
+            }
+            ExprKind::Unary(op, operand) => {
+                let (e, ty) = self.gen_expr(operand, operand_ctx)?;
+                match (op, ty) {
+                    (UnOp::Not, STy::Bool) => Ok((format!("!({e})"), STy::Bool)),
+                    (UnOp::Neg, STy::Int) => {
+                        let vt = self.fresh("l");
+                        Ok((
+                            format!(
+                                "{{ let {vt} = {e}; mgh_neg(st, {vt}, {}, {})? }}",
+                                expr.span.start, expr.span.end
+                            ),
+                            STy::Int,
+                        ))
+                    }
+                    _ => Err(self.unsupported("this unary operation on these types", expr.span)),
+                }
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                self.gen_binary(*op, lhs, rhs, expr.span, operand_ctx)
+            }
+            ExprKind::Call(callee, args) => self.gen_call(callee, args, expr.span, operand_ctx),
+            ExprKind::If(cond, then_block, else_block) => {
+                let (c, cty) = self.gen_expr(cond, operand_ctx)?;
+                if cty != STy::Bool {
+                    return Err(self.unsupported("non-Bool `if` condition", cond.span));
+                }
+                let (then_s, then_ty) = self.gen_block_value(then_block, ctx)?;
+                let (else_s, else_ty) = match else_block {
+                    Some(block) => self.gen_block_value(block, ctx)?,
+                    None => ("{ () }".to_string(), STy::Nil),
+                };
+                let ty = unify_ty(then_ty, else_ty).ok_or_else(|| {
+                    self.unsupported("`if` branches of different types", expr.span)
+                })?;
+                Ok((format!("if ({c}) {then_s} else {else_s}"), ty))
+            }
+            ExprKind::Match(scrutinee, arms) => self.gen_match(scrutinee, arms, expr.span, ctx),
+            ExprKind::Block(block) => {
+                if ctx.in_contract {
+                    return Err(self.unsupported("blocks in contracts", expr.span));
+                }
+                self.gen_block_value(block, ctx)
+            }
+            other => {
+                Err(self.unsupported(&format!("the construct `{}`", kind_name(other)), expr.span))
+            }
+        }
+    }
+
+    fn gen_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let (l, lt) = self.gen_expr(lhs, operand_ctx)?;
+        let (r, rt) = self.gen_expr(rhs, operand_ctx)?;
+        let (s, e) = (span.start, span.end);
+        match op {
+            BinOp::And | BinOp::Or => {
+                if lt != STy::Bool || rt != STy::Bool {
+                    return Err(self.unsupported("`and`/`or` on non-Bool operands", span));
+                }
+                let sym = if op == BinOp::And { "&&" } else { "||" };
+                Ok((format!("({l} {sym} {r})"), STy::Bool))
+            }
+            BinOp::Eq | BinOp::Ne => {
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool) {
+                    return Err(self.unsupported("comparison of these types", span));
+                }
+                let sym = if op == BinOp::Eq { "==" } else { "!=" };
+                Ok((format!("({l} {sym} {r})"), STy::Bool))
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if lt != STy::Int || rt != STy::Int {
+                    return Err(self.unsupported("ordering of non-Int operands", span));
+                }
+                let sym = match op {
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    _ => ">=",
+                };
+                Ok((format!("({l} {sym} {r})"), STy::Bool))
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                if lt != STy::Int || rt != STy::Int {
+                    return Err(self.unsupported("arithmetic on non-Int operands", span));
+                }
+                let helper = match op {
+                    BinOp::Add => "mgh_add",
+                    BinOp::Sub => "mgh_sub",
+                    BinOp::Mul => "mgh_mul",
+                    BinOp::Div => "mgh_div",
+                    _ => "mgh_rem",
+                };
+                // Operands into temps first: the helper call also
+                // borrows `st` mutably (and tree order is
+                // left-then-right evaluation).
+                let lt2 = self.fresh("l");
+                let rt2 = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {l}; let {rt2} = {r}; {helper}(st, {lt2}, {rt2}, {s}, {e})? }}"
+                    ),
+                    STy::Int,
+                ))
+            }
+        }
+    }
+
+    fn gen_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let ExprKind::Path(path) = &callee.kind else {
+            return Err(self.unsupported("calling a computed expression", callee.span));
+        };
+        if path.len() != 1 {
+            return Err(self.unsupported("calling a dotted path", callee.span));
+        }
+        let name = &path[0];
+        let (s, e) = (span.start, span.end);
+        if let Some(builtin) = Builtin::lookup(name) {
+            return self.gen_builtin_call(builtin, args, span, operand_ctx);
+        }
+        let Some(sig) = self.g.checked.functions.get(name).cloned() else {
+            return Err(self.unsupported(&format!("calling `{name}`"), span));
+        };
+        if args.len() != sig.params.len() {
+            return Err(self.unsupported(
+                &format!("calling `{name}` with the wrong argument count"),
+                span,
+            ));
+        }
+        let ret = subset_ty(&sig.ret)
+            .ok_or_else(|| self.unsupported("a function outside the native subset types", span))?;
+        let n = self.counter;
+        self.counter += 1;
+        let mut out = format!("{{ mgh_tick(st, {s}, {e})?; ");
+        let mut temps = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            let (ae, aty) = self.gen_expr(&arg.value, operand_ctx)?;
+            let expected = subset_ty(&sig.params[i].1).expect("validated above");
+            if aty != expected && aty != STy::Never {
+                return Err(self.unsupported(
+                    "argument of a mismatched/outside-subset type",
+                    arg.value.span,
+                ));
+            }
+            out.push_str(&format!("let mg_a{n}_{i} = {ae}; "));
+            temps.push(format!("mg_a{n}_{i}"));
+        }
+        out.push_str(&format!("mgh_enter(st, {s}, {e})?; "));
+        out.push_str(&format!(
+            "let mg_r{n} = mgf_{name}(st{}); st.depth -= 1; mg_r{n}? }}",
+            if temps.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", temps.join(", "))
+            }
+        ));
+        Ok((out, ret))
+    }
+
+    fn gen_builtin_call(
+        &mut self,
+        builtin: Builtin,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let (s, e) = (span.start, span.end);
+        let one_arg = |fg: &mut Self| -> Result<(String, STy), Trap> {
+            if args.len() != 1 {
+                return Err(fg.unsupported(
+                    &format!("builtin `{}` with this arity", builtin.name()),
+                    span,
+                ));
+            }
+            fg.gen_expr(&args[0].value, operand_ctx)
+        };
+        match builtin {
+            Builtin::Print => {
+                let _ = one_arg(self)?;
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::StrLit {
+                    return Err(self.unsupported(
+                        "`print` of a non-string expression (use `str(...)`)",
+                        args[0].value.span,
+                    ));
+                }
+                let at = self.fresh("a");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; mgh_gate_io(st, {s}, {e})?; let {at} = {ae}; mgh_print(st, &{at}, {s}, {e})?; () }}"
+                    ),
+                    STy::Nil,
+                ))
+            }
+            Builtin::Str => {
+                let (ae, aty) = one_arg(self)?;
+                let expr = match aty {
+                    STy::Int => format!("mgh_str_int({ae})"),
+                    STy::Bool => format!("mgh_str_bool({ae})"),
+                    STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
+                    STy::StrLit => format!("({ae}).to_string()"),
+                };
+                Ok((expr, STy::StrLit))
+            }
+            Builtin::Assert => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Bool {
+                    return Err(self.unsupported("`assert` of a non-Bool", args[0].value.span));
+                }
+                Ok((
+                    format!(
+                        "{{ if !({ae}) {{ return Err(MgTrap::coded({E0503:?}, \"assertion failed\", {s}, {e}, None)); }} () }}"
+                    ),
+                    STy::Nil,
+                ))
+            }
+            Builtin::AssertEq => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`assert_eq` with this arity", span));
+                }
+                let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let (re, rt) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool) {
+                    return Err(self.unsupported("`assert_eq` on these types", span));
+                }
+                Ok((
+                    format!(
+                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ return Err(MgTrap::coded({E0503:?}, format!(\"assertion failed: {{}} != {{}}\", mg_a, mg_b), {s}, {e}, None)); }} () }}"
+                    ),
+                    STy::Nil,
+                ))
+            }
+            other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
+        }
+    }
+
+    fn gen_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        _span: Span,
+        ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let operand_ctx = Ctx {
+            stmt_pos: false,
+            breakable: false,
+            in_contract: ctx.in_contract,
+        };
+        let (se, sty) = self.gen_expr(scrutinee, operand_ctx)?;
+        if !matches!(sty, STy::Int | STy::Bool) {
+            return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
+        }
+        let tmp = self.fresh("scrut");
+        let mut result_ty: Option<STy> = None;
+        let mut rust_arms = String::new();
+        for arm in arms {
+            self.scopes.push(BTreeMap::new());
+            let pat = self.gen_pattern(&arm.pattern, sty);
+            let pat = match pat {
+                Ok(p) => p,
+                Err(trap) => {
+                    self.scopes.pop();
+                    return Err(trap);
+                }
+            };
+            let guard_s = match &arm.guard {
+                Some(guard) => {
+                    let (g, gty) = match self.gen_expr(guard, operand_ctx) {
+                        Ok(v) => v,
+                        Err(trap) => {
+                            self.scopes.pop();
+                            return Err(trap);
+                        }
+                    };
+                    if gty != STy::Bool {
+                        self.scopes.pop();
+                        return Err(self.unsupported("non-Bool match guard", guard.span));
+                    }
+                    format!(" if {g}")
+                }
+                None => String::new(),
+            };
+            let body = self.gen_expr(
+                &arm.body,
+                Ctx {
+                    stmt_pos: false,
+                    breakable: false,
+                    in_contract: ctx.in_contract,
+                },
+            );
+            let (body_s, body_ty) = match body {
+                Ok(v) => v,
+                Err(trap) => {
+                    self.scopes.pop();
+                    return Err(trap);
+                }
+            };
+            self.scopes.pop();
+            result_ty = Some(match result_ty {
+                None => body_ty,
+                Some(prev) => unify_ty(prev, body_ty)
+                    .ok_or_else(|| self.unsupported("match arms of different types", arm.span))?,
+            });
+            rust_arms.push_str(&format!("{pat}{guard_s} => {body_s}, "));
+        }
+        let ty = result_ty.unwrap_or(STy::Nil);
+        Ok((
+            format!(
+                "{{ let {tmp}: {} = {se}; match {tmp} {{ {rust_arms} }} }}",
+                sty.rust()
+            ),
+            ty,
+        ))
+    }
+
+    fn gen_pattern(&mut self, pattern: &Pattern, scrut_ty: STy) -> Result<String, Trap> {
+        match pattern {
+            Pattern::Int(v, _) => {
+                if scrut_ty != STy::Int {
+                    return Err(
+                        self.unsupported("Int pattern on a non-Int scrutinee", pattern.span())
+                    );
+                }
+                Ok(Self::int_lit(*v))
+            }
+            Pattern::Bool(v, _) => {
+                if scrut_ty != STy::Bool {
+                    return Err(
+                        self.unsupported("Bool pattern on a non-Bool scrutinee", pattern.span())
+                    );
+                }
+                Ok(v.to_string())
+            }
+            Pattern::Bind(name, _) => {
+                self.bind(name, scrut_ty);
+                Ok(format!("v_{name}"))
+            }
+            Pattern::Wild(_) => Ok("_".to_string()),
+            other => Err(self.unsupported(
+                &format!("the pattern `{}`", pattern_kind(other)),
+                other.span(),
+            )),
+        }
+    }
+}
+
+fn unify_ty(a: STy, b: STy) -> Option<STy> {
+    match (a, b) {
+        (x, y) if x == y => Some(x),
+        (STy::Never, other) | (other, STy::Never) => Some(other),
+        _ => None,
+    }
+}
+
+fn kind_name(kind: &ExprKind) -> &'static str {
+    match kind {
+        ExprKind::Float(_) => "float literals",
+        ExprKind::Interp(_) => "string interpolation",
+        ExprKind::List(_) => "list literals",
+        ExprKind::MapLit(_) => "map literals",
+        ExprKind::Field(..) => "field access",
+        ExprKind::Index(..) => "indexing",
+        ExprKind::Try(_) => "`?`",
+        _ => "construct",
+    }
+}
+
+fn pattern_kind(pattern: &Pattern) -> &'static str {
+    match pattern {
+        Pattern::Float(..) => "float pattern",
+        Pattern::Str(..) => "string pattern",
+        Pattern::Nil(_) => "nil pattern",
+        Pattern::Variant { .. } => "variant pattern",
+        _ => "pattern",
+    }
+}

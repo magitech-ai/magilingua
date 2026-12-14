@@ -2142,6 +2142,160 @@ fn wordcount_example_runs_both_engines() {
 }
 
 #[test]
+fn native_engine_bench_programs_match() {
+    // The native backend (subset: Int/Bool, loops, calls)
+    // produces identical output to the interpreters on the
+    // shipped bench programs.
+    let dir = TempDir::new("native-bench");
+    for (prog, expected) in [
+        ("bench/sum.magilingua", "499999500000\n"),
+        ("bench/fib.magilingua", "75025\n"),
+    ] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(prog);
+        let mut args = vec!["run", file.to_str().unwrap(), "--engine", "native"];
+        if prog.contains("sum") {
+            args.extend(["--max-steps", "100000000"]);
+        }
+        let output = run(&args, dir.path());
+        assert!(
+            output.status.success(),
+            "{prog}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout(&output), expected, "{prog}");
+    }
+}
+
+#[test]
+fn native_engine_traps_match_tree() {
+    // Trap codes/messages/output match the tree walker on the
+    // subset (step-trap points are the documented divergence
+    // class; codes compared here via --json).
+    let dir = TempDir::new("native-traps");
+    for (tag, src, extra, code) in [
+        (
+            "overflow",
+            "fn main() { print(str(9223372036854775807 + 1)) }\n",
+            &[][..],
+            "E0601",
+        ),
+        (
+            "divzero",
+            "fn main() {\n print(str(1 / 0))\n}\n",
+            &[][..],
+            "E0602",
+        ),
+        (
+            "requires",
+            "fn f(x: Int) -> Int\n    requires x > 0\n{ x }\nfn main() { print(str(f(-1))) }\n",
+            &[][..],
+            "E0501",
+        ),
+        (
+            "depth",
+            "fn dive(n: Int) -> Int { dive(n + 1) }\nfn main() { print(str(dive(0))) }\n",
+            &["--max-depth", "10"][..],
+            "E0702",
+        ),
+        (
+            "steps",
+            "fn main() {\n let mut i = 0\n while true { i = i + 1 }\n}\n",
+            &["--max-steps", "1000"][..],
+            "E0701",
+        ),
+        (
+            "denied-io",
+            "fn main() { print(\"hi\") }\n",
+            &["--allow", "none"][..],
+            "E0401",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ]
+            .iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>(),
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains(code),
+            "{tag} expected {code}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn native_engine_ineligible_programs_fail_closed() {
+    let dir = TempDir::new("native-ineligible");
+    for (tag, src) in [
+        ("str-var", "fn main() {\n let s = \"hello\"\n print(s)\n}\n"),
+        (
+            "list",
+            "fn main() {\n let xs = [1, 2]\n print(str(len(xs)))\n}\n",
+        ),
+        ("float", "fn main() { print(str(1.5)) }\n"),
+        (
+            "str-fn",
+            "fn greet() -> Str { \"hi\" }\nfn main() { print(greet()) }\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains("native backend"),
+            "{tag}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn native_engine_test_subcommand() {
+    let dir = TempDir::new("native-test");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn add(a: Int, b: Int) -> Int { a + b }\ntest \"adds\" {\n assert_eq(add(2, 3), 5)\n}\n",
+    );
+    let output = run(
+        &["test", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout(&output).contains("adds"), "got: {}", stdout(&output));
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
