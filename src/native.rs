@@ -3078,7 +3078,9 @@ impl<'a> FnGen<'a> {
                         STy::Bool,
                     ));
                 }
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float) {
+                if lt != rt
+                    || !matches!(lt, STy::Int | STy::Bool | STy::Str | STy::Float | STy::Nil)
+                {
                     return Err(self.unsupported("comparison of these types", span));
                 }
                 let sym = if op == BinOp::Eq { "==" } else { "!=" };
@@ -3619,6 +3621,7 @@ impl<'a> FnGen<'a> {
                             | STy::Record(_)
                             | STy::Enum(_)
                             | STy::Result(_, _)
+                            | STy::Nil
                     )
                 {
                     return Err(self.unsupported("`assert_eq` on these types", span));
@@ -3639,6 +3642,14 @@ impl<'a> FnGen<'a> {
                             .to_string(),
                         "match mg_b { Some(_) => unreachable!(), None => \"Option.None\" }"
                             .to_string(),
+                    )
+                } else if lt == STy::Nil {
+                    // () has no Display; the failure path is
+                    // unreachable (Nil == Nil always) but must
+                    // compile. Tree renders Nil as `nil`.
+                    (
+                        "\"nil\".to_string()".to_string(),
+                        "\"nil\".to_string()".to_string(),
                     )
                 } else if lt == STy::Float {
                     (
