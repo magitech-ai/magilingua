@@ -4444,6 +4444,16 @@ fn native_engine_nested_maps() {
             " print(str(a == b))\n",
             " print(str([\"x\": [P(v: nan)]] == [\"x\": [P(v: nan)]]))\n",
             " assert_eq(a, b)\n",
+            " let mm = [\"a\": [:], \"b\": [\"x\": 1]]\n",
+            " print(str(mm))\n",
+            " let mut sm: Map<Str, Map<Str, Int>> = [:]\n",
+            " set(sm, \"y\", [:])\n",
+            " print(str(sm))\n",
+            " let mut pl: List<List<Str>> = []\n",
+            " push(pl, [])\n",
+            " print(str(pl))\n",
+            " let im = if true { [:] } else { [\"a\": \"x\"] }\n",
+            " print(str(im))\n",
             " print(\"ok\")\n",
             "}\n",
         ),
@@ -4455,7 +4465,7 @@ fn native_engine_nested_maps() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "[[\"a\": 1], [\"b\": 2]]\nList<Map>\nOption.Some([\"a\": 1])\n[\"outer\": [\"inner\": 42]]\n42\nOption.Some([\"a\": 1])\ntrue\nfalse\nok\n"
+        "[[\"a\": 1], [\"b\": 2]]\nList<Map>\nOption.Some([\"a\": 1])\n[\"outer\": [\"inner\": 42]]\n42\nOption.Some([\"a\": 1])\ntrue\nfalse\n[\"a\": [], \"b\": [\"x\": 1]]\n[\"y\": []]\n[[]]\n[]\nok\n"
     );
 }
 
