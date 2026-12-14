@@ -16,6 +16,13 @@ pub enum Item {
     Enum(EnumDecl),
     Alias(AliasDecl),
     Global(GlobalDecl),
+    /// `import "path/to/file.magilingua"` — expanded by the
+    /// loader (`crate::load`) into the merged program; the
+    /// checker rejects raw Import items (E0316).
+    Import {
+        path: String,
+        span: Span,
+    },
 }
 
 impl Item {
@@ -26,6 +33,7 @@ impl Item {
             Item::Enum(x) => x.span,
             Item::Alias(x) => x.span,
             Item::Global(x) => x.span,
+            Item::Import { span, .. } => *span,
         }
     }
 
@@ -36,6 +44,7 @@ impl Item {
             Item::Enum(x) => &x.name,
             Item::Alias(x) => &x.name,
             Item::Global(x) => &x.name,
+            Item::Import { path, .. } => path,
         }
     }
 }
@@ -474,6 +483,7 @@ pub fn depth_excess_span(program: &Program) -> Option<Span> {
                 }
                 stack.push((DepthNode::Expr(&decl.value), 1));
             }
+            Item::Import { .. } => {}
         }
     }
     while let Some((node, depth)) = stack.pop() {
@@ -595,6 +605,251 @@ pub fn depth_excess_span(program: &Program) -> Option<Span> {
         }
     }
     None
+}
+
+/// Shift every span in `program` by `delta` (saturating).
+///
+/// The multi-file loader parses each file separately (file-local
+/// spans) and merges the items into one program laid out in a
+/// virtual concatenated source; this walk rebases one file's
+/// spans onto its segment base. It must visit exactly the spans
+/// `depth_excess_span` traverses plus the name/decl spans it
+/// does not need — keep the two walks in sync when adding AST
+/// nodes. Recursion depth mirrors the parser's own (parser-born
+/// trees are depth-bounded well below stack risk).
+pub fn shift_program_spans(program: &mut Program, delta: usize) {
+    fn sh(span: &mut Span, delta: usize) {
+        span.start = span.start.saturating_add(delta);
+        span.end = span.end.saturating_add(delta);
+    }
+    fn sh_opt(span: &mut Option<Span>, delta: usize) {
+        if let Some(s) = span {
+            sh(s, delta);
+        }
+    }
+    fn shift_ty(ty: &mut TypeExpr, delta: usize) {
+        match ty {
+            TypeExpr::Named { args, span, .. } => {
+                sh(span, delta);
+                for arg in args {
+                    shift_ty(arg, delta);
+                }
+            }
+            TypeExpr::Record { fields, span } => {
+                sh(span, delta);
+                for field in fields {
+                    sh(&mut field.name_span, delta);
+                    shift_ty(&mut field.ty, delta);
+                }
+            }
+        }
+    }
+    fn shift_pattern(pattern: &mut Pattern, delta: usize) {
+        match pattern {
+            Pattern::Wild(s)
+            | Pattern::Bind(_, s)
+            | Pattern::Int(_, s)
+            | Pattern::Float(_, s)
+            | Pattern::Str(_, s)
+            | Pattern::Bool(_, s)
+            | Pattern::Nil(s) => sh(s, delta),
+            Pattern::Variant { args, span, .. } => {
+                sh(span, delta);
+                for arg in args {
+                    shift_pattern(arg, delta);
+                }
+            }
+        }
+    }
+    fn shift_expr(expr: &mut Expr, delta: usize) {
+        sh(&mut expr.span, delta);
+        match &mut expr.kind {
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let StrPart::Expr(inner) = part {
+                        shift_expr(inner, delta);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    shift_expr(item, delta);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    shift_expr(key, delta);
+                    shift_expr(value, delta);
+                }
+            }
+            ExprKind::Field(base, _, field_span) => {
+                sh(field_span, delta);
+                shift_expr(base, delta);
+            }
+            ExprKind::Index(base, index) => {
+                shift_expr(base, delta);
+                shift_expr(index, delta);
+            }
+            ExprKind::Call(callee, args) => {
+                shift_expr(callee, delta);
+                for arg in args {
+                    sh_opt(&mut arg.name_span, delta);
+                    shift_expr(&mut arg.value, delta);
+                }
+            }
+            ExprKind::Unary(_, operand) => shift_expr(operand, delta),
+            ExprKind::Binary(_, lhs, rhs) => {
+                shift_expr(lhs, delta);
+                shift_expr(rhs, delta);
+            }
+            ExprKind::If(cond, then_block, else_block) => {
+                shift_expr(cond, delta);
+                shift_block(then_block, delta);
+                if let Some(b) = else_block {
+                    shift_block(b, delta);
+                }
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                shift_expr(scrutinee, delta);
+                for arm in arms {
+                    sh(&mut arm.span, delta);
+                    shift_pattern(&mut arm.pattern, delta);
+                    if let Some(guard) = &mut arm.guard {
+                        shift_expr(guard, delta);
+                    }
+                    shift_expr(&mut arm.body, delta);
+                }
+            }
+            ExprKind::Block(b) => shift_block(b, delta),
+            ExprKind::Try(inner) => shift_expr(inner, delta),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Nil
+            | ExprKind::Path(_) => {}
+        }
+    }
+    fn shift_stmt(stmt: &mut Stmt, delta: usize) {
+        match stmt {
+            Stmt::Let {
+                name_span,
+                ty,
+                value,
+                span,
+                ..
+            } => {
+                sh(name_span, delta);
+                if let Some(ty) = ty {
+                    shift_ty(ty, delta);
+                }
+                shift_expr(value, delta);
+                sh(span, delta);
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                shift_expr(target, delta);
+                shift_expr(value, delta);
+                sh(span, delta);
+            }
+            Stmt::Expr(e) => shift_expr(e, delta),
+            Stmt::Return { value, span } => {
+                if let Some(v) = value {
+                    shift_expr(v, delta);
+                }
+                sh(span, delta);
+            }
+            Stmt::While { cond, body, span } => {
+                shift_expr(cond, delta);
+                shift_block(body, delta);
+                sh(span, delta);
+            }
+            Stmt::For {
+                name_span,
+                iter,
+                body,
+                span,
+                ..
+            } => {
+                sh(name_span, delta);
+                shift_expr(iter, delta);
+                shift_block(body, delta);
+                sh(span, delta);
+            }
+            Stmt::Break(s) | Stmt::Continue(s) => sh(s, delta),
+        }
+    }
+    fn shift_block(block: &mut Block, delta: usize) {
+        sh(&mut block.span, delta);
+        for stmt in &mut block.stmts {
+            shift_stmt(stmt, delta);
+        }
+        if let Some(tail) = &mut block.tail {
+            shift_expr(tail, delta);
+        }
+    }
+    if delta == 0 {
+        return;
+    }
+    for comment in &mut program.comments {
+        sh(&mut comment.span, delta);
+    }
+    for item in &mut program.items {
+        match item {
+            Item::Fn(decl) => {
+                sh(&mut decl.span, delta);
+                sh(&mut decl.name_span, delta);
+                for span in &mut decl.effect_spans {
+                    sh(span, delta);
+                }
+                for param in &mut decl.params {
+                    sh(&mut param.name_span, delta);
+                    sh(&mut param.span, delta);
+                    shift_ty(&mut param.ty, delta);
+                }
+                if let Some(ret) = &mut decl.ret {
+                    shift_ty(ret, delta);
+                }
+                for condition in decl.requires.iter_mut().chain(decl.ensures.iter_mut()) {
+                    shift_expr(condition, delta);
+                }
+                shift_block(&mut decl.body, delta);
+            }
+            Item::Test(decl) => {
+                sh(&mut decl.span, delta);
+                sh(&mut decl.name_span, delta);
+                shift_block(&mut decl.body, delta);
+            }
+            Item::Enum(decl) => {
+                sh(&mut decl.span, delta);
+                sh(&mut decl.name_span, delta);
+                for variant in &mut decl.variants {
+                    sh(&mut variant.span, delta);
+                    sh(&mut variant.name_span, delta);
+                    for payload in &mut variant.payload {
+                        shift_ty(payload, delta);
+                    }
+                }
+            }
+            Item::Alias(decl) => {
+                sh(&mut decl.span, delta);
+                sh(&mut decl.name_span, delta);
+                shift_ty(&mut decl.ty, delta);
+            }
+            Item::Global(decl) => {
+                sh(&mut decl.span, delta);
+                sh(&mut decl.name_span, delta);
+                if let Some(ty) = &mut decl.ty {
+                    shift_ty(ty, delta);
+                }
+                shift_expr(&mut decl.value, delta);
+            }
+            Item::Import { span, .. } => sh(span, delta),
+        }
+    }
 }
 
 #[cfg(test)]

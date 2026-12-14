@@ -8,7 +8,7 @@ use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0204, E0205, E0208, E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309,
-    E0310, E0311, E0312, E0313, E0314, E0315, E0402, E0403, E0404, W0001, W0401,
+    E0310, E0311, E0312, E0313, E0314, E0315, E0316, E0402, E0403, E0404, W0001, W0401,
 };
 use crate::span::Span;
 use crate::types::*;
@@ -335,6 +335,17 @@ impl<'a> Checker<'a> {
                     } else {
                         value_names.insert(g.name.clone(), g.name_span);
                     }
+                }
+                Item::Import { span, .. } => {
+                    // Raw imports never reach a checked program
+                    // through `load()` (the loader expands them);
+                    // a hand-built AST carrying one is rejected
+                    // fail-closed rather than silently dropped.
+                    self.error(
+                        E0316,
+                        "unresolved `import` (imports are expanded by the loader)".to_string(),
+                        *span,
+                    );
                 }
                 Item::Test(t) => {
                     if let Some(prev) = test_names.get(&t.name) {

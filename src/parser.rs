@@ -217,6 +217,16 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> Result<Item, ()> {
+        // `import "path"` — the word is only special in item
+        // position followed by a plain string literal; the
+        // loader expands it before checking.
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "import")
+            && matches!(self.peek_at(1), TokenKind::Str(_))
+        {
+            return self
+                .parse_import()
+                .map(|(path, span)| Item::Import { path, span });
+        }
         match self.peek().clone() {
             TokenKind::Fn => self.parse_fn().map(Item::Fn),
             TokenKind::Test => self.parse_test().map(Item::Test),
@@ -412,6 +422,27 @@ impl Parser {
             ty,
             span,
         })
+    }
+
+    fn parse_import(&mut self) -> Result<(String, Span), ()> {
+        let keyword = self.advance(); // `import` identifier
+        match self.peek().clone() {
+            TokenKind::Str(path) => {
+                let token = self.advance();
+                Ok((path, keyword.span.merge(token.span)))
+            }
+            other => {
+                self.error(
+                    E0202,
+                    format!(
+                        "expected a plain string path after `import`, found {}",
+                        other.describe()
+                    ),
+                    self.peek_span(),
+                );
+                Err(())
+            }
+        }
     }
 
     fn parse_global(&mut self) -> Result<GlobalDecl, ()> {

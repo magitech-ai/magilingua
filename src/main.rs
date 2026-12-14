@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use magilingua::diag::{diagnostics_json, explain};
+use magilingua::diag::explain;
 use magilingua::fmt::format_program;
 use magilingua::json::Json;
 use magilingua::runtime::{Engine, Policy, run_main, run_test};
@@ -239,7 +239,7 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
 }
 
 fn diag_json(loaded: &Loaded) -> Json {
-    diagnostics_json(loaded.diagnostics(), Some(loaded.source()))
+    loaded.diagnostics_json()
 }
 
 fn cmd_check(args: &[String]) -> Result<u8, String> {
@@ -296,7 +296,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
             let trap_json = result
                 .trap
                 .as_ref()
-                .map(|t| t.to_diagnostic().to_json(Some(loaded.source())))
+                .map(|t| loaded.diagnostic_json(&t.to_diagnostic()))
                 .unwrap_or(Json::Null);
             println!(
                 "{}",
@@ -312,10 +312,7 @@ fn cmd_run(args: &[String]) -> Result<u8, String> {
         }
         (Some(trap), false) => {
             print!("{}", result.output);
-            print!(
-                "{}",
-                trap.to_diagnostic().render_human(Some(loaded.source()))
-            );
+            print!("{}", loaded.render_diagnostic(&trap.to_diagnostic()));
             Ok(1)
         }
         (None, false) => {
@@ -363,7 +360,7 @@ fn cmd_test(args: &[String]) -> Result<u8, String> {
             let trap_json = result
                 .trap
                 .as_ref()
-                .map(|t| t.to_diagnostic().to_json(Some(loaded.source())))
+                .map(|t| loaded.diagnostic_json(&t.to_diagnostic()))
                 .unwrap_or(Json::Null);
             results.push(Json::obj(vec![
                 ("name", Json::str(test.name.clone())),
@@ -377,10 +374,7 @@ fn cmd_test(args: &[String]) -> Result<u8, String> {
             println!("FAIL {}", test.name);
             print!("{}", result.output);
             if let Some(trap) = &result.trap {
-                print!(
-                    "{}",
-                    trap.to_diagnostic().render_human(Some(loaded.source()))
-                );
+                print!("{}", loaded.render_diagnostic(&trap.to_diagnostic()));
             }
         }
     }
@@ -570,7 +564,7 @@ fn cmd_fmt(args: &[String]) -> Result<u8, String> {
         }
         return Ok(1);
     }
-    let Some((program, _)) = loaded.ready() else {
+    let Some(program) = loaded.entry_program() else {
         return Ok(1);
     };
     let formatted = format_program(program);

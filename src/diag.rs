@@ -68,37 +68,72 @@ impl Diagnostic {
         self.severity == Severity::Error
     }
 
-    pub fn render_human(&self, source: Option<&Source>) -> String {
+    /// Render against an explicit source+span (multi-file loads
+    /// resolve the segment owning `self.span` and pass the
+    /// file-local span).
+    pub fn render_human_at(&self, src: &Source, span: Span) -> String {
         let mut out = String::new();
-        match (source, self.span) {
-            (Some(src), Some(span)) => {
-                let (line, col, text, caret) = src.snippet(span);
-                out.push_str(&format!(
-                    "{}[{}]: {}\n  --> {}:{}:{}\n   |\n{:>3} | {}\n   | {}\n",
-                    self.severity.as_str(),
-                    self.code,
-                    self.message,
-                    src.name,
-                    line,
-                    col,
-                    line,
-                    text,
-                    caret
-                ));
-            }
-            _ => {
-                out.push_str(&format!(
-                    "{}[{}]: {}\n",
-                    self.severity.as_str(),
-                    self.code,
-                    self.message
-                ));
-            }
-        }
+        let (line, col, text, caret) = src.snippet(span);
+        out.push_str(&format!(
+            "{}[{}]: {}\n  --> {}:{}:{}\n   |\n{:>3} | {}\n   | {}\n",
+            self.severity.as_str(),
+            self.code,
+            self.message,
+            src.name,
+            line,
+            col,
+            line,
+            text,
+            caret
+        ));
         if let Some(help) = &self.help {
             out.push_str(&format!("   = help: {help}\n"));
         }
         out
+    }
+
+    pub fn render_human(&self, source: Option<&Source>) -> String {
+        match (source, self.span) {
+            (Some(src), Some(span)) => self.render_human_at(src, span),
+            _ => {
+                let mut out = format!(
+                    "{}[{}]: {}\n",
+                    self.severity.as_str(),
+                    self.code,
+                    self.message
+                );
+                if let Some(help) = &self.help {
+                    out.push_str(&format!("   = help: {help}\n"));
+                }
+                out
+            }
+        }
+    }
+
+    /// JSON against an explicit source+span (multi-file loads):
+    /// like [`Diagnostic::to_json`] but the span offsets are
+    /// file-local and the owning file is named in a `file` field.
+    pub fn to_json_at(&self, source: &Source, span: Span) -> Json {
+        let (line, col) = source.line_col(span.start);
+        Json::obj(vec![
+            ("code", Json::str(&self.code)),
+            ("severity", Json::str(self.severity.as_str())),
+            ("message", Json::str(&self.message)),
+            ("file", Json::str(&source.name)),
+            (
+                "span",
+                Json::obj(vec![
+                    ("start", Json::int(span.start as i64)),
+                    ("end", Json::int(span.end as i64)),
+                    ("line", Json::int(line as i64)),
+                    ("col", Json::int(col as i64)),
+                ]),
+            ),
+            (
+                "help",
+                self.help.as_deref().map(Json::str).unwrap_or(Json::Null),
+            ),
+        ])
     }
 
     pub fn to_json(&self, source: Option<&Source>) -> Json {
@@ -164,6 +199,10 @@ pub const E0312: &str = "E0312";
 pub const E0313: &str = "E0313";
 pub const E0314: &str = "E0314";
 pub const E0315: &str = "E0315";
+pub const E0316: &str = "E0316";
+pub const E0317: &str = "E0317";
+pub const E0318: &str = "E0318";
+pub const E0319: &str = "E0319";
 pub const E0401: &str = "E0401";
 pub const E0402: &str = "E0402";
 pub const E0403: &str = "E0403";
@@ -194,9 +233,9 @@ pub const W0401: &str = "W0401";
 pub const ALL_CODES: &[&str] = &[
     E0101, E0102, E0103, E0104, E0105, E0201, E0202, E0203, E0204, E0205, E0206, E0207, E0208,
     E0301, E0302, E0303, E0304, E0305, E0306, E0307, E0308, E0309, E0310, E0311, E0312, E0313,
-    E0314, E0315, E0401, E0402, E0403, E0404, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
-    E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701, E0702, E0703, E0704, W0001,
-    W0401,
+    E0314, E0315, E0316, E0317, E0318, E0319, E0401, E0402, E0403, E0404, E0501, E0502, E0503,
+    E0601, E0602, E0603, E0604, E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701,
+    E0702, E0703, E0704, W0001, W0401,
 ];
 
 const CODE_TABLE: &[(&str, &str)] = &[
@@ -302,6 +341,19 @@ const CODE_TABLE: &[(&str, &str)] = &[
     (
         E0315,
         "A global (top-level `let`) constant called a function or an effectful built-in. Startup constants may use only literals, constructors, and pure built-ins.",
+    ),
+    (
+        E0316,
+        "An `import` reached the checker unresolved; imports are expanded by the loader (`load`), not by the checker.",
+    ),
+    (
+        E0317,
+        "Import cycle: a file may not import itself, directly or indirectly.",
+    ),
+    (E0318, "An imported file could not be read."),
+    (
+        E0319,
+        "An import path is absolute or escapes the entry file's directory tree.",
     ),
     (
         E0401,
