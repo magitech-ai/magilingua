@@ -1308,6 +1308,10 @@ impl BuiltinHost for Vm<'_> {
         &self.policy.fs_root
     }
 
+    fn host_effects(&self) -> Option<&dyn crate::runtime::HostEffects> {
+        self.policy.host_effects.as_deref()
+    }
+
     fn rng_state(&mut self) -> &mut u64 {
         &mut self.rng_state
     }
