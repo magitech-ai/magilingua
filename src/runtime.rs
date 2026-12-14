@@ -574,7 +574,7 @@ impl<'a> Interpreter<'a> {
     /// with `O_NOFOLLOW` on every component: a symlink swapped in at any
     /// depth — including one created after any conceptual check — fails
     /// the open (`ELOOP`) instead of redirecting access, and is denied
-    /// as E0703. Any symlink component is denied, even one pointing back
+    /// as E0703. On Linux, any symlink component is denied, even one pointing back
     /// inside the root. Other platforms keep the canonicalize-then-open
     /// path (documented residual risk in docs/SECURITY.md).
     fn open_under_root(
