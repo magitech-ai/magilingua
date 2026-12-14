@@ -146,6 +146,10 @@ ease. Nothing here is implied to exist today.
       covering Int/Bool/Nil, user calls, while/for-range loops,
       if/match on scalars, `print`/`str`/`assert`/`assert_eq`,
       and contracts. Everything else fails closed with E0705.
+      Str slice (2026-12-14): `Str` bindings/params/returns,
+      concatenation, equality/ordering, `len` (chars),
+      `type_of`, and interpolation, with byte-exact charge
+      parity (clone-on-read for owned generated strings).
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
