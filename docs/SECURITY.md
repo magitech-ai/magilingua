@@ -31,10 +31,16 @@ and protecting secrets the operator deliberately placed inside
    the run policy (`E0401`) — a checker bypass still cannot print, read,
    or sample randomness without a grant.
 4. **Filesystem sandbox.** Every `fs` path is lexically normalized and
-   must stay under `--fs-root`. Existing paths (and parent directories of
-   new files) are canonicalized before the prefix check, so symlinks
-   pointing outside the root are denied (`E0703`). Writes create parent
-   directories only inside the root.
+   must stay under `--fs-root`. On Linux, opens are race-free: the path
+   is walked component by component anchored to already-open directory
+   fds with `O_NOFOLLOW` on every component, so a symlink swapped in at
+   any depth — final component, intermediate directory, or dangling
+   target of a write — fails closed as `E0703` instead of redirecting
+   access. On Linux, any symlink component is denied, even one
+   pointing back inside the root. Writes create parent directories
+   only inside the root, anchored the same way. Other platforms keep
+   a canonicalize-then-open check that still follows symlinks landing
+   inside the root (see Residual risks).
 5. **Resource bounds.** A step budget (`E0701`, default 5,000,000 ticks)
    and call-depth cap (`E0702`, default 256) bound CPU and stack for any
    single run. `range(a, b)` ticks per element while materializing.
@@ -47,10 +53,12 @@ and protecting secrets the operator deliberately placed inside
 
 ## Residual risks (accepted, documented)
 
-- **TOCTOU on paths.** Canonicalization and open are not atomic. A local
-  attacker who can rewrite `--fs-root` *during* a run could race a
-  symlink swap. Mitigating this fully needs openat2-style dirfd walking;
-  tracked as post-v0.1 hardening.
+- **TOCTOU on paths (non-Linux).** Linux opens are dirfd-anchored and
+  race-free (guarantee 4). Other platforms keep the
+  canonicalize-then-open check, where a local attacker who can rewrite
+  `--fs-root` *during* a run could race a symlink swap in the window
+  between resolution and open. The root directory itself must always
+  be trusted host configuration on every platform.
 - **Memory exhaustion.** The step budget bounds work, but a single
   expression can allocate proportionally to its inputs (e.g. string
   concatenation doubling, `range` materialization up to the step budget).
