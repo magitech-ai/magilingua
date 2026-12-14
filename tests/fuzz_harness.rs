@@ -16,9 +16,22 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 const DEFAULT_ITERS: usize = 6_000;
+const MAX_FUZZ_ITERS: usize = 1_000_000;
 const MAX_INPUT_CHARS: usize = 8192;
+const CORPUS_TIMEOUT: Duration = Duration::from_secs(120);
+const REGRESSION_SEEDS: &[&str] = &[
+    "binary-chain.magilingua",
+    "deep-parens.magilingua",
+    "deep-type.magilingua",
+    "nested-blocks.magilingua",
+    "nested-interp.magilingua",
+    "token-soup.magilingua",
+    "unary-chain.magilingua",
+];
 
 const FRAGMENTS: &[&str] = &[
     "fn ",
@@ -97,11 +110,18 @@ const FRAGMENTS: &[&str] = &[
 ];
 
 fn iterations() -> usize {
-    std::env::var("MAGILINGUA_FUZZ_ITERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_ITERS)
+    let requested = match std::env::var("MAGILINGUA_FUZZ_ITERS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .expect("MAGILINGUA_FUZZ_ITERS must be a positive integer"),
+        Err(std::env::VarError::NotPresent) => DEFAULT_ITERS,
+        Err(error) => panic!("cannot read MAGILINGUA_FUZZ_ITERS: {error}"),
+    };
+    assert!(
+        (1..=MAX_FUZZ_ITERS).contains(&requested),
+        "MAGILINGUA_FUZZ_ITERS must be between 1 and {MAX_FUZZ_ITERS}"
+    );
+    requested
 }
 
 struct Rng(u64);
@@ -129,19 +149,35 @@ fn corpus_inputs() -> Vec<String> {
     let mut inputs: Vec<String> = Vec::new();
     let add_dir = |inputs: &mut Vec<String>, dir: &str, suffix: &str| {
         let path = root.join(dir);
-        let mut entries: Vec<PathBuf> = match std::fs::read_dir(&path) {
-            Ok(read) => read.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-            Err(_) => Vec::new(),
-        };
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&path)
+            .unwrap_or_else(|error| {
+                panic!("cannot read fuzz inputs from {}: {error}", path.display())
+            })
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| {
+                        panic!("cannot read an entry in {}: {error}", path.display())
+                    })
+                    .path()
+            })
+            .collect();
         entries.sort();
         for entry in entries {
-            if entry.extension().is_some_and(|ext| ext == suffix)
-                && let Ok(text) = std::fs::read_to_string(&entry)
-            {
+            if entry.extension().is_some_and(|ext| ext == suffix) {
+                let text = std::fs::read_to_string(&entry)
+                    .unwrap_or_else(|error| panic!("cannot read {}: {error}", entry.display()));
                 inputs.push(text);
             }
         }
     };
+    for seed in REGRESSION_SEEDS {
+        let path = root.join("fuzz/corpus").join(seed);
+        assert!(
+            path.is_file(),
+            "required regression seed is missing: {}",
+            path.display()
+        );
+    }
     add_dir(&mut inputs, "fuzz/corpus", "magilingua");
     add_dir(&mut inputs, "examples", "magilingua");
     add_dir(&mut inputs, "bench", "magilingua");
@@ -197,6 +233,27 @@ fn run_case(input: &str, context: &str) {
                  reproduce with input_hex={}",
                 hex_dump(input)
             );
+        }
+    }
+}
+
+/// Run the fuzz loop off-thread so a non-terminating load can fail the test
+/// within a fixed deadline. The test process exits after the timeout, which
+/// also terminates the detached worker.
+fn with_timeout(name: &'static str, timeout: Duration, check: impl FnOnce() + Send + 'static) {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(check));
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(())) => {}
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{name} exceeded the {timeout:?} deadline (possible load-pipeline hang)");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("{name} worker exited without reporting a result");
         }
     }
 }
@@ -302,46 +359,66 @@ fn mutate(rng: &mut Rng, base: &str) -> String {
 
 #[test]
 fn corpus_never_panics_and_is_deterministic() {
-    let inputs = corpus_inputs();
-    assert!(!inputs.is_empty(), "fuzz corpus must not be empty");
-    for (i, input) in inputs.iter().enumerate() {
-        run_case(input, &format!("corpus[{i}]"));
-        // Determinism: the same input yields the same diagnostic codes.
-        let first: Vec<String> = magilingua::load("fuzz", input)
-            .diagnostics
-            .iter()
-            .map(|d| d.code.clone())
-            .collect();
-        let second: Vec<String> = magilingua::load("fuzz", input)
-            .diagnostics
-            .iter()
-            .map(|d| d.code.clone())
-            .collect();
-        assert_eq!(
-            first, second,
-            "nondeterministic diagnostics for corpus[{i}]"
-        );
-    }
+    with_timeout("corpus fuzz test", CORPUS_TIMEOUT, || {
+        let inputs = corpus_inputs();
+        assert!(!inputs.is_empty(), "fuzz corpus must not be empty");
+        for (i, input) in inputs.iter().enumerate() {
+            run_case(input, &format!("corpus[{i}]"));
+            // Determinism: the same input yields the same diagnostic codes.
+            let first: Vec<String> = magilingua::load("fuzz", input)
+                .diagnostics
+                .iter()
+                .map(|d| d.code.clone())
+                .collect();
+            let second: Vec<String> = magilingua::load("fuzz", input)
+                .diagnostics
+                .iter()
+                .map(|d| d.code.clone())
+                .collect();
+            assert_eq!(
+                first, second,
+                "nondeterministic diagnostics for corpus[{i}]"
+            );
+        }
+    });
 }
 
 #[test]
 fn mutations_never_panic() {
-    let corpus = corpus_inputs();
     let iters = iterations();
-    let seed = std::env::var("MAGILINGUA_FUZZ_SEED")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0xA17C_7F00_D15E_0001);
-    let mut rng = Rng(seed);
-    for iter in 0..iters {
-        let base = &corpus[rng.below(corpus.len())];
-        let mut mutated = mutate(&mut rng, base);
-        if mutated.chars().count() > MAX_INPUT_CHARS {
-            mutated = mutated.chars().take(MAX_INPUT_CHARS).collect();
+    // Allow two seconds per thousand cases plus startup slack, with a fixed
+    // one-hour ceiling. Even user-requested campaigns remain time-bounded.
+    let timeout = Duration::from_secs((30 + (iters as u64 / 1000) * 2).min(3600));
+    with_timeout("mutation fuzz test", timeout, move || {
+        let corpus = corpus_inputs();
+        let seed = std::env::var("MAGILINGUA_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0xA17C_7F00_D15E_0001);
+        let mut rng = Rng(seed);
+        for iter in 0..iters {
+            let base = &corpus[rng.below(corpus.len())];
+            let mut mutated = mutate(&mut rng, base);
+            if mutated.chars().count() > MAX_INPUT_CHARS {
+                mutated = mutated.chars().take(MAX_INPUT_CHARS).collect();
+            }
+            if std::env::var_os("MAGILINGUA_FUZZ_DEBUG").is_some() {
+                eprintln!("iter {iter} hex={}", hex_dump(&mutated));
+            }
+            run_case(&mutated, &format!("mutation iter {iter}"));
         }
-        if std::env::var_os("MAGILINGUA_FUZZ_DEBUG").is_some() {
-            eprintln!("iter {iter} hex={}", hex_dump(&mutated));
-        }
-        run_case(&mutated, &format!("mutation iter {iter}"));
-    }
+    });
+}
+
+#[test]
+fn fuzz_deadline_is_enforced() {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        with_timeout("deadline probe", Duration::from_millis(1), || {
+            std::thread::sleep(Duration::from_millis(20));
+        });
+    }));
+    assert!(
+        result.is_err(),
+        "the fuzz deadline must reject a slow worker"
+    );
 }

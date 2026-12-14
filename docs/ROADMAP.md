@@ -9,8 +9,10 @@ ease. Nothing here is implied to exist today.
 - [x] Fuzzing for the lexer/parser/checker: deterministic in-repo
       mutation harness (`tests/fuzz_harness.rs`) + corpus
       (`fuzz/corpus/`), run bounded in the gate/CI on every change
-      (raise `MAGILINGUA_FUZZ_ITERS`/`MAGILINGUA_FUZZ_SEED` locally
-      for deeper campaigns). Found and fixed unbounded-recursion
+      (set `MAGILINGUA_FUZZ_ITERS` up to 1,000,000 and
+      `MAGILINGUA_FUZZ_SEED` locally for deeper campaigns). Missing
+      corpus seeds fail closed; each fuzz test has a deadline, and the
+      mutation campaign has a one-hour maximum. Found and fixed unbounded-recursion
       stack overflows (deep parens/unary/binary chains/types/blocks/
       else-if/interpolation now produce `E0208`/`E0102` diagnostics);
       counterfactual: removing the guards makes the harness abort.
