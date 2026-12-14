@@ -14,8 +14,15 @@ pub struct LexOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Maximum interpolated-string nesting (`f"{f"{...}"}"`). Each level
+/// re-enters the lexer recursively, so depth is bounded here as well as
+/// in the parser; beyond the limit the region is consumed but not lexed
+/// recursively, and a normal diagnostic is produced instead of stack
+/// growth.
+const MAX_INTERP_DEPTH: usize = 64;
+
 pub fn lex(src: &str) -> LexOutput {
-    let mut lexer = Lexer::new(src, 0, src.len());
+    let mut lexer = Lexer::new(src, 0, src.len(), 0);
     lexer.run();
     LexOutput {
         tokens: lexer.tokens,
@@ -24,8 +31,8 @@ pub fn lex(src: &str) -> LexOutput {
     }
 }
 
-fn lex_range(src: &str, start: usize, end: usize) -> LexOutput {
-    let mut lexer = Lexer::new(src, start, end);
+fn lex_range(src: &str, start: usize, end: usize, depth: usize) -> LexOutput {
+    let mut lexer = Lexer::new(src, start, end, depth);
     lexer.run();
     LexOutput {
         tokens: lexer.tokens,
@@ -41,10 +48,11 @@ struct Lexer<'a> {
     tokens: Vec<Token>,
     comments: Vec<Comment>,
     diagnostics: Vec<Diagnostic>,
+    depth: usize,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str, start: usize, end: usize) -> Self {
+    fn new(src: &'a str, start: usize, end: usize, depth: usize) -> Self {
         Lexer {
             src,
             pos: start,
@@ -52,6 +60,7 @@ impl<'a> Lexer<'a> {
             tokens: Vec::new(),
             comments: Vec::new(),
             diagnostics: Vec::new(),
+            depth,
         }
     }
 
@@ -442,10 +451,23 @@ impl<'a> Lexer<'a> {
                         }
                         match self.scan_interp_region() {
                             Some((expr_start, expr_end)) => {
-                                let sub = lex_range(self.src, expr_start, expr_end);
-                                self.diagnostics.extend(sub.diagnostics);
-                                self.comments.extend(sub.comments);
-                                parts.push(FPart::Expr(sub.tokens));
+                                if self.depth >= MAX_INTERP_DEPTH {
+                                    self.error(
+                                        "E0102",
+                                        "interpolated strings nested too deeply (limit 64)",
+                                        Span::new(expr_start, expr_end),
+                                    );
+                                    parts.push(FPart::Expr(vec![Token {
+                                        kind: TokenKind::Eof,
+                                        span: Span::point(expr_start),
+                                    }]));
+                                } else {
+                                    let sub =
+                                        lex_range(self.src, expr_start, expr_end, self.depth + 1);
+                                    self.diagnostics.extend(sub.diagnostics);
+                                    self.comments.extend(sub.comments);
+                                    parts.push(FPart::Expr(sub.tokens));
+                                }
                             }
                             None => {
                                 self.error(

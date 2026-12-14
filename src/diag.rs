@@ -165,6 +165,9 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0205" => "Only a variable, list element, or map entry can be assigned to.",
         "E0206" => "A top-level `let` is a constant and cannot be `mut`.",
         "E0207" => "A statement must end at a newline or before `}`.",
+        "E0208" => {
+            "An expression, type, or pattern is nested too deeply or has an excessively long operator/postfix chain. Split it into named steps (a `let` binding or helper function)."
+        }
         "E0301" => "A name is not defined in this scope.",
         "E0302" => "The inferred or written type does not match the expected type.",
         "E0303" => "A function or constructor was called with the wrong number of arguments.",
