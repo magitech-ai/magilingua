@@ -1,0 +1,200 @@
+//! Public-AST depth guards: caller-built program trees bypass the
+//! parser's nesting bounds, so the checker, formatter, and runtime
+//! validate depth iteratively at their entry points. A host-built
+//! 5,000-deep tree must produce a named diagnostic (E0208) or the
+//! formatter's marker — never a stack overflow.
+
+use magilingua::ast::*;
+use magilingua::check::check;
+use magilingua::fmt::format_program;
+use magilingua::runtime::{Policy, run_main};
+use magilingua::span::Span;
+
+fn span() -> Span {
+    Span::point(0)
+}
+
+fn deep_expr(depth: usize) -> Expr {
+    let mut expr = Expr::new(ExprKind::Int(1), span());
+    for _ in 0..depth {
+        expr = Expr::new(
+            ExprKind::Binary(
+                BinOp::Add,
+                Box::new(expr),
+                Box::new(Expr::new(ExprKind::Int(1), span())),
+            ),
+            span(),
+        );
+    }
+    expr
+}
+
+fn deep_type(depth: usize) -> TypeExpr {
+    let mut ty = TypeExpr::Named {
+        name: "Int".to_string(),
+        args: Vec::new(),
+        span: span(),
+    };
+    for _ in 0..depth {
+        ty = TypeExpr::Named {
+            name: "List".to_string(),
+            args: vec![ty],
+            span: span(),
+        };
+    }
+    ty
+}
+
+fn deep_pattern(depth: usize) -> Pattern {
+    let mut pattern = Pattern::Wild(span());
+    for _ in 0..depth {
+        pattern = Pattern::Variant {
+            path: vec!["T".to_string(), "V".to_string()],
+            args: vec![pattern],
+            span: span(),
+        };
+    }
+    pattern
+}
+
+fn program_with_body(body_expr: Expr) -> Program {
+    Program {
+        items: vec![Item::Fn(FnDecl {
+            name: "main".to_string(),
+            name_span: span(),
+            params: Vec::new(),
+            ret: None,
+            effects: None,
+            effect_spans: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Block {
+                stmts: vec![Stmt::Expr(body_expr)],
+                tail: None,
+                span: span(),
+            },
+            span: span(),
+        })],
+        comments: Vec::new(),
+    }
+}
+
+#[test]
+fn checker_rejects_deep_expr_ast() {
+    let program = program_with_body(deep_expr(5_000));
+    let output = check(&program);
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == magilingua::diag::E0208),
+        "expected E0208, got {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn checker_rejects_deep_type_ast() {
+    let program = Program {
+        items: vec![Item::Fn(FnDecl {
+            name: "f".to_string(),
+            name_span: span(),
+            params: vec![Param {
+                name: "x".to_string(),
+                name_span: span(),
+                ty: deep_type(5_000),
+                span: span(),
+            }],
+            ret: None,
+            effects: None,
+            effect_spans: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span: span(),
+            },
+            span: span(),
+        })],
+        comments: Vec::new(),
+    };
+    let output = check(&program);
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == magilingua::diag::E0208),
+        "expected E0208 for deep type, got {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn checker_rejects_deep_pattern_ast() {
+    let arm = MatchArm {
+        pattern: deep_pattern(5_000),
+        guard: None,
+        body: Box::new(Expr::new(ExprKind::Int(1), span())),
+        span: span(),
+    };
+    let expr = Expr::new(
+        ExprKind::Match(Box::new(Expr::new(ExprKind::Int(1), span())), vec![arm]),
+        span(),
+    );
+    let program = program_with_body(expr);
+    let output = check(&program);
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == magilingua::diag::E0208),
+        "expected E0208 for deep pattern, got {:?}",
+        output.diagnostics
+    );
+}
+
+#[test]
+fn formatter_marks_deep_ast_instead_of_recursing() {
+    let program = program_with_body(deep_expr(5_000));
+    assert_eq!(
+        format_program(&program),
+        "## nesting depth limit exceeded\n"
+    );
+}
+
+#[test]
+fn runtime_traps_deep_ast_with_e0208() {
+    let program = program_with_body(deep_expr(5_000));
+    let checked = check(&program).checked;
+    let result = run_main(&program, &checked, Policy::default());
+    let trap = result.trap.expect("deep AST must trap at runtime entry");
+    assert_eq!(trap.code, magilingua::diag::E0208);
+}
+
+#[test]
+fn parser_legal_deep_program_passes_validation() {
+    // Worst-case parser-legal shape: deeply nested ifs (each level
+    // costs parser guards) with a long operator chain at the bottom.
+    // The AST guard must not reject what the parser accepted.
+    let chain = vec!["1"; 300].join(" + ");
+    let mut source = String::from("fn main() {\n");
+    for _ in 0..25 {
+        source.push_str(" if true {\n");
+    }
+    source.push_str(&format!("  print(str({chain}))\n"));
+    for _ in 0..25 {
+        source.push_str(" }\n");
+    }
+    source.push('}');
+    let loaded = magilingua::load("deep-legal", &source);
+    assert!(
+        !loaded
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == magilingua::diag::E0208),
+        "parser-legal program must not trip the AST guard: {:?}",
+        loaded.diagnostics()
+    );
+    assert!(loaded.ready().is_some(), "program should load cleanly");
+}

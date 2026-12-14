@@ -9,6 +9,11 @@
 use crate::ast::*;
 
 pub fn format_program(program: &Program) -> String {
+    // Host-built deep trees must not recurse here either; render a
+    // comment-only marker (reparses to the empty program) instead.
+    if depth_excess_span(program).is_some() {
+        return "## nesting depth limit exceeded\n".to_string();
+    }
     let mut out = String::new();
     let mut comment_index = 0;
     let comments = &program.comments;

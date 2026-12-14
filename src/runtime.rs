@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    Diagnostic, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0605,
-    E0606, E0607, E0701, E0702, E0704,
+    Diagnostic, E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
+    E0605, E0606, E0607, E0701, E0702, E0704,
 };
 use crate::fs_sandbox::{FsOpenError, open_under_root};
 use crate::span::Span;
@@ -533,6 +533,17 @@ pub(crate) struct Interpreter<'a> {
 }
 
 pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResult {
+    if let Some(span) = depth_excess_span(program) {
+        return RunResult {
+            output: String::new(),
+            value: None,
+            trap: Some(Trap::new(
+                E0208,
+                format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+                span,
+            )),
+        };
+    }
     let mut interp = Interpreter::new(program, checked, policy);
     match interp.boot() {
         Ok(()) => {}
@@ -576,6 +587,17 @@ pub fn run_test(
     policy: Policy,
     test_name: &str,
 ) -> RunResult {
+    if let Some(span) = depth_excess_span(program) {
+        return RunResult {
+            output: String::new(),
+            value: None,
+            trap: Some(Trap::new(
+                E0208,
+                format!("program nested too deeply (limit {MAX_AST_DEPTH})"),
+                span,
+            )),
+        };
+    }
     let mut interp = Interpreter::new(program, checked, policy);
     if let Err(trap) = interp.boot() {
         return RunResult {

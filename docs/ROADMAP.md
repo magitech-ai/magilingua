@@ -43,11 +43,17 @@ ease. Nothing here is implied to exist today.
       generated-expression soundness (400 cases: checker accepts or
       rejects with catalogued codes; accepted programs run or trap
       with catalogued codes, never panic).
-- [ ] Add independent recursion guards and fuzz probes for public AST
+- [x] Add independent recursion guards and fuzz probes for public AST
       consumers (`check::check`, formatter, runtime), including caller-built
-      ASTs. The load-pipeline fuzzing intentionally covers source input only;
-      lexer diagnostics stop that input before parsing/checking. Acceptor:
-      Magilingua maintainers; phase: v0.2 hardening.
+      ASTs. `ast::depth_excess_span` validates tree depth iteratively
+      (limit 1024 — above every parser-legal tree, below stack-risk
+      depth on 2 MiB threads) at all three entry points: checker
+      rejects with `E0208`, formatter emits a comment-only marker,
+      runtime traps `E0208`. Pinned by `tests/ast_guards.rs`
+      (host-built 5,000-deep expr/type/pattern trees through all
+      three entry points; parser-legal deep program still passes).
+      Dropping a rejected ultra-deep tree can still overflow in
+      `Drop` — same residual class as deep-value teardown below.
 - [x] Depth-guard `Value::display`/`debug` rendering: one bounded
       traversal owns depth (512, mirroring `E0607`), ancestor-cycle
       elision, and a 10,000-node budget; past any bound a subtree
