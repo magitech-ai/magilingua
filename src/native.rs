@@ -265,6 +265,39 @@ fn enum_refs(ty: &STy, out: &mut Vec<String>) {
     }
 }
 
+/// Whether widening `from` -> `to` preserves `Rc` identity
+/// of every shared container in the value. Conversions
+/// rebuild `List`/`Map` nodes whose type changed, severing
+/// aliasing — sound only at read-only sites (Eq/assert_eq).
+/// Result/Option/Record/Enum wrappers rebuild freely: their
+/// payloads keep Rc identity when their own conversions
+/// preserve it. Escaping sites (if/match/literal assembly)
+/// require this predicate.
+fn widen_preserves_rc(from: &STy, to: &STy) -> bool {
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (STy::List(_), STy::List(_)) | (STy::Map(_, _), STy::Map(_, _)) => false,
+        (STy::Option(a), STy::Option(b)) => widen_preserves_rc(a, b),
+        (STy::Result(oa, ea), STy::Result(ob, eb)) => {
+            widen_preserves_rc(oa, ob) && widen_preserves_rc(ea, eb)
+        }
+        (STy::Record(fa), STy::Record(fb)) => fa
+            .iter()
+            .zip(fb.iter())
+            .all(|((_, ta), (_, tb))| widen_preserves_rc(ta, tb)),
+        (STy::Enum(_), STy::Enum(_)) => true,
+        (STy::Never, _) => true,
+        _ => false,
+    }
+}
+
+fn widen_name(from: &STy, to: &STy) -> String {
+    let ft = helper_tag(from);
+    format!("mgh_widen_{}_{}__to__{}", ft.len(), ft, helper_tag(to))
+}
+
 fn size_fn_name(ty: &STy) -> String {
     format!("mgh_size_{}", helper_tag(ty))
 }
@@ -795,6 +828,9 @@ struct Gen<'a> {
     /// On-demand recursive charged-size functions
     /// (fn name -> the container type).
     size_helpers: std::cell::RefCell<BTreeMap<String, STy>>,
+    /// On-demand Never-widening conversion functions
+    /// (fn name -> (from, to) subset types).
+    widenings: std::cell::RefCell<BTreeMap<String, (STy, STy)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -969,6 +1005,7 @@ fn compile_to_rust(
         enums,
         display_helpers: std::cell::RefCell::new(BTreeMap::new()),
         size_helpers: std::cell::RefCell::new(BTreeMap::new()),
+        widenings: std::cell::RefCell::new(BTreeMap::new()),
     };
     for variants in codegen.enums.values() {
         for (_, payload) in variants {
@@ -1648,6 +1685,193 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Register (transitively) a Never-widening conversion
+    /// function pair. Callers guarantee
+    /// `unify_ty(from, to) == Some(to)`.
+    fn need_widening(&self, from: &STy, to: &STy) -> String {
+        let name = widen_name(from, to);
+        {
+            let mut reg = self.widenings.borrow_mut();
+            if reg.contains_key(&name) {
+                return name;
+            }
+            reg.insert(name.clone(), (from.clone(), to.clone()));
+        }
+        match (from, to) {
+            (STy::List(a), STy::List(b)) | (STy::Option(a), STy::Option(b)) => {
+                if a != b {
+                    self.need_widening(a, b);
+                }
+            }
+            (STy::Map(_, va), STy::Map(_, vb)) => {
+                if va != vb {
+                    self.need_widening(va, vb);
+                }
+            }
+            (STy::Result(oa, ea), STy::Result(ob, eb)) => {
+                if oa != ob {
+                    self.need_widening(oa, ob);
+                }
+                if ea != eb {
+                    self.need_widening(ea, eb);
+                }
+            }
+            (STy::Record(fa), STy::Record(fb)) => {
+                for ((_, ta), (_, tb)) in fa.iter().zip(fb.iter()) {
+                    if ta != tb {
+                        self.need_widening(ta, tb);
+                    }
+                }
+            }
+            _ => {}
+        }
+        name
+    }
+
+    /// Conversion call expression turning `place` (a `&From`
+    /// place) into a `To` value. Identity when types match.
+    fn widen_call(&self, from: &STy, to: &STy, place: &str) -> String {
+        if from == to {
+            return format!("({place}).clone()");
+        }
+        let name = self.need_widening(from, to);
+        format!("{name}({place})")
+    }
+
+    /// Conversion body for one widening pair; `place` is a
+    /// `&From` place expression valid in the fn body scope.
+    fn widen_body(&self, from: &STy, to: &STy, place: &str) -> String {
+        fn ident_check(from: &STy, to: &STy, n: &str, o: &str) -> String {
+            if from != to {
+                return "false".to_string();
+            }
+            match from {
+                STy::List(_) | STy::Map(_, _) | STy::Record(_) | STy::Enum(_) => {
+                    format!("std::rc::Rc::ptr_eq({n}, {o})")
+                }
+                _ => "true".to_string(),
+            }
+        }
+        match (from, to) {
+            (x, y) if x == y => format!("({place}).clone()"),
+            (STy::Never, _) => "unreachable!()".to_string(),
+            // Widening pairs always differ at some level, so
+            // the result is always a fresh container; identity
+            // is preserved at equal-type subtrees by clone in
+            // widen_call (shared payload Rcs stay shared).
+            (STy::List(a), STy::List(b)) => {
+                let elem = self.widen_call(a, b, "e");
+                format!(
+                    "{{ let mg_b = {place}.borrow(); let mg_out: Vec<{}> = mg_b.iter().map(|e| {elem}).collect(); std::rc::Rc::new(std::cell::RefCell::new(mg_out)) }}",
+                    b.rust()
+                )
+            }
+            (STy::Map(_, va), STy::Map(_, vb)) => {
+                let conv = self.widen_call(va, vb, "mg_v");
+                format!(
+                    "{{ let mg_b = {place}.borrow(); let mg_out: std::collections::BTreeMap<MgKey, {}> = mg_b.iter().map(|(mg_k, mg_v)| (mg_k.clone(), {conv})).collect(); std::rc::Rc::new(std::cell::RefCell::new(mg_out)) }}",
+                    vb.rust()
+                )
+            }
+            (STy::Record(fa), STy::Record(fb)) => {
+                let sname = record_name(fb);
+                let mut inits = String::new();
+                let mut checks = String::new();
+                for ((n, ta), (_, tb)) in fa.iter().zip(fb.iter()) {
+                    let conv = self.widen_call(ta, tb, &format!("&{place}.f_{n}"));
+                    inits.push_str(&format!("f_{n}: {conv}, "));
+                    let ic = ident_check(ta, tb, "mg_n", "mg_o");
+                    checks.push_str(&format!(
+                        " && ({{ let mg_o = &{place}.f_{n}; let mg_n = &mg_new.f_{n}; {ic} }})"
+                    ));
+                }
+                if checks.is_empty() {
+                    format!("({place}).clone()")
+                } else {
+                    // mg_new is bound by the outer block below via
+                    // the construction expression; checks run on it.
+                    format!(
+                        "{{ let mg_new = std::rc::Rc::new({sname} {{ {inits}}}); if true{checks} {{ ({place}).clone() }} else {{ mg_new }} }}"
+                    )
+                }
+            }
+            (STy::Enum(name), STy::Enum(_)) => {
+                let variants = self.enums.get(name).cloned().unwrap_or_default();
+                let mut out = String::from("match &**");
+                out.push_str(place);
+                out.push_str(" { ");
+                for (vname, payload) in &variants {
+                    let rv = enum_variant_rust(vname);
+                    let binds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();
+                    // `to` payload types: same enum on both sides,
+                    // so payloads come from the registry too.
+                    let convs: Vec<String> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pty)| self.widen_call(pty, pty, &format!("p{i}")))
+                        .collect();
+                    if binds.is_empty() {
+                        out.push_str(&format!(
+                            "MgEnum_{name}::{rv} => std::rc::Rc::new(MgEnum_{name}::{rv}), "
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "MgEnum_{name}::{rv}({}) => std::rc::Rc::new(MgEnum_{name}::{rv}({})), ",
+                            binds.join(", "),
+                            convs.join(", ")
+                        ));
+                    }
+                }
+                if variants.is_empty() {
+                    out.push_str("_ => unreachable!(), ");
+                }
+                out.push('}');
+                out
+            }
+            (STy::Option(a), STy::Option(b)) => {
+                if **a == STy::Never {
+                    format!("match {place} {{ Some(_) => unreachable!(), None => None }}")
+                } else {
+                    let conv = self.widen_call(a, b, "x");
+                    format!("match {place} {{ Some(x) => Some({conv}), None => None }}")
+                }
+            }
+            (STy::Result(oa, ea), STy::Result(ob, eb)) => {
+                let ok_arm = if **oa == STy::Never {
+                    "Ok(_) => unreachable!()".to_string()
+                } else {
+                    format!("Ok(x) => Ok({})", self.widen_call(oa, ob, "x"))
+                };
+                let err_arm = if **ea == STy::Never {
+                    "Err(_) => unreachable!()".to_string()
+                } else {
+                    format!("Err(e) => Err({})", self.widen_call(ea, eb, "e"))
+                };
+                format!("match {place} {{ {ok_arm}, {err_arm} }}")
+            }
+            _ => "unreachable!()".to_string(),
+        }
+    }
+
+    fn widenings_text(&self) -> String {
+        let snapshot: Vec<(String, STy, STy)> = self
+            .widenings
+            .borrow()
+            .iter()
+            .map(|(n, (f, t))| (n.clone(), f.clone(), t.clone()))
+            .collect();
+        let mut out = String::new();
+        for (name, from, to) in &snapshot {
+            let body = self.widen_body(from, to, "v");
+            out.push_str(&format!(
+                "fn {name}(v: &{}) -> {} {{\n    {body}\n}}\n",
+                from.rust(),
+                to.rust()
+            ));
+        }
+        out
+    }
+
     fn register_type(&self, ty: &Type) -> Result<(), Trap> {
         match ty {
             Type::Record(_) => match subset_ty(ty) {
@@ -2188,6 +2412,7 @@ impl<'a> Gen<'a> {
         out.push_str(&self.enums_text());
         out.push_str(&self.helpers_text());
         out.push_str(&self.sizes_text());
+        out.push_str(&self.widenings_text());
         // main(): state init, run, protocol report.
         out.push_str("fn main() {\n");
         out.push_str("    let mut st = State {\n");
@@ -3030,15 +3255,22 @@ impl<'a> FnGen<'a> {
                     if vt_unified.is_some() {
                         self.expect = saved;
                     }
-                    let (ve, vty) = guided?;
-                    if let Some(u) = &vt_unified
+                    let (ve0, vty) = guided?;
+                    let ve = if let Some(u) = &vt_unified
                         && vty != *u
                         && vty != STy::Never
                     {
-                        return Err(
-                            self.unsupported("map literal with mixed value types", v_expr.span)
-                        );
-                    }
+                        self.widen_or_err(
+                            &ve0,
+                            &vty,
+                            u,
+                            v_expr.span,
+                            "map literal with mixed value types",
+                            true,
+                        )?
+                    } else {
+                        ve0
+                    };
                     if vty != STy::Never && !nested_elem_ok(&vty) {
                         return Err(self.unsupported(
                             "map literal with a non-scalar value type (native subset)",
@@ -3156,13 +3388,19 @@ impl<'a> FnGen<'a> {
                                 let saved = self.expect.replace(et.clone());
                                 let regen = self.gen_expr(item, operand_ctx);
                                 self.expect = saved;
-                                let (e, ty) = regen?;
-                                if ty != *et && ty != STy::Never {
-                                    return Err(self.unsupported(
-                                        "list literal with mixed element types",
+                                let (e0, ty) = regen?;
+                                let e = if ty != *et && ty != STy::Never {
+                                    self.widen_or_err(
+                                        &e0,
+                                        &ty,
+                                        et,
                                         item.span,
-                                    ));
-                                }
+                                        "list literal with mixed element types",
+                                        true,
+                                    )?
+                                } else {
+                                    e0
+                                };
                                 (e, ty)
                             }
                             _ => r.clone(),
@@ -3466,21 +3704,36 @@ impl<'a> FnGen<'a> {
                         };
                     }
                 }
-                let (then_s, then_ty) = self.gen_branch_guided(then_block, ctx, &evidence)?;
-                let (else_s, else_ty) = match else_block {
+                let (mut then_s, then_ty) = self.gen_branch_guided(then_block, ctx, &evidence)?;
+                let (mut else_s, else_ty) = match else_block {
                     Some(block) => self.gen_branch_guided(block, ctx, &evidence)?,
                     None => ("{ () }".to_string(), STy::Nil),
                 };
-                // Guidance cannot retpye branches that ignore
+                // Guidance cannot retype branches that ignore
                 // expect (variables carrying Never-sided types):
-                // fail closed rather than emit mismatched Rust
-                // branch types the componentwise unify would
-                // otherwise paper over.
-                if let Some(ev) = &evidence
-                    && ((then_ty != *ev && then_ty != STy::Never)
-                        || (else_block.is_some() && else_ty != *ev && else_ty != STy::Never))
-                {
-                    return Err(self.unsupported("`if` branches of different types", expr.span));
+                // widen by conversion when possible, else fail
+                // closed rather than emit mismatched Rust types.
+                if let Some(ev) = &evidence {
+                    if then_ty != *ev && then_ty != STy::Never {
+                        then_s = self.widen_or_err(
+                            &then_s,
+                            &then_ty,
+                            ev,
+                            expr.span,
+                            "`if` branches of different types",
+                            true,
+                        )?;
+                    }
+                    if else_block.is_some() && else_ty != *ev && else_ty != STy::Never {
+                        else_s = self.widen_or_err(
+                            &else_s,
+                            &else_ty,
+                            ev,
+                            expr.span,
+                            "`if` branches of different types",
+                            true,
+                        )?;
+                    }
                 }
                 let ty = unify_ty(then_ty, else_ty).ok_or_else(|| {
                     self.unsupported("`if` branches of different types", expr.span)
@@ -3747,15 +4000,28 @@ impl<'a> FnGen<'a> {
                     let lg = self.gen_expr(lhs, operand_ctx);
                     let rg = self.gen_expr(rhs, operand_ctx);
                     self.expect = saved;
-                    let (l2, lt2) = lg?;
-                    let (r2, rt2) = rg?;
+                    let (l2v, lt2) = lg?;
+                    let (r2v, rt2) = rg?;
                     // Guidance cannot retype expect-ignoring
                     // operands (variables carrying Never-sided
-                    // types): fail closed instead of emitting
-                    // mismatched Rust comparands.
-                    if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
-                        return Err(self.unsupported("comparison of these types", span));
-                    }
+                    // types): widen them by conversion when
+                    // possible, else fail closed cleanly.
+                    let l2 = self.widen_or_err(
+                        &l2v,
+                        &lt2,
+                        &u,
+                        span,
+                        "comparison of these types",
+                        false,
+                    )?;
+                    let r2 = self.widen_or_err(
+                        &r2v,
+                        &rt2,
+                        &u,
+                        span,
+                        "comparison of these types",
+                        false,
+                    )?;
                     (l2, u.clone(), r2, u)
                 }
                 None => (l, lt, r, rt),
@@ -4366,11 +4632,24 @@ impl<'a> FnGen<'a> {
                             let lg = self.gen_expr(&args[0].value, operand_ctx);
                             let rg = self.gen_expr(&args[1].value, operand_ctx);
                             self.expect = saved;
-                            let (le2, lt2) = lg?;
-                            let (re2, rt2) = rg?;
-                            if (lt2 != u && lt2 != STy::Never) || (rt2 != u && rt2 != STy::Never) {
-                                return Err(self.unsupported("`assert_eq` on these types", span));
-                            }
+                            let (le2v, lt2) = lg?;
+                            let (re2v, rt2) = rg?;
+                            let le2 = self.widen_or_err(
+                                &le2v,
+                                &lt2,
+                                &u,
+                                span,
+                                "`assert_eq` on these types",
+                                false,
+                            )?;
+                            let re2 = self.widen_or_err(
+                                &re2v,
+                                &rt2,
+                                &u,
+                                span,
+                                "`assert_eq` on these types",
+                                false,
+                            )?;
                             (le2, u.clone(), re2, u)
                         }
                         None => (le, lt, re, rt),
@@ -4780,6 +5059,35 @@ impl<'a> FnGen<'a> {
     /// Rust expression computing the `type_of` label for a
     /// value at `place`, mirroring `value_type_label`
     /// (lists recurse on the first element).
+    /// Wrap `expr` (typed `from`) with a Never-widening
+    /// conversion to `to` when `from` unifies to `to`;
+    /// identity when already equal/Never; else fail closed.
+    /// `preserve_rc` restricts to conversions that rebuild no
+    /// List/Map Rc (required at value-escaping sites).
+    fn widen_or_err(
+        &self,
+        expr: &str,
+        from: &STy,
+        to: &STy,
+        span: Span,
+        msg: &str,
+        preserve_rc: bool,
+    ) -> Result<String, Trap> {
+        if from == to || *from == STy::Never {
+            return Ok(expr.to_string());
+        }
+        if preserve_rc && !widen_preserves_rc(from, to) {
+            return Err(self.unsupported(msg, span));
+        }
+        match unify_ty(from.clone(), to.clone()) {
+            Some(u) if u == *to => Ok(format!(
+                "{{ let mg_w = {expr}; {} }}",
+                self.g.widen_call(from, to, "&mg_w")
+            )),
+            _ => Err(self.unsupported(msg, span)),
+        }
+    }
+
     /// Generate a block, guiding empty-collection tails by
     /// the evidence type when present (see gen_if/gen_match).
     fn gen_branch_guided(
@@ -4969,12 +5277,28 @@ impl<'a> FnGen<'a> {
                         body_s = s2;
                         body_ty = t2;
                     }
-                    Ok(_) => {
+                    Ok((s2, t2)) => {
                         // Guidance cannot retype this body
                         // (e.g. a variable carrying a Never-sided
-                        // type): fail closed cleanly.
-                        self.scopes.pop();
-                        return Err(self.unsupported("match arms of different types", arm.span));
+                        // type): widen by conversion when
+                        // possible, else fail closed cleanly.
+                        match self.widen_or_err(
+                            &s2,
+                            &t2,
+                            ev,
+                            arm.span,
+                            "match arms of different types",
+                            true,
+                        ) {
+                            Ok(w) => {
+                                body_s = w;
+                                body_ty = ev.clone();
+                            }
+                            Err(trap) => {
+                                self.scopes.pop();
+                                return Err(trap);
+                            }
+                        }
                     }
                     Err(trap) => {
                         self.scopes.pop();
