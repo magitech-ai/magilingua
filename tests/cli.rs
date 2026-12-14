@@ -1119,6 +1119,26 @@ fn deep_enum_print_is_bounded() {
 }
 
 #[test]
+fn deep_temporary_discards_teardown_completes() {
+    // A uniquely-owned deep temporary discarded without ever being
+    // bound (statement result, scrutinee, container replacement)
+    // must flatten-drop via Value's Drop impl, not recurse.
+    let dir = TempDir::new("deep-temp-discard");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { Leaf(Int), Node(T) }\nfn build() -> T {\n let mut a = T.Leaf(0)\n let mut i = 0\n while i < 30000 {\n  a = T.Node(a)\n  i = i + 1\n }\n a\n}\nfn main() {\n build()\n match build() {\n  T.Node(_) => print(\"match-ok\"),\n  T.Leaf(_) => print(\"leaf\"),\n }\n let mut xs = [build()]\n xs[0] = T.Leaf(0)\n print(\"done\")\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output).chars().take(120).collect::<String>(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "match-ok\ndone\n");
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

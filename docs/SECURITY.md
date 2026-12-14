@@ -69,9 +69,11 @@ and protecting secrets the operator deliberately placed inside
   Hosts running hostile code should also set memory limits (cgroups,
   `ulimit`) around the process.
 - **Deep-value teardown (values flattened; ASTs caller-owned).**
-  Interpreter-owned values are torn down iteratively at scope exit,
-  binding replacement, and shutdown, so a ~100k-deep value built
-  within the step budget cannot overflow the stack in `Drop`.
+  `Value`'s `Drop` impl shells container contents out to an
+  iterative teardown worklist, so dropping a value at any site —
+  scope exit, binding replacement, temporary discard, shutdown —
+  cannot overflow the stack however deep the value built within
+  the step budget is.
   Caller-built *program trees* rejected by depth validation are
   still caller-owned: dropping a sufficiently deep rejected AST
   recurses in `Drop` (documented in `ast::depth_excess_span`).

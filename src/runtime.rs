@@ -328,97 +328,143 @@ const MAX_RENDER_NODES: usize = 10_000;
 /// charged once, mirroring actual allocation); the model is
 /// cumulative across a run (see `Interpreter::charge`).
 fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
-    match value {
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => 16,
-        Value::Str(s) => 16 + s.len() as u64,
-        Value::List(items) => {
-            if !seen.insert(Rc::as_ptr(items) as usize) {
-                return 0;
+    // Iterative over owned clones (every container clone is an Rc
+    // bump, so pushing children is cheap): deep values (100k+)
+    // must not recurse here either — this runs on the charge path
+    // for ordinary operations.
+    let mut total: u64 = 0;
+    let mut stack: Vec<Value> = vec![value.clone()];
+    while let Some(v) = stack.pop() {
+        match &v {
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => total += 16,
+            Value::Str(s) => total += 16 + s.len() as u64,
+            Value::List(items) => {
+                if seen.insert(Rc::as_ptr(items) as usize) {
+                    let borrowed = items.borrow();
+                    total += 16 + 8 * borrowed.len() as u64;
+                    stack.extend(borrowed.iter().cloned());
+                }
             }
-            let borrowed = items.borrow();
-            16 + 8 * borrowed.len() as u64
-                + borrowed.iter().map(|v| charged_size(v, seen)).sum::<u64>()
-        }
-        Value::Map(map) => {
-            if !seen.insert(Rc::as_ptr(map) as usize) {
-                return 0;
+            Value::Map(map) => {
+                if seen.insert(Rc::as_ptr(map) as usize) {
+                    let borrowed = map.borrow();
+                    total += 16;
+                    for (k, val) in borrowed.iter() {
+                        total += match k {
+                            MapKey::Bool(_) | MapKey::Int(_) => 16,
+                            MapKey::Str(s) => 16 + s.len() as u64,
+                        };
+                        stack.push(val.clone());
+                    }
+                }
             }
-            let borrowed = map.borrow();
-            16 + borrowed
-                .iter()
-                .map(|(k, v)| {
-                    let key_bytes: u64 = match k {
-                        MapKey::Bool(_) | MapKey::Int(_) => 16,
-                        MapKey::Str(s) => 16 + s.len() as u64,
-                    };
-                    key_bytes + charged_size(v, seen)
-                })
-                .sum::<u64>()
-        }
-        Value::Record(fields) => {
-            if !seen.insert(Rc::as_ptr(fields) as usize) {
-                return 0;
+            Value::Record(fields) => {
+                if seen.insert(Rc::as_ptr(fields) as usize) {
+                    let borrowed = fields.borrow();
+                    total += 16;
+                    for (k, val) in borrowed.iter() {
+                        total += k.len() as u64;
+                        stack.push(val.clone());
+                    }
+                }
             }
-            let borrowed = fields.borrow();
-            16 + borrowed
-                .iter()
-                .map(|(k, v)| k.len() as u64 + charged_size(v, seen))
-                .sum::<u64>()
-        }
-        Value::Option(None) => 16,
-        Value::Option(Some(inner)) => 16 + charged_size(inner, seen),
-        Value::Result(_, inner) => 16 + charged_size(inner, seen),
-        Value::Enum {
-            enum_name,
-            variant,
-            payload,
-        } => {
-            let mut total = 16 + enum_name.len() as u64 + variant.len() as u64;
-            if seen.insert(Rc::as_ptr(payload) as usize) {
-                total += payload.iter().map(|v| charged_size(v, seen)).sum::<u64>();
+            Value::Option(None) => total += 16,
+            Value::Option(Some(inner)) => {
+                total += 16;
+                stack.push((**inner).clone());
             }
-            total
+            Value::Result(_, inner) => {
+                total += 16;
+                stack.push((**inner).clone());
+            }
+            Value::Enum {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                total += 16 + enum_name.len() as u64 + variant.len() as u64;
+                if seen.insert(Rc::as_ptr(payload) as usize) {
+                    stack.extend(payload.iter().cloned());
+                }
+            }
         }
     }
+    total
 }
 
-/// Iteratively tear down owned values so dropping them never
-/// recurses: uniquely-owned containers are unwrapped and their
-/// children pushed onto the worklist (each `Rc` then drops
-/// shallow); still-shared containers just lose our reference.
-/// Cycles (a list containing itself) leak by design — their
-/// refcounts never reach zero — bounded by the allocation budget
-/// that charged their construction. This is the interpreter
-/// shutdown path for frames/globals: without it, dropping a
-/// ~100k-deep value recursed in `Drop` and aborted the process
-/// during teardown, losing buffered output.
 fn teardown_owned_values(roots: Vec<Value>) {
+    // Each popped value has its contents replaced with empty
+    // shells before it drops, so destructors never recurse: the
+    // worklist carries children explicitly and every shell drops
+    // shallow. Shared containers lose only our reference; cycles
+    // leak (bounded by the allocation budget) instead of looping.
     let mut stack = roots;
-    while let Some(value) = stack.pop() {
-        match value {
+    while let Some(mut value) = stack.pop() {
+        match &mut value {
             Value::List(rc) => {
-                if let Ok(cell) = Rc::try_unwrap(rc) {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(Vec::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
                     stack.extend(cell.into_inner());
                 }
             }
             Value::Map(rc) => {
-                if let Ok(cell) = Rc::try_unwrap(rc) {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(BTreeMap::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
                     stack.extend(cell.into_inner().into_values());
                 }
             }
             Value::Record(rc) => {
-                if let Ok(cell) = Rc::try_unwrap(rc) {
+                let taken = std::mem::replace(rc, Rc::new(RefCell::new(BTreeMap::new())));
+                if let Ok(cell) = Rc::try_unwrap(taken) {
                     stack.extend(cell.into_inner().into_values());
                 }
             }
             Value::Enum { payload, .. } => {
-                if let Ok(values) = Rc::try_unwrap(payload) {
+                let taken = std::mem::replace(payload, Rc::new(Vec::new()));
+                if let Ok(values) = Rc::try_unwrap(taken) {
                     stack.extend(values);
                 }
             }
-            Value::Option(Some(inner)) => stack.push(*inner),
-            Value::Result(_, inner) => stack.push(*inner),
+            Value::Option(Some(inner)) => {
+                stack.push(std::mem::replace(&mut **inner, Value::Nil));
+            }
+            Value::Result(_, inner) => {
+                stack.push(std::mem::replace(&mut **inner, Value::Nil));
+            }
             _ => {}
+        }
+        // `value` is now a shell (Nil fields / dummy containers):
+        // its Drop (below) takes the fast path or an empty shell.
+        drop(value);
+    }
+}
+
+/// Dropping a value never recurses, at any site: temporaries,
+/// frame pops, container replacements, interpreter shutdown.
+/// Scalars and strings drop plain; containers shell out their
+/// contents to the iterative teardown first. This is what makes
+/// the "no stack overflow from program values" property hold
+/// universally instead of at enumerated sites.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Fast path: scalars, strings (Rc drop is shallow), and
+        // empty shells left behind by teardown_owned_values (its
+        // dummy containers are all empty) drop plainly. Without
+        // the shell check, teardown would re-enter Drop per node
+        // through ever-fresh dummies — infinite regression.
+        let shell = match self {
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => true,
+            Value::List(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Map(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Record(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
+            Value::Enum { payload, .. } => payload.is_empty(),
+            Value::Option(None) => true,
+            Value::Option(Some(inner)) => matches!(&**inner, Value::Nil),
+            Value::Result(_, inner) => matches!(&**inner, Value::Nil),
+        };
+        if !shell {
+            let taken = std::mem::replace(self, Value::Nil);
+            teardown_owned_values(vec![taken]);
         }
     }
 }
@@ -912,7 +958,7 @@ impl<'a> Interpreter<'a> {
                 name, iter, body, ..
             } => {
                 let iterable = self.eval(iter)?;
-                let items = match iterable {
+                let items = match &iterable {
                     Value::List(items) => items.borrow().clone(),
                     other => {
                         return Err(Control::Trap(Trap::new(
@@ -956,7 +1002,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Index(base, index) => {
                 let base_value = self.eval(base)?;
                 let index_value = self.eval(index)?;
-                match base_value {
+                match &base_value {
                     Value::List(items) => {
                         let position = match index_value {
                             Value::Int(v) => v,
@@ -1054,7 +1100,7 @@ impl<'a> Interpreter<'a> {
             }
             ExprKind::Field(base, field, field_span) => {
                 let base_value = self.eval(base)?;
-                match base_value {
+                match &base_value {
                     Value::Record(fields) => {
                         let guard = fields.borrow();
                         match guard.get(field) {
@@ -1076,7 +1122,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Index(base, index) => {
                 let base_value = self.eval(base)?;
                 let index_value = self.eval(index)?;
-                match base_value {
+                match &base_value {
                     Value::List(items) => {
                         let position = match index_value {
                             Value::Int(v) => v,
@@ -1189,11 +1235,11 @@ impl<'a> Interpreter<'a> {
             ExprKind::Block(block) => self.exec_block(block, true),
             ExprKind::Try(inner) => {
                 let value = self.eval(inner)?;
-                match value {
-                    Value::Result(true, payload) => Ok(*payload),
-                    Value::Result(false, _) => Err(Control::Return(value)),
-                    Value::Option(Some(payload)) => Ok(*payload),
-                    Value::Option(None) => Err(Control::Return(value)),
+                match &value {
+                    Value::Result(true, payload) => Ok((**payload).clone()),
+                    Value::Result(false, _) => Err(Control::Return(value.clone())),
+                    Value::Option(Some(payload)) => Ok((**payload).clone()),
+                    Value::Option(None) => Err(Control::Return(value.clone())),
                     _ => Err(Control::Trap(Trap::new(
                         E0606,
                         "`?` applied to a non-Result/Option value",
@@ -1339,7 +1385,7 @@ impl<'a> Interpreter<'a> {
                 };
                 if let Some(mut value) = self.lookup(root) {
                     for field in &path[1..] {
-                        value = match value {
+                        value = match &value {
                             Value::Record(fields) => {
                                 let guard = fields.borrow();
                                 match guard.get(field) {
@@ -1695,7 +1741,12 @@ impl<'a> Interpreter<'a> {
         for arg in args {
             values.push(self.eval(&arg.value)?);
         }
-        let arg = |index: usize| -> &Value { values.get(index).unwrap_or(&Value::Nil) };
+        // Sentinel slot: out-of-range args read as Nil without a
+        // temporary (static promotion no longer applies now that
+        // Value implements Drop).
+        values.push(Value::Nil);
+        let sentinel = values.len() - 1;
+        let arg = |index: usize| -> &Value { &values[index.min(sentinel)] };
         match builtin {
             Builtin::Print => {
                 let rendered = arg(0).display();

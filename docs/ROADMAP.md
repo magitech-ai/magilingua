@@ -60,14 +60,15 @@ ease. Nothing here is implied to exist today.
       renders as `…`. Pinned by unit tests (cyclic/deep/shallow) and
       a CLI deep-print test. Deferred from the diagnostic-catalogue
       deepening, where equality got the same treatment (`E0607` trap).
-- [x] Flatten deep-value teardown: `teardown_owned_values` iteratively
-      drains owned values (unique `Rc`s unwrapped shallowly, shared
-      refs decremented, cycles leak bounded by the allocation budget)
-      at every drop site that matters — scope pops, binding
-      replacement, env reset, and interpreter shutdown — so a
-      100k-deep value built within the step budget tears down
-      without recursing. Pinned by unit tests (deep Rc chain,
-      cyclic value) and a CLI 100k-deep enum shutdown test.
+- [x] Flatten deep-value teardown: `Value`'s `Drop` impl shells out
+      container contents to the iterative `teardown_owned_values`
+      worklist (unique `Rc`s unwrapped shallowly, shared refs
+      decremented, cycles leak bounded by the allocation budget), so
+      *every* drop — scope pops, binding replacement, temporaries,
+      interpreter shutdown — is flat. Pinned by unit tests (deep Rc
+      chain, cyclic value) and CLI tests (100k-deep enum held in a
+      binding; deep temporaries discarded via statement/scrutinee/
+      container replacement).
       Caller-built AST drop remains caller-owned (documented in
       `ast::depth_excess_span`).
 - [ ] Split catch-all `E0606` into granular runtime codes (loop
