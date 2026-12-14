@@ -74,8 +74,9 @@ and protecting secrets the operator deliberately placed inside
    The native backend (`--engine native`) compiles the *checked*
    program to a Rust binary via the host `rustc` and executes it
    as a subprocess. Only the documented subset compiles
-   (Int/Bool/Nil/Str/Float/scalar lists, maps, and records, loops, calls, print/str/len/type_of/float/int/push/pop/range/get/has/set/keys/split/join/assert,
-   interpolation, contracts);
+   (Int/Bool/Nil/Str/Float/scalar lists, maps, records, scalar-payload enums, scalar Result/Option values, loops, calls, print/str/len/type_of/float/int/push/pop/range/get/has/set/keys/split/join/assert,
+   interpolation, contracts, `?` propagation); contract `?` escapes
+   that would change type mid-propagation fail closed with E0705;
    anything else fails closed with E0705 before any code is
    generated. Generated code bakes in the same budgets and gates
    (checked arithmetic, step ticks, call-depth cap, io gate);

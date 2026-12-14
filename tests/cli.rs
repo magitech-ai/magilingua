@@ -2256,8 +2256,16 @@ fn native_engine_ineligible_programs_fail_closed() {
             "fn main() {\n let xs = [[\"a\": 1]]\n print(str(xs))\n}\n",
         ),
         (
-            "try-result",
-            "fn may() -> Result<Int, Str> { Ok(1) }\nfn wrap() -> Result<Int, Str> { Ok(may()?) }\nfn main() { print(\"x\") }\n",
+            "enum-list-payload",
+            "enum E { L(List<Int>) }\nfn main() { print(str(E.L([1]))) }\n",
+        ),
+        (
+            "result-list-payload",
+            "fn f() -> Result<List<Int>, Str> { Ok([1]) }\nfn main() { print(str(f())) }\n",
+        ),
+        (
+            "option-result-nested",
+            "fn main() { print(str(Some(Ok(1)))) }\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
@@ -3154,6 +3162,795 @@ fn native_engine_record_charge_boundary() {
                 stdout(&output)
             );
         }
+    }
+}
+
+#[test]
+fn native_engine_enum_basics() {
+    let dir = TempDir::new("native-enum-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum Shape { Circle(Int), Rect(Int, Int), Dot }\n",
+            "enum E { A(Int), B(Int), C }\n",
+            "fn area(e: Shape) -> Int {\n",
+            " match e {\n",
+            "  Shape.Circle(r) if r > 1 => r * 3,\n",
+            "  Shape.Circle(r) => r,\n",
+            "  Shape.Rect(w, h) => w * h,\n",
+            "  Shape.Dot => 0,\n",
+            " }\n",
+            "}\n",
+            "fn code(e: E) -> Int {\n",
+            " match e {\n",
+            "  E.A(v) if v > 5 => 100,\n",
+            "  E.A(v) => v,\n",
+            "  E.B(_) => 2,\n",
+            "  E.C => 3,\n",
+            " }\n",
+            "}\n",
+            "fn main() {\n",
+            " print(str(Shape.Circle(3)))\n",
+            " print(str(Shape.Rect(2, 4)))\n",
+            " print(str(Shape.Dot))\n",
+            " print(type_of(Shape.Dot))\n",
+            " print(str(area(Shape.Circle(3))))\n",
+            " print(str(area(Shape.Rect(2, 4))))\n",
+            " print(str(code(E.A(9))))\n",
+            " print(str(code(E.C)))\n",
+            " print(str(Shape.Circle(3) == Shape.Circle(3)))\n",
+            " print(str(Shape.Circle(3) != Shape.Dot))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "Shape.Circle(3)\nShape.Rect(2, 4)\nShape.Dot\nShape\n9\n8\n100\n3\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn native_engine_enum_payload_display() {
+    // Str payloads render quoted, Floats via the format_float
+    // port, lowercase variant names as-is.
+    let dir = TempDir::new("native-enum-payload");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum E { S(Str), F(Float), circle(Int) }\n",
+            "fn main() {\n",
+            " print(str(E.S(\"hi\")))\n",
+            " print(str(E.F(1.5)))\n",
+            " print(str(E.F(0.0 / 0.0)))\n",
+            " print(str(E.circle(1)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "E.S(\"hi\")\nE.F(1.5)\nE.F(0.0)\nE.circle(1)\n"
+    );
+}
+
+#[test]
+fn native_engine_enum_nan_self_eq() {
+    // Tree values_equal ptr_eq shortcut on the shared payload
+    // Rc: an enum holding NaN equals itself, a distinct but
+    // equal-shaped one does not.
+    let dir = TempDir::new("native-enum-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum E { V(Float) }\n",
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let e = E.V(nan)\n",
+            " print(str(e == e))\n",
+            " print(str(E.V(nan) == E.V(nan)))\n",
+            " assert_eq(e, e)\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "true\nfalse\nok\n");
+}
+
+#[test]
+fn native_engine_enum_charge_boundary() {
+    // Ctor charge 16+5+6+8=35, str() result 31, print 31+16:
+    // 113 total, identical on both engines.
+    let dir = TempDir::new("native-enum-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum Shape { Circle(Int) }\nfn main() { print(str(Shape.Circle(3))) }\n",
+    );
+    for (budget, ok) in [("112", false), ("113", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+            assert!(
+                stdout(&output).contains("113 bytes charged"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_result_option_basics() {
+    let dir = TempDir::new("native-result-basics");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn f(r: Result<Int, Str>) -> Str {\n",
+            " match r {\n",
+            "  Result.Ok(v) => f\"ok {v}\",\n",
+            "  Result.Err(e) => f\"err {e}\",\n",
+            " }\n",
+            "}\n",
+            "fn main() {\n",
+            " print(str(Ok(42)))\n",
+            " print(str(Err(\"bad\")))\n",
+            " print(type_of(Ok(1)))\n",
+            " print(f(Ok(3)))\n",
+            " print(f(Err(\"x\")))\n",
+            " print(str(Ok(3) != Err(\"x\")))\n",
+            " print(str(Some(1) == None))\n",
+            " let o: Option<Str> = Option.Some(\"hi\")\n",
+            " print(str(o))\n",
+            " print(str(Option.None))\n",
+            " assert_eq(Ok(3), Ok(3))\n",
+            " print(\"done\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "Result.Ok(42)\nResult.Err(\"bad\")\nResult\nok 3\nerr x\ntrue\nfalse\nOption.Some(\"hi\")\nOption.None\ndone\n"
+    );
+}
+
+#[test]
+fn native_engine_result_nan_self_eq() {
+    // Result equality is elementwise with no sharing shortcut
+    // in the tree walker: a NaN payload does not equal itself.
+    let dir = TempDir::new("native-result-nan");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let nan = 0.0 / 0.0\n",
+            " let r = Ok(nan)\n",
+            " print(str(r == r))\n",
+            " print(str(Ok(nan) == Ok(nan)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "false\nfalse\n");
+}
+
+#[test]
+fn native_engine_try_propagation() {
+    // Body `?`: the escaping function returns the Err/None
+    // value, its caller resumes; the rest of the escaping
+    // function body is abandoned.
+    let dir = TempDir::new("native-try");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn run_it(x: Int) -> Result<Int, Str> {\n",
+            " print(\"start\")\n",
+            " let v = may(x)?\n",
+            " print(\"after\")\n",
+            " Ok(v * 2)\n",
+            "}\n",
+            "fn f(x: Int) -> Result<Int, Str> {\n",
+            " if x > 5 {\n",
+            "  Ok(may(x)?)\n",
+            " } else {\n",
+            "  Err(\"no\")\n",
+            " }\n",
+            "}\n",
+            "fn main() {\n",
+            " match run_it(21) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match run_it(-1) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match f(21) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " print(\"end\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "start\nafter\n42\nstart\nerr neg\n21\nend\n"
+    );
+}
+
+#[test]
+fn native_engine_try_in_loop_and_arg() {
+    let dir = TempDir::new("native-try-loop");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn step(n: Int) -> Result<Int, Str> { if n == 3 { Err(\"stop\") } else { Ok(n * 10) } }\n",
+            "fn dbl(x: Int) -> Result<Int, Str> { Ok(x * 2) }\n",
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn run_all() -> Result<Int, Str> {\n",
+            " let mut total = 0\n",
+            " for i in range(0, 6) {\n",
+            "  total = total + step(i)?\n",
+            " }\n",
+            " Ok(total)\n",
+            "}\n",
+            "fn chained() -> Result<Int, Str> { dbl(may(21)?) }\n",
+            "fn main() {\n",
+            " match run_all() {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"stopped {e}\"),\n",
+            " }\n",
+            " match chained() {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "stopped stop\n42\n");
+}
+
+#[test]
+fn native_engine_try_option() {
+    let dir = TempDir::new("native-try-option");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn find(xs: List<Int>) -> Option<Int> {\n",
+            " for x in xs {\n",
+            "  if x == 2 { return Some(x) }\n",
+            " }\n",
+            " None\n",
+            "}\n",
+            "fn run_it() -> Option<Int> {\n",
+            " print(str(find([1, 2, 3])?))\n",
+            " Some(0)\n",
+            "}\n",
+            "fn main() {\n",
+            " match run_it() {\n",
+            "  Option.Some(v) => print(str(v)),\n",
+            "  Option.None => print(\"none\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "2\n0\n");
+}
+
+#[test]
+fn native_engine_try_in_contracts() {
+    // `?` in requires/ensures: the escape propagates past the
+    // contract's function (its body/ensures do not run) and is
+    // consumed as the caller's return value — for main that
+    // abandons the rest of main and the host discards it.
+    let dir = TempDir::new("native-try-contracts");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+            "fn guarded(x: Int) -> Result<Int, Str>\n",
+            "    requires may(x)? == 1\n",
+            "{ Ok(x * 10) }\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " match guarded(1) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match guarded(2) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "before\n10\n");
+}
+
+#[test]
+fn native_engine_try_in_ensures() {
+    let dir = TempDir::new("native-try-ensures");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn probe(x: Int) -> Result<Int, Str> { if x >= 0 { Ok(x) } else { Err(\"from-probe\") } }\n",
+            "fn outer(x: Int) -> Result<Int, Str>\n",
+            "    ensures probe(x)? >= 0\n",
+            "{ Ok(x) }\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " match outer(5) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match outer(-5) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "before\n5\n");
+}
+
+#[test]
+fn native_engine_contract_escape_matched_ensures_trap() {
+    // Matched consumption: the escape becomes the intermediate
+    // caller's result, its `ensures` run on it and trap E0502.
+    let dir = TempDir::new("native-try-matched");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+            "fn guarded() -> Result<Int, Str>\n",
+            "    requires may(2)? == 1\n",
+            "{ Ok(1) }\n",
+            "fn g() -> Result<Int, Str>\n",
+            "    ensures result == Ok(999)\n",
+            "{\n",
+            " print(\"g-before\")\n",
+            " let r = guarded()\n",
+            " Ok(7)\n",
+            "}\n",
+            "fn main() { print(str(g())) }\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(!output.status.success(), "got: {}", stdout(&output));
+    assert!(
+        stdout(&output).contains("g-before"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("E0502"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_contract_escape_mismatch_fail_closed() {
+    // The tree walker type-puns a contract escape into a
+    // mismatched intermediate caller; native frames are typed,
+    // so the shape fails closed E0705 instead of miscompiling.
+    let dir = TempDir::new("native-try-mismatch");
+    for (tag, src) in [
+        (
+            "intermediate",
+            concat!(
+                "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+                "fn guarded() -> Result<Int, Str>\n",
+                "    requires may(2)? == 1\n",
+                "{ Ok(1) }\n",
+                "fn g() -> Int {\n",
+                " let r = guarded()\n",
+                " 7\n",
+                "}\n",
+                "fn main() { print(str(g())) }\n",
+            ),
+        ),
+        (
+            "main-ensures",
+            concat!(
+                "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+                "fn guarded() -> Result<Int, Str>\n",
+                "    requires may(2)? == 1\n",
+                "{ Ok(1) }\n",
+                "fn main()\n",
+                "    ensures 1 == 1\n",
+                "{\n",
+                " let r = guarded()\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0705"),
+            "{tag} expected E0705: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains("contract `?` escape"),
+            "{tag}: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn native_engine_try_ok_payload_conversion() {
+    // The checker (E0314) only requires Err-side compatibility:
+    // `?` may unwrap `Result<Int, E>` inside a function
+    // returning `Result<Str, E>`, and a `Result<Int, Never>`
+    // variable inside a `Result<Int, E>` function. Escape
+    // values are rebuilt at the return type.
+    let dir = TempDir::new("native-try-convert");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn to_str(x: Int) -> Result<Str, Str> { Ok(str(may(x)?)) }\n",
+            "fn keep(x: Int) -> Result<Int, Str> {\n",
+            " let r = Ok(x)\n",
+            " Ok(r?)\n",
+            "}\n",
+            "fn main() {\n",
+            " match to_str(-1) {\n",
+            "  Result.Ok(v) => print(v),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match to_str(3) {\n",
+            "  Result.Ok(v) => print(v),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            " match keep(4) {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "err neg\n3\n4\n");
+}
+
+#[test]
+fn native_engine_enum_keyword_variants() {
+    // Magilingua identifiers that are Rust keywords (`Self`,
+    // `crate`, `move`) must not leak into generated Rust as
+    // keywords: generated variants are prefix-mangled.
+    let dir = TempDir::new("native-enum-keywords");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum E { Self(Int), Crate(Int), move(Int) }\n",
+            "fn main() {\n",
+            " print(str(E.Self(1)))\n",
+            " print(str(E.Crate(2)))\n",
+            " print(str(E.move(3)))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "E.Self(1)\nE.Crate(2)\nE.move(3)\n");
+}
+
+#[test]
+fn native_engine_empty_enum() {
+    // A zero-variant enum generates an unreachable display arm
+    // instead of a non-exhaustive match rustc failure.
+    let dir = TempDir::new("native-enum-empty");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum E { }\nfn main() { print(\"hi\") }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "hi\n");
+}
+
+#[test]
+fn native_engine_try_option_in_contract() {
+    // Option contract escape: consumed as main's return value
+    // (discarded by the host), abandoning the rest of main.
+    let dir = TempDir::new("native-try-option-contract");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn find(xs: List<Int>) -> Option<Int> {\n",
+            " for x in xs {\n",
+            "  if x == 2 { return Some(x) }\n",
+            " }\n",
+            " None\n",
+            "}\n",
+            "fn g() -> Option<Int>\n",
+            "    requires find([1])? == 2\n",
+            "{ Some(9) }\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " match g() {\n",
+            "  Option.Some(v) => print(str(v)),\n",
+            "  Option.None => print(\"none\"),\n",
+            " }\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "before\n");
+}
+
+#[test]
+fn native_engine_try_in_while_cond() {
+    let dir = TempDir::new("native-try-while");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn step(n: Int) -> Result<Int, Str> { if n >= 3 { Err(\"stop\") } else { Ok(n) } }\n",
+            "fn run_all() -> Result<Int, Str> {\n",
+            " let mut n = 0\n",
+            " while step(n)? < 3 {\n",
+            "  n = n + 1\n",
+            " }\n",
+            " Ok(n)\n",
+            "}\n",
+            "fn main() {\n",
+            " match run_all() {\n",
+            "  Result.Ok(v) => print(str(v)),\n",
+            "  Result.Err(e) => print(f\"err {e}\"),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "err stop\n");
+}
+
+#[test]
+fn native_engine_body_try_ensures_run() {
+    // A body `?` escape becomes the function's result and its
+    // `ensures` run on it (here: trap E0502).
+    let dir = TempDir::new("native-try-ensures-body");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x > 0 { Ok(x) } else { Err(\"neg\") } }\n",
+            "fn run_it(x: Int) -> Result<Int, Str>\n",
+            "    ensures result == Ok(999)\n",
+            "{\n",
+            " let v = may(x)?\n",
+            " Ok(v)\n",
+            "}\n",
+            "fn main() {\n",
+            " print(\"before\")\n",
+            " let r = run_it(-1)\n",
+            " print(\"after\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(!output.status.success(), "got: {}", stdout(&output));
+    assert!(
+        stdout(&output).contains("before"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("E0502"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_test_body_contract_escape() {
+    // A contract escape reaching a test body is a pass (the
+    // rest of the test body is abandoned), like tree Return.
+    let dir = TempDir::new("native-test-escape");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn may(x: Int) -> Result<Int, Str> { if x == 1 { Ok(x) } else { Err(\"bad\") } }\n",
+            "fn guarded() -> Result<Int, Str>\n",
+            "    requires may(2)? == 1\n",
+            "{ Ok(1) }\n",
+            "test \"escapes\" {\n",
+            " let r = guarded()\n",
+            " assert_eq(1, 2)\n",
+            "}\n",
+            "fn main() { print(\"main\") }\n",
+        ),
+    );
+    let output = run(
+        &["test", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout(&output).contains("escapes"),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_try_never_unwrap() {
+    // `?` on a `Never`-Ok operand (`Err(_)` ctor/variable):
+    // the unwrapped `!` value is coerced to the return Ok type
+    // so it is concrete in un-guided contexts (contract Eq,
+    // while conditions, bindings).
+    let dir = TempDir::new("native-try-never");
+    for (tag, src, expected) in [
+        (
+            "contract-eq",
+            concat!(
+                "fn f() -> Result<Int, Str>\n",
+                "    requires Err(\"e\")? == 1\n",
+                "{ Ok(2) }\n",
+                "fn main() {\n",
+                " match f() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "",
+        ),
+        (
+            "while-var",
+            concat!(
+                "fn g() -> Result<Int, Str> {\n",
+                " let r = Err(\"e\")\n",
+                " while r? == 1 { print(\"loop\") }\n",
+                " Ok(2)\n",
+                "}\n",
+                "fn main() {\n",
+                " match g() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "err e\n",
+        ),
+        (
+            "let-bind",
+            concat!(
+                "fn f() -> Result<Int, Str> {\n",
+                " let v = Err(\"e\")?\n",
+                " Ok(v)\n",
+                "}\n",
+                "fn main() {\n",
+                " match f() {\n",
+                "  Result.Ok(v) => print(str(v)),\n",
+                "  Result.Err(e) => print(f\"err {e}\"),\n",
+                " }\n",
+                "}\n",
+            ),
+            "err e\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", "native"],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{tag}: {}", stdout(&output));
+        assert_eq!(stdout(&output), expected, "{tag}");
     }
 }
 

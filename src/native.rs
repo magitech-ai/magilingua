@@ -6,14 +6,23 @@
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), scalar-element lists,
-//! scalar maps, and scalar-field records
-//! (`Rc<RefCell<...>>`/generated structs mirroring aliasing;
-//! snapshot `for`), `Option` of scalars (from `pop`/`get`),
-//! user function calls, while/for-range loops, if/match on
-//! scalars, `print`/`str`/`len`/`type_of`/`float`/`int`/`push`/
-//! `pop`/`range`/`get`/`has`/`set`/`keys`/`split`/`join`/
-//! `assert`/`assert_eq` builtins, string interpolation, and
-//! contracts.
+//! scalar maps, scalar-field records, scalar-payload enums
+//! (generated enums behind `Rc`, mirroring the tree walker's
+//! payload sharing), and scalar/`Never`-sided `Result`/`Option`
+//! values (`Rc<RefCell<...>>`/generated structs mirroring
+//! aliasing; snapshot `for`), user function calls,
+//! while/for-range loops, if/match on scalars, `print`/`str`/
+//! `len`/`type_of`/`float`/`int`/`push`/`pop`/`range`/`get`/
+//! `has`/`set`/`keys`/`split`/`join`/`assert`/`assert_eq`
+//! builtins, string interpolation, contracts, and `?`
+//! propagation following the checker's Err-side compatibility
+//! (escape values are rebuilt at the enclosing function's
+//! return type, so Ok payloads may convert; body escapes are
+//! consumed at the function's boundary with `ensures` still
+//! running; contract escapes bypass their function's boundary
+//! structurally and are consumed at the first matching caller
+//! boundary — a statically detected type-changing consumption
+//! fails closed E0705).
 //! Float
 //! rendering is a byte-exact port of the runtime's
 //! `format_float`; NaN ordering traps E0611 like the tree
@@ -64,6 +73,12 @@ enum STy {
     /// field shape (tree records are structural); the generated
     /// struct name derives from the shape (see record_name).
     Record(Vec<(String, STy)>),
+    /// Enum value by declaration name (variants/payloads live
+    /// in the Gen registry; payloads are scalars).
+    Enum(String),
+    /// `Result<Ok, Err>` with scalar payloads (Never allowed
+    /// on either side from unannotated ctor expressions).
+    Result(Box<STy>, Box<STy>),
 }
 
 impl STy {
@@ -84,9 +99,11 @@ impl STy {
                 v.rust()
             ),
             STy::Record(fields) => format!("std::rc::Rc<{}>", record_name(fields)),
+            STy::Enum(name) => format!("std::rc::Rc<MgEnum_{name}>"),
+            STy::Result(ok, err) => format!("Result<{}, {}>", ok.rust(), err.rust()),
         }
     }
-    fn default_expr(&self) -> String {
+    fn default_expr(&self, enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>) -> String {
         match self {
             STy::Int => "0".to_string(),
             STy::Float => "0.0".to_string(),
@@ -105,13 +122,45 @@ impl STy {
             STy::Record(fields) => {
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|(name, ty)| format!("f_{name}: {}", ty.default_expr()))
+                    .map(|(name, ty)| format!("f_{name}: {}", ty.default_expr(enums)))
                     .collect();
                 format!(
                     "std::rc::Rc::new({} {{ {} }})",
                     record_name(fields),
                     parts.join(", ")
                 )
+            }
+            // Globals are overwritten by their initializers in
+            // `mg_program` before any user code runs; these
+            // defaults only need to typecheck (Rust evaluates
+            // the State literal). First variant / Ok side.
+            STy::Enum(name) => match enums.get(name).and_then(|vs| vs.first()) {
+                Some((variant, payload)) => {
+                    if payload.is_empty() {
+                        format!(
+                            "std::rc::Rc::new(MgEnum_{name}::{})",
+                            enum_variant_rust(variant)
+                        )
+                    } else {
+                        let defs: Vec<String> =
+                            payload.iter().map(|t| t.default_expr(enums)).collect();
+                        format!(
+                            "std::rc::Rc::new(MgEnum_{name}::{}({}))",
+                            enum_variant_rust(variant),
+                            defs.join(", ")
+                        )
+                    }
+                }
+                None => "unreachable!()".to_string(),
+            },
+            STy::Result(ok, err) => {
+                if **ok != STy::Never {
+                    format!("Ok({})", ok.default_expr(enums))
+                } else if **err != STy::Never {
+                    format!("Err({})", err.default_expr(enums))
+                } else {
+                    "unreachable!()".to_string()
+                }
             }
         }
     }
@@ -129,6 +178,8 @@ impl STy {
             STy::List(_) => "List",
             STy::Map(_, _) => "Map",
             STy::Record(_) => "Record",
+            STy::Enum(_) => "Enum",
+            STy::Result(_, _) => "Result",
         }
     }
 }
@@ -139,7 +190,13 @@ impl STy {
 fn needs_clone_read(ty: &STy) -> bool {
     matches!(
         ty,
-        STy::Str | STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_)
+        STy::Str
+            | STy::List(_)
+            | STy::Option(_)
+            | STy::Map(_, _)
+            | STy::Record(_)
+            | STy::Enum(_)
+            | STy::Result(_, _)
     )
 }
 
@@ -160,6 +217,14 @@ fn record_name(fields: &[(String, STy)]) -> String {
         mix(b";");
     }
     format!("MgRec{:x}", hash)
+}
+
+/// Generated Rust name for an enum variant. Magilingua
+/// identifiers may collide with Rust keywords (`Self`, `crate`,
+/// …), so generated variants carry a `V_` prefix; display text
+/// always uses the original Magilingua name.
+fn enum_variant_rust(name: &str) -> String {
+    format!("V_{name}")
 }
 
 fn subset_ty(ty: &Type) -> Option<STy> {
@@ -185,6 +250,22 @@ fn subset_ty(ty: &Type) -> Option<STy> {
                 (Some(kk), Some(vv)) if key_ok(&kk) && val_ok(&vv) => {
                     Some(STy::Map(Box::new(kk), Box::new(vv)))
                 }
+                _ => None,
+            }
+        }
+        Type::Enum(name) => Some(STy::Enum(name.clone())),
+        Type::Result(ok, err) => {
+            // Payloads inferred from a lone ctor (`Ok(7)` in a
+            // global) carry `Never` on the uninferred side.
+            let scalar_or_never = |t: &Type| match t {
+                Type::Never => Some(STy::Never),
+                _ => match subset_ty(t) {
+                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => Some(s),
+                    _ => None,
+                },
+            };
+            match (scalar_or_never(ok), scalar_or_never(err)) {
+                (Some(ok), Some(err)) => Some(STy::Result(Box::new(ok), Box::new(err))),
                 _ => None,
             }
         }
@@ -226,6 +307,17 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 }
                 _ => None,
             },
+            "Result" if args.len() == 2 => {
+                let ok = typeexpr_to_sty(&args[0], checked);
+                let err = typeexpr_to_sty(&args[1], checked);
+                match (ok, err) {
+                    (
+                        Some(o @ (STy::Int | STy::Float | STy::Bool | STy::Str | STy::Never)),
+                        Some(e @ (STy::Int | STy::Float | STy::Bool | STy::Str | STy::Never)),
+                    ) => Some(STy::Result(Box::new(o), Box::new(e))),
+                    _ => None,
+                }
+            }
             "Map" if args.len() == 2 => {
                 let kk = typeexpr_to_sty(&args[0], checked);
                 let vv = typeexpr_to_sty(&args[1], checked);
@@ -243,6 +335,9 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 }
                 _ => None,
             },
+            _ if args.is_empty() && checked.enums.contains_key(name) => {
+                Some(STy::Enum(name.clone()))
+            }
             _ => checked.aliases.get(name).and_then(subset_ty),
         },
         TypeExpr::Record { fields, .. } => {
@@ -278,7 +373,39 @@ fn str_helper(ty: &STy) -> Option<String> {
             _ => None,
         },
         STy::Record(fields) => Some(format!("mgh_str_record_{}", record_name(fields))),
+        STy::Enum(name) => Some(format!("mgh_str_enum_{name}")),
+        STy::Result(ok, err) => {
+            let rtag = |t: &STy| match t {
+                STy::Int => Some("int"),
+                STy::Bool => Some("bool"),
+                STy::Str => Some("str"),
+                STy::Float => Some("float"),
+                STy::Never => Some("never"),
+                _ => None,
+            };
+            match (rtag(ok), rtag(err)) {
+                (Some(ot), Some(et)) => Some(format!("mgh_str_result_{ot}{et}")),
+                _ => None,
+            }
+        }
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Ctor {
+    Some,
+    Ok,
+    Err,
+}
+
+impl Ctor {
+    fn name(self) -> &'static str {
+        match self {
+            Ctor::Some => "Some",
+            Ctor::Ok => "Ok",
+            Ctor::Err => "Err",
+        }
     }
 }
 
@@ -582,6 +709,7 @@ struct Gen<'a> {
     globals_ty: BTreeMap<String, STy>,
     globals_order: Vec<String>,
     shapes: std::cell::RefCell<BTreeMap<String, Vec<(String, STy)>>>,
+    enums: BTreeMap<String, Vec<(String, Vec<STy>)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -654,11 +782,40 @@ fn compile_to_rust(
             ));
         }
     }
+    // Enum registry: payloads must be scalar subset types.
+    let mut enums: BTreeMap<String, Vec<(String, Vec<STy>)>> = BTreeMap::new();
+    for info in checked.enums.values() {
+        let mut variants: Vec<(String, Vec<STy>)> = Vec::new();
+        for (vname, payload_tys, vspan) in &info.variants {
+            let mut payload: Vec<STy> = Vec::new();
+            for pty in payload_tys {
+                match subset_ty(pty) {
+                    Some(s @ (STy::Int | STy::Float | STy::Bool | STy::Str)) => {
+                        payload.push(s);
+                    }
+                    _ => {
+                        return Err(e0705(
+                            format!(
+                                "native backend does not support payload type {} in variant `{}.{}`",
+                                pty.render(),
+                                info.name,
+                                vname
+                            ),
+                            *vspan,
+                        ));
+                    }
+                }
+            }
+            variants.push((vname.clone(), payload));
+        }
+        enums.insert(info.name.clone(), variants);
+    }
     let codegen = Gen {
         checked,
         globals_ty,
         globals_order,
         shapes: std::cell::RefCell::new(BTreeMap::new()),
+        enums,
     };
     // Pre-register record shapes from signatures/globals/aliases
     // so struct definitions exist for every shape codegen meets.
@@ -679,11 +836,22 @@ fn compile_to_rust(
 
 const PRELUDE_HEAD: &str = r#"#![allow(warnings)]
 use std::io::{BufWriter, Write as _};
-struct MgTrap { code: &'static str, message: String, start: usize, end: usize, help: Option<String> }
+struct MgTrap { code: &'static str, message: String, start: usize, end: usize, help: Option<String>, esc: Option<Box<dyn std::any::Any>> }
 impl MgTrap {
     fn coded(code: &'static str, message: impl Into<String>, start: usize, end: usize, help: Option<String>) -> MgTrap {
-        MgTrap { code, message: message.into(), start, end, help }
+        MgTrap { code, message: message.into(), start, end, help, esc: None }
     }
+}
+// `?`-propagation channel: carries the escaped Result/Option
+// value across call boundaries (downcast at the caller's
+// closure boundary, where ensures run on it — mirroring the
+// tree walker's Control::Return unwrapping). Contract `?`
+// escapes bypass their function's boundary structurally
+// (straight-line `return Err(..)` in generated contracts)
+// and are consumed at the first matching caller boundary,
+// statically checked in the host compiler.
+fn mgh_escape_box<T: 'static>(v: T) -> MgTrap {
+    MgTrap { code: "", message: String::new(), start: 0, end: 0, help: None, esc: Some(Box::new(v)) }
 }
 type R<T> = Result<T, MgTrap>;
 struct State {
@@ -980,7 +1148,350 @@ impl<'a> Gen<'a> {
         out
     }
 
+    fn enums_text(&self) -> String {
+        fn render_expr(ty: &STy, place: &str) -> String {
+            match ty {
+                STy::Str => {
+                    let mut s = String::from("format!(");
+                    s.push('"');
+                    s.push('\\');
+                    s.push('"');
+                    s.push_str("{}");
+                    s.push('\\');
+                    s.push('"');
+                    s.push('"');
+                    s.push_str(", ");
+                    s.push_str(place);
+                    s.push(')');
+                    s
+                }
+                STy::Float => format!("mgh_str_float(*{place})"),
+                _ => place.to_string(),
+            }
+        }
+        let mut out = String::new();
+        for (ename, variants) in &self.enums {
+            let vdecls: Vec<String> = variants
+                .iter()
+                .map(|(vname, payload)| {
+                    let rv = enum_variant_rust(vname);
+                    if payload.is_empty() {
+                        rv
+                    } else {
+                        let tys: Vec<String> = payload.iter().map(|t| t.rust()).collect();
+                        format!("{rv}({})", tys.join(", "))
+                    }
+                })
+                .collect();
+            out.push_str(&format!(
+                "#[derive(Clone, PartialEq)]\nenum MgEnum_{ename} {{ {} }}\n",
+                vdecls.join(", ")
+            ));
+            out.push_str(&format!(
+                "fn mgh_str_enum_{ename}(v: &std::rc::Rc<MgEnum_{ename}>) -> String {{\n    match &**v {{\n"
+            ));
+            for (vname, payload) in variants {
+                let rv = enum_variant_rust(vname);
+                if payload.is_empty() {
+                    out.push_str(&format!(
+                        "        MgEnum_{ename}::{rv} => \"{ename}.{vname}\".to_string(),\n"
+                    ));
+                } else {
+                    let binds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();
+                    let renders: Vec<String> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ty)| render_expr(ty, &format!("p{i}")))
+                        .collect();
+                    let ph: Vec<String> = payload.iter().map(|_| "{}".to_string()).collect();
+                    out.push_str(&format!(
+                        "        MgEnum_{ename}::{rv}({}) => format!(\"{ename}.{vname}({})\", {}),\n",
+                        binds.join(", "),
+                        ph.join(", "),
+                        renders.join(", ")
+                    ));
+                }
+            }
+            if variants.is_empty() {
+                out.push_str("        _ => unreachable!(),\n");
+            }
+            out.push_str("    }\n}\n");
+        }
+        // Result display helpers: 5x5 payload-type combos
+        // (Never sides are unreachable arms).
+        let tags: [(&str, STy); 5] = [
+            ("int", STy::Int),
+            ("bool", STy::Bool),
+            ("str", STy::Str),
+            ("float", STy::Float),
+            ("never", STy::Never),
+        ];
+        for (ot, oty) in &tags {
+            for (et, ety) in &tags {
+                out.push_str(&format!(
+                    "fn mgh_str_result_{ot}{et}(v: &Result<{}, {}>) -> String {{\n",
+                    oty.rust(),
+                    ety.rust()
+                ));
+                let ok_arm = if matches!(oty, STy::Never) {
+                    "Ok(_) => unreachable!()".to_string()
+                } else {
+                    format!(
+                        "Ok(x) => format!(\"Result.Ok({{}})\", {})",
+                        render_expr(oty, "x")
+                    )
+                };
+                let err_arm = if matches!(ety, STy::Never) {
+                    "Err(_) => unreachable!()".to_string()
+                } else {
+                    format!(
+                        "Err(e) => format!(\"Result.Err({{}})\", {})",
+                        render_expr(ety, "e")
+                    )
+                };
+                out.push_str(&format!("    match v {{ {ok_arm}, {err_arm} }}\n"));
+                out.push_str("}\n");
+            }
+        }
+        out
+    }
+
+    /// Fail closed (E0705) where a contract-`?` escape would be
+    /// consumed by a caller whose return type differs from the
+    /// escape value's type. The tree walker is dynamically
+    /// typed: such an escape becomes the caller's return value
+    /// (type-punning), its `ensures` run on it, and its caller
+    /// resumes. The native backend's typed frames cannot
+    /// represent that value, so the shape is rejected instead of
+    /// miscompiled. Matched consumption (caller return type ==
+    /// escape type) is exact: the escape unwinds to the caller
+    /// boundary, `ensures` run there, and the caller returns the
+    /// value normally. Entry `main` may consume any escape when
+    /// it has no `ensures` (the host discards main's value);
+    /// test bodies discard likewise.
+    fn check_direct_escapes(&self, program: &Program, entry: &Entry) -> Result<(), Trap> {
+        fn collect_expr(e: &Expr, calls: &mut Vec<(String, Span)>, has_try: &mut bool) {
+            match &e.kind {
+                ExprKind::Call(callee, args) => {
+                    if let ExprKind::Path(path) = &callee.kind
+                        && path.len() == 1
+                    {
+                        calls.push((path[0].clone(), e.span));
+                    }
+                    collect_expr(callee, calls, has_try);
+                    for arg in args {
+                        collect_expr(&arg.value, calls, has_try);
+                    }
+                }
+                ExprKind::Try(inner) => {
+                    *has_try = true;
+                    collect_expr(inner, calls, has_try);
+                }
+                ExprKind::Interp(parts) => {
+                    for part in parts {
+                        if let StrPart::Expr(inner) = part {
+                            collect_expr(inner, calls, has_try);
+                        }
+                    }
+                }
+                ExprKind::List(items) => {
+                    for item in items {
+                        collect_expr(item, calls, has_try);
+                    }
+                }
+                ExprKind::MapLit(entries) => {
+                    for (k, v) in entries {
+                        collect_expr(k, calls, has_try);
+                        collect_expr(v, calls, has_try);
+                    }
+                }
+                ExprKind::Field(base, ..) => collect_expr(base, calls, has_try),
+                ExprKind::Index(base, idx) => {
+                    collect_expr(base, calls, has_try);
+                    collect_expr(idx, calls, has_try);
+                }
+                ExprKind::Unary(_, operand) => collect_expr(operand, calls, has_try),
+                ExprKind::Binary(_, l, r) => {
+                    collect_expr(l, calls, has_try);
+                    collect_expr(r, calls, has_try);
+                }
+                ExprKind::If(cond, then_b, else_b) => {
+                    collect_expr(cond, calls, has_try);
+                    collect_block(then_b, calls, has_try);
+                    if let Some(b) = else_b {
+                        collect_block(b, calls, has_try);
+                    }
+                }
+                ExprKind::Match(scrut, arms) => {
+                    collect_expr(scrut, calls, has_try);
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            collect_expr(g, calls, has_try);
+                        }
+                        collect_expr(&arm.body, calls, has_try);
+                    }
+                }
+                ExprKind::Block(b) => collect_block(b, calls, has_try),
+                ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Str(_)
+                | ExprKind::Nil
+                | ExprKind::Path(_) => {}
+            }
+        }
+        fn collect_block(b: &Block, calls: &mut Vec<(String, Span)>, has_try: &mut bool) {
+            for stmt in &b.stmts {
+                match stmt {
+                    Stmt::Let { value, .. } => collect_expr(value, calls, has_try),
+                    Stmt::Assign { target, value, .. } => {
+                        collect_expr(target, calls, has_try);
+                        collect_expr(value, calls, has_try);
+                    }
+                    Stmt::Expr(e) => collect_expr(e, calls, has_try),
+                    Stmt::Return { value, .. } => {
+                        if let Some(v) = value {
+                            collect_expr(v, calls, has_try);
+                        }
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        collect_expr(cond, calls, has_try);
+                        collect_block(body, calls, has_try);
+                    }
+                    Stmt::For { iter, body, .. } => {
+                        collect_expr(iter, calls, has_try);
+                        collect_block(body, calls, has_try);
+                    }
+                    Stmt::Break(_) | Stmt::Continue(_) => {}
+                }
+            }
+            if let Some(tail) = &b.tail {
+                collect_expr(tail, calls, has_try);
+            }
+        }
+        if matches!(entry, Entry::BootOnly { .. }) {
+            // Nothing executes; preserve the BootOnly diagnostic.
+            return Ok(());
+        }
+        struct FnInfo {
+            ret: Option<STy>,
+            contract_try: bool,
+            contract_calls: Vec<(String, Span)>,
+            body_calls: Vec<(String, Span)>,
+            has_ensures: bool,
+        }
+        let mut infos: BTreeMap<String, FnInfo> = BTreeMap::new();
+        for item in &program.items {
+            let Item::Fn(decl) = item else { continue };
+            let ret = self
+                .checked
+                .functions
+                .get(&decl.name)
+                .and_then(|sig| subset_ty(&sig.ret));
+            let mut contract_calls: Vec<(String, Span)> = Vec::new();
+            let mut contract_try = false;
+            for cond in decl.requires.iter().chain(decl.ensures.iter()) {
+                collect_expr(cond, &mut contract_calls, &mut contract_try);
+            }
+            let mut body_calls: Vec<(String, Span)> = Vec::new();
+            let mut body_try = false;
+            collect_block(&decl.body, &mut body_calls, &mut body_try);
+            infos.insert(
+                decl.name.clone(),
+                FnInfo {
+                    ret,
+                    contract_try,
+                    contract_calls,
+                    body_calls,
+                    has_ensures: !decl.ensures.is_empty(),
+                },
+            );
+        }
+        // Escape types that can exit each function at fn level
+        // (bypassing its boundary): its own contract-`?` type,
+        // plus those of contract-context callees, transitively.
+        let mut exits: BTreeMap<String, Vec<STy>> = BTreeMap::new();
+        for (name, info) in &infos {
+            if info.contract_try
+                && let Some(ret) = &info.ret
+            {
+                exits.entry(name.clone()).or_default().push(ret.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (name, info) in &infos {
+                let callees: Vec<String> =
+                    info.contract_calls.iter().map(|(c, _)| c.clone()).collect();
+                for callee in callees {
+                    let Some(src) = exits.get(&callee).cloned() else {
+                        continue;
+                    };
+                    let dst = exits.entry(name.clone()).or_default();
+                    for v in src {
+                        if !dst.contains(&v) {
+                            dst.push(v);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let is_entry_main = matches!(entry, Entry::Main);
+        for (name, info) in &infos {
+            // Entry main's own contracts: any direct escape out
+            // of them is a host-edge E0608 in the tree walker,
+            // unreachable natively — reject statically.
+            if is_entry_main && name == "main" {
+                for (callee, span) in &info.contract_calls {
+                    if exits.get(callee).is_some_and(|v| !v.is_empty()) {
+                        return Err(e0705(
+                            format!(
+                                "native backend does not support contract `?` escape from `{callee}` propagating through the contracts of `main`"
+                            ),
+                            *span,
+                        ));
+                    }
+                }
+            }
+            for (callee, span) in &info.body_calls {
+                let Some(vs) = exits.get(callee) else {
+                    continue;
+                };
+                for v in vs {
+                    if is_entry_main && name == "main" {
+                        // Consumed as main's return value and
+                        // discarded by the host — exact unless
+                        // main has `ensures` that must run on it.
+                        if info.has_ensures {
+                            return Err(e0705(
+                                format!(
+                                    "native backend does not support contract `?` escape from `{callee}` reaching `ensures` of `main`"
+                                ),
+                                *span,
+                            ));
+                        }
+                        continue;
+                    }
+                    if info.ret.as_ref() != Some(v) {
+                        return Err(e0705(
+                            format!(
+                                "native backend does not support contract `?` escape from `{callee}` reaching a caller returning a different type (`{name}`)"
+                            ),
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn generate(&self, program: &Program, policy: &Policy, entry: &Entry) -> Result<String, Trap> {
+        self.check_direct_escapes(program, entry)?;
         let mut out = String::new();
         out.push_str(PRELUDE_HEAD);
         for name in &self.globals_order {
@@ -1113,6 +1624,7 @@ impl<'a> Gen<'a> {
         }
         out.push_str("}\n");
         out.push_str(&self.structs_text());
+        out.push_str(&self.enums_text());
         // main(): state init, run, protocol report.
         out.push_str("fn main() {\n");
         out.push_str("    let mut st = State {\n");
@@ -1131,23 +1643,65 @@ impl<'a> Gen<'a> {
         out.push_str("        out: BufWriter::new(std::io::stdout()),\n");
         for name in &self.globals_order {
             let ty = self.globals_ty[name].clone();
-            out.push_str(&format!("        g_{name}: {},\n", ty.default_expr()));
+            out.push_str(&format!(
+                "        g_{name}: {},\n",
+                ty.default_expr(&self.enums)
+            ));
         }
         out.push_str("    };\n");
         out.push_str("    let mg_result = mg_program(&mut st);\n");
         out.push_str("    let _ = st.out.flush();\n");
         out.push_str("    match mg_result {\n");
-        match entry_ret {
-            STy::Int => out.push_str(
-                "        Ok(mg_v) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Int\\u{1f}{}\", mg_v); }\n",
-            ),
-            STy::Bool => out.push_str(
-                "        Ok(mg_v) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Bool\\u{1f}{}\", mg_v); }\n",
-            ),
-            _ => out
-                .push_str("        Ok(_) => { eprintln!(\"MAGILINGUA_OK\\u{1f}Nil\\u{1f}\"); }\n"),
+        // Ok-arm body (without the `Ok(mg_v) =>` prefix) is reused
+        // for the escape-downcast success path below.
+        let ok_body: String = match entry_ret {
+            STy::Int => "eprintln!(\"MAGILINGUA_OK\\u{1f}Int\\u{1f}{}\", mg_v);".to_string(),
+            STy::Bool => "eprintln!(\"MAGILINGUA_OK\\u{1f}Bool\\u{1f}{}\", mg_v);".to_string(),
+            _ => "eprintln!(\"MAGILINGUA_OK\\u{1f}Nil\\u{1f}\");".to_string(),
+        };
+        let ok_bind = if matches!(entry_ret, STy::Int | STy::Bool) {
+            "mg_v"
+        } else {
+            "_"
+        };
+        out.push_str(&format!("        Ok({ok_bind}) => {{ {ok_body} }}\n"));
+        match entry {
+            Entry::Test(_) => {
+                // Test-body escapes are successes (tree: Return
+                // in a test body is a pass).
+                out.push_str("        Err(mg_t) => { if mg_t.esc.is_some() { eprintln!(\"MAGILINGUA_OK\\u{1f}Nil\\u{1f}\"); } else { mgh_emit_trap(&mg_t); std::process::exit(1); } }\n");
+            }
+            Entry::Main => {
+                // An escape reaching the entry boundary with a
+                // value of main's own return type is main's
+                // result. Mismatched escapes are discarded: the
+                // tree walker consumes any escape arising in
+                // main's body as main's return value, which the
+                // host discards. Escapes from main's own
+                // contracts cannot reach here (checker E0314/
+                // E0308 forbid `?` there; contract calls into
+                // contract-`?` functions are rejected statically
+                // in `check_direct_escapes`).
+                let downcast_body = match entry_ret {
+                    STy::Int => {
+                        "eprintln!(\"MAGILINGUA_OK\\u{1f}Int\\u{1f}{}\", *mg_b);".to_string()
+                    }
+                    STy::Bool => {
+                        "eprintln!(\"MAGILINGUA_OK\\u{1f}Bool\\u{1f}{}\", *mg_b);".to_string()
+                    }
+                    _ => "eprintln!(\"MAGILINGUA_OK\\u{1f}Nil\\u{1f}\");".to_string(),
+                };
+                out.push_str(&format!(
+                    "        Err(mg_t) => {{ if let Some(mg_e) = mg_t.esc {{ match mg_e.downcast::<{}>() {{ Ok(mg_b) => {{ {downcast_body} }} Err(_) => {{ eprintln!(\"MAGILINGUA_OK\\u{{1f}}Nil\\u{{1f}}\"); }} }} }} else {{ mgh_emit_trap(&mg_t); std::process::exit(1); }} }}\n",
+                    entry_ret.rust()
+                ));
+            }
+            Entry::BootOnly { .. } => {
+                out.push_str(
+                    "        Err(mg_t) => { mgh_emit_trap(&mg_t); std::process::exit(1); }\n",
+                );
+            }
         }
-        out.push_str("        Err(mg_t) => { mgh_emit_trap(&mg_t); std::process::exit(1); }\n");
         out.push_str("    }\n");
         out.push_str("}\n");
         Ok(out)
@@ -1266,7 +1820,10 @@ impl<'a> Gen<'a> {
         }
         out.push_str("    })();\n");
         fg.scopes.pop();
-        out.push_str("    let v_result = mg_result?;\n");
+        out.push_str(&format!(
+            "    let v_result = match mg_result {{ Ok(mg_v) => mg_v, Err(mg_t) => {{ if let Some(mg_e) = mg_t.esc {{ match mg_e.downcast::<{}>() {{ Ok(mg_b) => *mg_b, Err(mg_e2) => return Err(MgTrap {{ code: mg_t.code, message: mg_t.message, start: mg_t.start, end: mg_t.end, help: mg_t.help, esc: Some(mg_e2) }}) }} }} else {{ return Err(mg_t); }} }} }};\n",
+            ret.rust()
+        ));
         if decl.ensures.is_empty() {
             out.push_str("    Ok(v_result)\n");
         } else {
@@ -2026,6 +2583,39 @@ impl<'a> FnGen<'a> {
                 ))
             }
             ExprKind::Path(path) => {
+                if path.len() == 2 && path[0] == "Option" && path[1] == "None" {
+                    let ty = match &self.expect {
+                        Some(t @ STy::Option(_)) => t.clone(),
+                        _ => STy::Option(Box::new(STy::Never)),
+                    };
+                    let inner = match &ty {
+                        STy::Option(inner) => inner.rust(),
+                        _ => unreachable!("Option ty"),
+                    };
+                    return Ok((format!("None::<{inner}>"), ty));
+                }
+                if path.len() == 2 && self.g.enums.contains_key(&path[0]) {
+                    let ns = path[0].clone();
+                    let member = path[1].clone();
+                    let variants = self.g.enums.get(&ns).expect("checked above");
+                    let payload = variants
+                        .iter()
+                        .find(|(n, _)| *n == member)
+                        .map(|(_, p)| p.clone());
+                    return match payload {
+                        Some(p) if p.is_empty() => Ok((
+                            format!(
+                                "std::rc::Rc::new(MgEnum_{ns}::{})",
+                                enum_variant_rust(&member)
+                            ),
+                            STy::Enum(ns),
+                        )),
+                        _ => Err(self.unsupported(
+                            &format!("enum variant `{ns}.{member}` as a value"),
+                            expr.span,
+                        )),
+                    };
+                }
                 if path.len() > 1 {
                     // Record field chain rooted at a variable or
                     // global (`p.x`, `g.x.y`): walk fields through
@@ -2087,6 +2677,16 @@ impl<'a> FnGen<'a> {
                         format!("st.g_{name}")
                     };
                     Ok((place, ty.clone()))
+                } else if name == "None" {
+                    let ty = match &self.expect {
+                        Some(t @ STy::Option(_)) => t.clone(),
+                        _ => STy::Option(Box::new(STy::Never)),
+                    };
+                    let inner = match &ty {
+                        STy::Option(inner) => inner.rust(),
+                        _ => unreachable!("Option ty"),
+                    };
+                    Ok((format!("None::<{inner}>"), ty))
                 } else {
                     Err(self.unsupported(
                         &format!("resolving the name `{name}` as a value"),
@@ -2189,6 +2789,11 @@ impl<'a> FnGen<'a> {
                                         temps.push(rtmp);
                                     } else if ty == STy::Float {
                                         temps.push(format!("mgh_str_float({tmp})"));
+                                    } else if matches!(&ty, STy::Option(inner) if **inner == STy::Never)
+                                    {
+                                        temps.push(format!(
+                                            "match {tmp} {{ Some(_) => unreachable!(), None => \"Option.None\" }}"
+                                        ));
                                     } else if let Some(helper) = str_helper(&ty) {
                                         temps.push(format!("{helper}(&{tmp})"));
                                     } else {
@@ -2214,14 +2819,90 @@ impl<'a> FnGen<'a> {
                     STy::Str,
                 ))
             }
+            ExprKind::Try(inner) => {
+                let (e, ty) = self.gen_expr(inner, operand_ctx)?;
+                let t = self.fresh("t");
+                // The checker (E0314) guarantees Err-side
+                // compatibility with the enclosing function's
+                // return type and ignores the Ok side: `?` may
+                // unwrap `Result<Bool, E>` inside a function
+                // returning `Result<Str, E>` (or a
+                // `Result<Int, Never>` variable). The escape
+                // value is therefore rebuilt typed as the
+                // return type — the Err payload type matches
+                // by the checker's guarantee, `Never` payloads
+                // coerce — so the boundary downcast succeeds.
+                // For Option the escape is `None` of the
+                // return type's inner. Contract `?` uses the
+                // same construction; it exits at fn level
+                // (straight-line contracts), bypassing the
+                // boundary structurally.
+                match (&ty, &self.ret) {
+                    (STy::Result(ok, err), STy::Result(ret_ok, ret_err)) => {
+                        if **err != **ret_err && **err != STy::Never {
+                            return Err(self.unsupported(
+                                "`?` whose error type differs from the function's return error type",
+                                expr.span,
+                            ));
+                        }
+                        // A `Never` Ok side (operand is an
+                        // `Err` ctor/variable) unwraps to `!`:
+                        // coerce through the return Ok type and
+                        // report that type, so the value is
+                        // concrete in every downstream context
+                        // (comparisons, bindings, ordering).
+                        let (ok_arm, value_ty) =
+                            if **ok == STy::Never && **ret_ok != STy::Never {
+                                (
+                                    format!("{{ let mg_c: {} = mg_v; mg_c }}", ret_ok.rust()),
+                                    (**ret_ok).clone(),
+                                )
+                            } else {
+                                ("mg_v".to_string(), (**ok).clone())
+                            };
+                        Ok((
+                            format!(
+                                "{{ let {t} = {e}; match {t} {{ Ok(mg_v) => {ok_arm}, Err(mg_e) => return Err(mgh_escape_box(Err::<{}, {}>(mg_e))) }} }}",
+                                ret_ok.rust(),
+                                ret_err.rust()
+                            ),
+                            value_ty,
+                        ))
+                    }
+                    (STy::Option(inner_ty), STy::Option(ret_inner)) => {
+                        // As above for a `Never` inner (`None`
+                        // operand): coerce to the return inner.
+                        let (some_arm, value_ty) =
+                            if **inner_ty == STy::Never && **ret_inner != STy::Never {
+                                (
+                                    format!(
+                                        "{{ let mg_c: {} = mg_v; mg_c }}",
+                                        ret_inner.rust()
+                                    ),
+                                    (**ret_inner).clone(),
+                                )
+                            } else {
+                                ("mg_v".to_string(), (**inner_ty).clone())
+                            };
+                        Ok((
+                            format!(
+                                "{{ let {t} = {e}; match {t} {{ Some(mg_v) => {some_arm}, None => return Err(mgh_escape_box(None::<{}>)) }} }}",
+                                ret_inner.rust()
+                            ),
+                            value_ty,
+                        ))
+                    }
+                    _ => Err(self.unsupported(
+                        "`?` on a non-Result/Option value or in a function returning a different kind",
+                        expr.span,
+                    )),
+                }
+            }
             ExprKind::Block(block) => {
                 if ctx.in_contract {
                     return Err(self.unsupported("blocks in contracts", expr.span));
                 }
                 self.gen_block_value(block, ctx)
-            }
-            other => {
-                Err(self.unsupported(&format!("the construct `{}`", kind_name(other)), expr.span))
             }
         }
     }
@@ -2297,6 +2978,27 @@ impl<'a> FnGen<'a> {
             let (r0, rt0) = self.gen_expr(rhs, operand_ctx)?;
             (l0, lt0, r0, rt0)
         };
+        // `Ok(3) == Err("x")`: ctor sides infer Never payloads
+        // (`Result<Int, Never>` vs `Result<Never, Str>`). When
+        // the Eq/Ne operand types unify componentwise,
+        // regenerate both sides guided by the unified type so
+        // ctor annotations match (temps still emit L-to-R).
+        let (l, lt, r, rt) = if matches!(op, BinOp::Eq | BinOp::Ne) && lt != rt {
+            match unify_ty(lt.clone(), rt.clone()) {
+                Some(u) => {
+                    let saved = self.expect.replace(u.clone());
+                    let lg = self.gen_expr(lhs, operand_ctx);
+                    let rg = self.gen_expr(rhs, operand_ctx);
+                    self.expect = saved;
+                    let (l2, _) = lg?;
+                    let (r2, _) = rg?;
+                    (l2, u.clone(), r2, u)
+                }
+                None => (l, lt, r, rt),
+            }
+        } else {
+            (l, lt, r, rt)
+        };
         let (s, e) = (span.start, span.end);
         match op {
             BinOp::And | BinOp::Or => {
@@ -2309,7 +3011,12 @@ impl<'a> FnGen<'a> {
             BinOp::Eq | BinOp::Ne => {
                 if matches!(
                     lt,
-                    STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_)
+                    STy::List(_)
+                        | STy::Option(_)
+                        | STy::Map(_, _)
+                        | STy::Record(_)
+                        | STy::Enum(_)
+                        | STy::Result(_, _)
                 ) && lt == rt
                 {
                     // Borrow-compare through the cells (Rc eq is
@@ -2325,6 +3032,9 @@ impl<'a> FnGen<'a> {
                             format!(
                                 "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2}.borrow() == *{rt2}.borrow()"
                             )
+                        }
+                        STy::Enum(_) => {
+                            format!("std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || *{lt2} == *{rt2}")
                         }
                         STy::Record(fields) => {
                             if fields.is_empty() {
@@ -2342,8 +3052,10 @@ impl<'a> FnGen<'a> {
                         }
                         _ => format!("{lt2} {sym} {rt2}"),
                     };
-                    let cmp = if matches!(&lt, STy::List(_) | STy::Map(_, _) | STy::Record(_))
-                        && op == BinOp::Ne
+                    let cmp = if matches!(
+                        &lt,
+                        STy::List(_) | STy::Map(_, _) | STy::Record(_) | STy::Enum(_)
+                    ) && op == BinOp::Ne
                     {
                         format!("!({cmp})")
                     } else {
@@ -2475,6 +3187,19 @@ impl<'a> FnGen<'a> {
         let ExprKind::Path(path) = &callee.kind else {
             return Err(self.unsupported("calling a computed expression", callee.span));
         };
+        if path.len() == 2 {
+            let (ns, member) = (path[0].as_str(), path[1].as_str());
+            return match (ns, member) {
+                ("Option", "Some") => self.gen_ctor_call(Ctor::Some, args, span, operand_ctx),
+                ("Option", "None") => self.gen_none_call(args, span),
+                ("Result", "Ok") => self.gen_ctor_call(Ctor::Ok, args, span, operand_ctx),
+                ("Result", "Err") => self.gen_ctor_call(Ctor::Err, args, span, operand_ctx),
+                _ if self.g.enums.contains_key(ns) => {
+                    self.gen_enum_ctor(ns, member, args, span, operand_ctx)
+                }
+                _ => Err(self.unsupported("calling a dotted path", callee.span)),
+            };
+        }
         if path.len() != 1 {
             return Err(self.unsupported("calling a dotted path", callee.span));
         }
@@ -2482,6 +3207,16 @@ impl<'a> FnGen<'a> {
         let (s, e) = (span.start, span.end);
         if let Some(builtin) = Builtin::lookup(name) {
             return self.gen_builtin_call(builtin, args, span, operand_ctx);
+        }
+        // Builtin constructors Some/Ok/Err (single-segment
+        // spellings), mirroring eval_call's order.
+        if !self.g.checked.functions.contains_key(name) {
+            match name.as_str() {
+                "Some" => return self.gen_ctor_call(Ctor::Some, args, span, operand_ctx),
+                "Ok" => return self.gen_ctor_call(Ctor::Ok, args, span, operand_ctx),
+                "Err" => return self.gen_ctor_call(Ctor::Err, args, span, operand_ctx),
+                _ => {}
+            }
         }
         // Record constructors (alias to a record type) after
         // builtin/user-fn resolution, mirroring eval_call order.
@@ -2531,6 +3266,132 @@ impl<'a> FnGen<'a> {
             }
         ));
         Ok((out, ret))
+    }
+
+    fn gen_ctor_call(
+        &mut self,
+        kind: Ctor,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        if args.len() != 1 {
+            return Err(self.unsupported(
+                &format!("constructor `{}` with this arity", kind.name()),
+                span,
+            ));
+        }
+        let (ae, aty) = self.gen_expr(&args[0].value, operand_ctx)?;
+        let (s, e) = (span.start, span.end);
+        let at = self.fresh("a");
+        let (ctor_expr, ty) = match kind {
+            Ctor::Some => {
+                let expr_ty = match &self.expect {
+                    Some(o @ STy::Option(inner)) if **inner == aty || aty == STy::Never => {
+                        o.clone()
+                    }
+                    _ => STy::Option(Box::new(aty.clone())),
+                };
+                (format!("Some({at})"), expr_ty)
+            }
+            Ctor::Ok => {
+                let expr_ty = match &self.expect {
+                    Some(r @ STy::Result(ok, _)) if **ok == aty || aty == STy::Never => r.clone(),
+                    _ => STy::Result(Box::new(aty.clone()), Box::new(STy::Never)),
+                };
+                (format!("Ok({at})"), expr_ty)
+            }
+            Ctor::Err => {
+                let expr_ty = match &self.expect {
+                    Some(r @ STy::Result(_, err)) if **err == aty || aty == STy::Never => r.clone(),
+                    _ => STy::Result(Box::new(STy::Never), Box::new(aty.clone())),
+                };
+                (format!("Err({at})"), expr_ty)
+            }
+        };
+        let ct = self.fresh("c");
+        Ok((
+            format!(
+                "{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; let {ct}: {} = {ctor_expr}; {ct} }}",
+                ty.rust()
+            ),
+            ty,
+        ))
+    }
+
+    fn gen_none_call(&mut self, args: &[Arg], span: Span) -> Result<(String, STy), Trap> {
+        if !args.is_empty() {
+            return Err(self.unsupported("`Option.None` with arguments", span));
+        }
+        let ty = match &self.expect {
+            Some(t @ STy::Option(_)) => t.clone(),
+            _ => STy::Option(Box::new(STy::Never)),
+        };
+        let inner = match &ty {
+            STy::Option(inner) => inner.rust(),
+            _ => unreachable!("Option ty"),
+        };
+        Ok((format!("None::<{inner}>"), ty))
+    }
+
+    fn gen_enum_ctor(
+        &mut self,
+        ns: &str,
+        variant: &str,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let variants = self
+            .g
+            .enums
+            .get(ns)
+            .ok_or_else(|| self.unsupported(&format!("enum `{ns}`"), span))?;
+        let payload_tys = variants
+            .iter()
+            .find(|(n, _)| n == variant)
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| self.unsupported(&format!("variant `{ns}.{variant}`"), span))?;
+        if args.len() != payload_tys.len() {
+            return Err(self.unsupported(
+                &format!("enum constructor `{ns}.{variant}` with the wrong argument count"),
+                span,
+            ));
+        }
+        let mut stmts = String::new();
+        let mut temps: Vec<String> = Vec::new();
+        for (arg, expected) in args.iter().zip(payload_tys.iter()) {
+            if arg.name.is_some() {
+                return Err(
+                    self.unsupported("enum constructor with named arguments", arg.value.span)
+                );
+            }
+            let saved = self.expect.replace(expected.clone());
+            let guided = self.gen_expr(&arg.value, operand_ctx);
+            self.expect = saved;
+            let (ae, aty) = guided?;
+            if aty != *expected && aty != STy::Never {
+                return Err(self.unsupported("enum payload of a mismatched type", arg.value.span));
+            }
+            let tmp = self.fresh("e");
+            stmts.push_str(&format!("let {tmp} = {ae}; "));
+            temps.push(tmp);
+        }
+        let (s, e) = (span.start, span.end);
+        let charge = 16 + ns.len() as u64 + variant.len() as u64 + 8 * args.len() as u64;
+        let ctor = if temps.is_empty() {
+            format!("MgEnum_{ns}::{}", enum_variant_rust(variant))
+        } else {
+            format!(
+                "MgEnum_{ns}::{}({})",
+                enum_variant_rust(variant),
+                temps.join(", ")
+            )
+        };
+        Ok((
+            format!("{{ {stmts}mgh_charge(st, {charge}, {s}, {e})?; std::rc::Rc::new({ctor}) }}"),
+            STy::Enum(ns.to_string()),
+        ))
     }
 
     fn gen_record_ctor(
@@ -2658,8 +3519,19 @@ impl<'a> FnGen<'a> {
                     STy::Float => format!("mgh_str_float({at})"),
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
+                    STy::Option(inner) if **inner == STy::Never => {
+                        "\"Option.None\".to_string()".to_string()
+                    }
+                    STy::Option(inner) if **inner == STy::Never => {
+                        "\"Option.None\".to_string()".to_string()
+                    }
                     STy::Str => format!("{at}.to_string()"),
-                    STy::List(_) | STy::Option(_) | STy::Map(_, _) | STy::Record(_) => {
+                    STy::List(_)
+                    | STy::Option(_)
+                    | STy::Map(_, _)
+                    | STy::Record(_)
+                    | STy::Enum(_)
+                    | STy::Result(_, _) => {
                         let helper = str_helper(&aty).ok_or_else(|| {
                             self.unsupported("this type (native subset)", args[0].value.span)
                         })?;
@@ -2706,6 +3578,25 @@ impl<'a> FnGen<'a> {
                     let (re0, rt0) = rhs_gen?;
                     (le0, lt0, re0, rt0)
                 };
+                // Ctor sides with Never payloads (`Ok(3)` vs
+                // `Err("x")`) unify componentwise; regenerate
+                // guided by the unified type (as in gen_binary).
+                let (le, lt, re, rt) = if lt != rt {
+                    match unify_ty(lt.clone(), rt.clone()) {
+                        Some(u) => {
+                            let saved = self.expect.replace(u.clone());
+                            let lg = self.gen_expr(&args[0].value, operand_ctx);
+                            let rg = self.gen_expr(&args[1].value, operand_ctx);
+                            self.expect = saved;
+                            let (le2, _) = lg?;
+                            let (re2, _) = rg?;
+                            (le2, u.clone(), re2, u)
+                        }
+                        None => (le, lt, re, rt),
+                    }
+                } else {
+                    (le, lt, re, rt)
+                };
                 if lt != rt
                     || !matches!(
                         lt,
@@ -2717,6 +3608,8 @@ impl<'a> FnGen<'a> {
                             | STy::Option(_)
                             | STy::Map(_, _)
                             | STy::Record(_)
+                            | STy::Enum(_)
+                            | STy::Result(_, _)
                     )
                 {
                     return Err(self.unsupported("`assert_eq` on these types", span));
@@ -2730,7 +3623,15 @@ impl<'a> FnGen<'a> {
                 } else {
                     ("{}", "{}")
                 };
-                let (fa, fb): (String, String) = if lt == STy::Float {
+                let (fa, fb): (String, String) = if matches!(&lt, STy::Option(inner) if **inner == STy::Never)
+                {
+                    (
+                        "match mg_a { Some(_) => unreachable!(), None => \"Option.None\" }"
+                            .to_string(),
+                        "match mg_b { Some(_) => unreachable!(), None => \"Option.None\" }"
+                            .to_string(),
+                    )
+                } else if lt == STy::Float {
                     (
                         "mgh_str_float(mg_a)".to_string(),
                         "mgh_str_float(mg_b)".to_string(),
@@ -2743,7 +3644,9 @@ impl<'a> FnGen<'a> {
                 // Lists compare with the tree walker's ptr_eq
                 // shortcut (NaN self-equality); other types use
                 // plain inequality on the temps.
-                let cond = if let STy::Record(fields) = &lt {
+                let cond = if matches!(lt, STy::Enum(_)) {
+                    "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || *mg_a == *mg_b)".to_string()
+                } else if let STy::Record(fields) = &lt {
                     // Records compare fieldwise (Rc deref) with
                     // the ptr_eq shortcut (NaN field self-eq).
                     if fields.is_empty() {
@@ -2807,6 +3710,7 @@ impl<'a> FnGen<'a> {
                 // Labels are static except lists (dynamic on
                 // emptiness, mirroring value_type_label).
                 let label_expr = match &aty {
+                    STy::Enum(name) => format!("{name:?}.to_string()"),
                     STy::List(elem) => {
                         let elabel = elem.label();
                         format!(
@@ -3121,10 +4025,22 @@ impl<'a> FnGen<'a> {
                 | STy::Option(_)
                 | STy::Map(_, _)
                 | STy::Record(_)
+                | STy::Enum(_)
+                | STy::Result(_, _)
         ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
         let tmp = self.fresh("scrut");
+        // Enum values are Rc-wrapped: match on an owned clone so
+        // bindings move payloads by value.
+        let (se, sty) = match &sty {
+            STy::Enum(name) => (format!("(*{se}).clone()"), STy::Enum(name.clone())),
+            _ => (se, sty),
+        };
+        let scrut_decl_ty = match &sty {
+            STy::Enum(name) => format!("MgEnum_{name}"),
+            other => other.rust(),
+        };
         let mut result_ty: Option<STy> = None;
         let mut rust_arms = String::new();
         for arm in arms {
@@ -3181,7 +4097,7 @@ impl<'a> FnGen<'a> {
         Ok((
             format!(
                 "{{ let {tmp}: {} = {se}; match {tmp} {{ {rust_arms} }} }}",
-                sty.rust()
+                scrut_decl_ty
             ),
             ty,
         ))
@@ -3219,14 +4135,50 @@ impl<'a> FnGen<'a> {
             }
             Pattern::Variant { path, args, .. } => {
                 let last = path.last().map(String::as_str).unwrap_or("");
-                if let STy::Option(inner) = &scrut_ty {
-                    if last == "Some" && args.len() == 1 {
-                        let inner_pat = self.gen_pattern(&args[0], (**inner).clone())?;
-                        return Ok(format!("Some({inner_pat})"));
+                match &scrut_ty {
+                    STy::Option(inner) => {
+                        if last == "Some" && args.len() == 1 {
+                            let inner_pat = self.gen_pattern(&args[0], (**inner).clone())?;
+                            return Ok(format!("Some({inner_pat})"));
+                        }
+                        if last == "None" && args.is_empty() {
+                            return Ok("None".to_string());
+                        }
                     }
-                    if last == "None" && args.is_empty() {
-                        return Ok("None".to_string());
+                    STy::Result(ok, err) => {
+                        if last == "Ok" && args.len() == 1 {
+                            let inner_pat = self.gen_pattern(&args[0], (**ok).clone())?;
+                            return Ok(format!("Ok({inner_pat})"));
+                        }
+                        if last == "Err" && args.len() == 1 {
+                            let inner_pat = self.gen_pattern(&args[0], (**err).clone())?;
+                            return Ok(format!("Err({inner_pat})"));
+                        }
                     }
+                    STy::Enum(name) => {
+                        let variants = self.g.enums.get(name).expect("registered");
+                        if let Some((_, payload)) = variants.iter().find(|(n, _)| n == last) {
+                            if args.len() != payload.len() {
+                                return Err(self.unsupported(
+                                    "variant pattern with the wrong arity",
+                                    pattern.span(),
+                                ));
+                            }
+                            let mut subs: Vec<String> = Vec::new();
+                            for (sub, pty) in args.iter().zip(payload.iter()) {
+                                subs.push(self.gen_pattern(sub, pty.clone())?);
+                            }
+                            if subs.is_empty() {
+                                return Ok(format!("MgEnum_{name}::{}", enum_variant_rust(last)));
+                            }
+                            return Ok(format!(
+                                "MgEnum_{name}::{}({})",
+                                enum_variant_rust(last),
+                                subs.join(", ")
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
                 Err(self.unsupported("this pattern (native subset)", pattern.span()))
             }
@@ -3243,20 +4195,14 @@ fn unify_ty(a: STy, b: STy) -> Option<STy> {
     match (a, b) {
         (x, y) if x == y => Some(x),
         (STy::Never, other) | (other, STy::Never) => Some(other),
+        (STy::Option(x), STy::Option(y)) => unify_ty(*x, *y).map(|u| STy::Option(Box::new(u))),
+        (STy::Result(ok_a, err_a), STy::Result(ok_b, err_b)) => {
+            match (unify_ty(*ok_a, *ok_b), unify_ty(*err_a, *err_b)) {
+                (Some(ok), Some(err)) => Some(STy::Result(Box::new(ok), Box::new(err))),
+                _ => None,
+            }
+        }
         _ => None,
-    }
-}
-
-fn kind_name(kind: &ExprKind) -> &'static str {
-    match kind {
-        ExprKind::Float(_) => "float literals",
-        ExprKind::Interp(_) => "string interpolation",
-        ExprKind::List(_) => "list literals",
-        ExprKind::MapLit(_) => "map literals",
-        ExprKind::Field(..) => "field access",
-        ExprKind::Index(..) => "indexing",
-        ExprKind::Try(_) => "`?`",
-        _ => "construct",
     }
 }
 
