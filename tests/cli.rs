@@ -229,6 +229,26 @@ fn denied_builtin_traps_before_evaluating_its_arguments() {
 }
 
 #[test]
+fn contract_phase_does_not_pollute_body() {
+    // Regression for checker phase context: after checking a pure
+    // contract, body checking must see in_contract=false again, or
+    // effectful builtins in the body are falsely rejected (E0402).
+    let dir = TempDir::new("contract-body");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn noisy(n: Int) -> Int effects(io) requires(n > 0) {\n print(\"x\")\n n\n}\nfn main() { print(str(noisy(1))) }\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "x\n1\n");
+}
+
+#[test]
 fn requires_contract_traps() {
     let (_dir, output) = run_src(
         "requires",

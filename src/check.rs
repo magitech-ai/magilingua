@@ -37,11 +37,12 @@ const RESERVED_TYPES: &[&str] = &[
     "Int", "Float", "Bool", "Str", "Nil", "List", "Map", "Option", "Result",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Context {
     Function,
     Global,
     Test,
+    #[default]
     None,
 }
 
@@ -67,6 +68,20 @@ impl Scope {
     }
 }
 
+/// Phase context for body checking: which phase is running, the
+/// function and return type it belongs to, and contract/loop state.
+/// One value, entered and left only through
+/// `Checker::enter_phase`/`leave_phase`, so resets have a single
+/// home instead of scattered field assignments at every phase site.
+#[derive(Clone, Default)]
+struct PhaseCtx {
+    context: Context,
+    current_fn: Option<String>,
+    current_ret: Option<Type>,
+    in_contract: bool,
+    loop_depth: usize,
+}
+
 struct Checker<'a> {
     program: &'a Program,
     diagnostics: Vec<Diagnostic>,
@@ -79,11 +94,7 @@ struct Checker<'a> {
     tests: Vec<TestInfo>,
     docs: BTreeMap<String, String>,
     scopes: Vec<Scope>,
-    current_ret: Option<Type>,
-    loop_depth: usize,
-    current_fn: Option<String>,
-    context: Context,
-    in_contract: bool,
+    phase: PhaseCtx,
     direct_effects: BTreeMap<String, BTreeSet<Effect>>,
     call_edges: BTreeMap<String, BTreeSet<String>>,
     startup_effects: BTreeSet<Effect>,
@@ -109,11 +120,7 @@ impl<'a> Checker<'a> {
             tests: Vec::new(),
             docs: BTreeMap::new(),
             scopes: Vec::new(),
-            current_ret: None,
-            loop_depth: 0,
-            current_fn: None,
-            context: Context::None,
-            in_contract: false,
+            phase: PhaseCtx::default(),
             direct_effects: BTreeMap::new(),
             call_edges: BTreeMap::new(),
             startup_effects: BTreeSet::new(),
@@ -124,6 +131,38 @@ impl<'a> Checker<'a> {
             effects: BTreeMap::new(),
             main_effects: BTreeSet::new(),
         }
+    }
+
+    /// Enter a checking phase with a fresh context. This and
+    /// `leave_phase` are the only places phase state is reset.
+    fn enter_phase(
+        &mut self,
+        context: Context,
+        current_fn: Option<String>,
+        current_ret: Option<Type>,
+    ) {
+        self.phase = PhaseCtx {
+            context,
+            current_fn,
+            current_ret,
+            in_contract: false,
+            loop_depth: 0,
+        };
+    }
+
+    /// Return to the idle phase (no function, no contract, no loop).
+    fn leave_phase(&mut self) {
+        self.phase = PhaseCtx::default();
+    }
+
+    /// Run `f` under contract checking (`in_contract = true`),
+    /// restoring the previous value afterwards.
+    fn with_contract<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.phase.in_contract;
+        self.phase.in_contract = true;
+        let result = f(self);
+        self.phase.in_contract = previous;
+        result
     }
 
     fn finish(&self) -> Checked {
@@ -162,6 +201,21 @@ impl<'a> Checker<'a> {
     }
 
     fn run(&mut self) {
+        // Phase order is load-bearing and lives here only:
+        // 1. collect names/docs — duplicate detection needs every
+        //    declaration registered before resolution;
+        // 2. resolve declarations (enums, aliases) — needs all names;
+        // 3. collect function signatures — call-graph nodes;
+        // 4. collect globals — checked under the Global phase, where
+        //    calls and effectful builtins are rejected;
+        // 5. collect tests — names only;
+        // 6. check function bodies — records direct effects and call
+        //    edges, checks contracts against direct calls;
+        // 7. check test bodies;
+        // 8. validate `main`'s signature;
+        // 9. effect fixpoint over the call graph (needs every edge);
+        // 10. contract purity and declared-vs-inferred effects
+        //     (need the fixpoint from 9).
         self.collect_names();
         self.collect_docs();
         self.resolve_declarations();
@@ -525,8 +579,7 @@ impl<'a> Checker<'a> {
             let Item::Global(decl) = item else {
                 continue;
             };
-            self.context = Context::Global;
-            self.current_fn = None;
+            self.enter_phase(Context::Global, None, None);
             let annotated = decl.ty.as_ref().map(|t| self.resolve_type(t));
             let actual = match &annotated {
                 Some(expected) => {
@@ -547,7 +600,7 @@ impl<'a> Checker<'a> {
                 }
             };
             self.globals.insert(decl.name.clone(), actual);
-            self.context = Context::None;
+            self.leave_phase();
         }
     }
 
@@ -572,36 +625,34 @@ impl<'a> Checker<'a> {
             let Some(sig) = self.functions.get(&decl.name).cloned() else {
                 continue;
             };
-            self.current_fn = Some(decl.name.clone());
-            self.context = Context::Function;
-            self.current_ret = Some(sig.ret.clone());
-            self.loop_depth = 0;
+            self.enter_phase(
+                Context::Function,
+                Some(decl.name.clone()),
+                Some(sig.ret.clone()),
+            );
 
-            for (index, expr) in decl.requires.iter().enumerate() {
-                self.in_contract = true;
-                self.enter_scope(false);
-                for (name, ty, _) in &sig.params {
-                    self.bind(name, ty.clone(), false, sig.span, false);
-                }
-                self.check_expr_against(expr, &Type::Bool);
-                self.exit_scope();
-                self.in_contract = false;
-                let _ = index;
+            for expr in &decl.requires {
+                self.with_contract(|this| {
+                    this.enter_scope(false);
+                    for (name, ty, _) in &sig.params {
+                        this.bind(name, ty.clone(), false, sig.span, false);
+                    }
+                    this.check_expr_against(expr, &Type::Bool);
+                    this.exit_scope();
+                });
             }
-            for (index, expr) in decl.ensures.iter().enumerate() {
-                self.in_contract = true;
-                self.enter_scope(false);
-                for (name, ty, _) in &sig.params {
-                    self.bind(name, ty.clone(), false, sig.span, false);
-                }
-                self.bind("result", sig.ret.clone(), false, sig.span, false);
-                self.check_expr_against(expr, &Type::Bool);
-                self.exit_scope();
-                self.in_contract = false;
-                let _ = index;
+            for expr in &decl.ensures {
+                self.with_contract(|this| {
+                    this.enter_scope(false);
+                    for (name, ty, _) in &sig.params {
+                        this.bind(name, ty.clone(), false, sig.span, false);
+                    }
+                    this.bind("result", sig.ret.clone(), false, sig.span, false);
+                    this.check_expr_against(expr, &Type::Bool);
+                    this.exit_scope();
+                });
             }
 
-            self.in_contract = false;
             self.enter_scope(false);
             for (name, ty, span) in &sig.params {
                 self.bind(name, ty.clone(), false, *span, false);
@@ -621,9 +672,7 @@ impl<'a> Checker<'a> {
                 );
             }
             self.exit_scope();
-            self.current_fn = None;
-            self.current_ret = None;
-            self.context = Context::None;
+            self.leave_phase();
         }
     }
 
@@ -633,14 +682,11 @@ impl<'a> Checker<'a> {
             let Item::Test(decl) = item else {
                 continue;
             };
-            self.context = Context::Test;
-            self.current_fn = None;
-            self.current_ret = None;
-            self.loop_depth = 0;
+            self.enter_phase(Context::Test, None, None);
             self.enter_scope(false);
             self.check_block(&decl.body);
             self.exit_scope();
-            self.context = Context::None;
+            self.leave_phase();
         }
     }
 
@@ -896,7 +942,7 @@ impl<'a> Checker<'a> {
                 self.infer_expr(expr);
             }
             Stmt::Return { value, span } => {
-                let Some(ret) = self.current_ret.clone() else {
+                let Some(ret) = self.phase.current_ret.clone() else {
                     self.error_help(
                         E0308,
                         "`return` is only valid inside a function",
@@ -923,9 +969,9 @@ impl<'a> Checker<'a> {
             }
             Stmt::While { cond, body, .. } => {
                 self.check_expr_against(cond, &Type::Bool);
-                self.loop_depth += 1;
+                self.phase.loop_depth += 1;
                 self.check_block(body);
-                self.loop_depth -= 1;
+                self.phase.loop_depth -= 1;
             }
             Stmt::For {
                 name,
@@ -950,13 +996,13 @@ impl<'a> Checker<'a> {
                 };
                 self.enter_scope(true);
                 self.bind(name, element, false, *name_span, true);
-                self.loop_depth += 1;
+                self.phase.loop_depth += 1;
                 self.check_block(body);
-                self.loop_depth -= 1;
+                self.phase.loop_depth -= 1;
                 self.exit_scope();
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
-                if self.loop_depth == 0 {
+                if self.phase.loop_depth == 0 {
                     self.error(E0313, "`break`/`continue` outside a loop", *span);
                 }
             }
@@ -1195,7 +1241,7 @@ impl<'a> Checker<'a> {
             ExprKind::Block(block) => self.check_block(block),
             ExprKind::Try(inner) => {
                 let inner_ty = self.infer_expr(inner);
-                let Some(ret) = self.current_ret.clone() else {
+                let Some(ret) = self.phase.current_ret.clone() else {
                     self.error(E0314, "`?` is only valid inside a function", expr.span);
                     return Type::Never;
                 };
@@ -1806,7 +1852,7 @@ impl<'a> Checker<'a> {
                 return self.check_builtin(builtin, args, span);
             }
             if let Some(sig) = self.functions.get(name).cloned() {
-                if self.context == Context::Global {
+                if self.phase.context == Context::Global {
                     self.error_help(
                         E0315,
                         format!("global constant calls function `{name}`"),
@@ -1951,17 +1997,17 @@ impl<'a> Checker<'a> {
             self.reject_named(arg, "functions");
             self.check_expr_against(&arg.value, expected);
         }
-        if self.in_contract {
-            if let Some(current) = &self.current_fn {
+        if self.phase.in_contract {
+            if let Some(current) = &self.phase.current_fn {
                 self.contract_calls
                     .push((current.clone(), span, sig.name.clone()));
             }
-        } else if let Some(current) = &self.current_fn {
+        } else if let Some(current) = &self.phase.current_fn {
             self.call_edges
                 .entry(current.clone())
                 .or_default()
                 .insert(sig.name.clone());
-        } else if self.context == Context::Global {
+        } else if self.phase.context == Context::Global {
             self.startup_calls.insert(sig.name.clone());
         }
         sig.ret.clone()
@@ -2048,24 +2094,24 @@ impl<'a> Checker<'a> {
     fn check_builtin(&mut self, builtin: Builtin, args: &[Arg], span: Span) -> Type {
         let name = builtin.name();
         if let Some(effect) = builtin.effect() {
-            if self.in_contract {
+            if self.phase.in_contract {
                 self.error(
                     E0402,
                     format!("contracts cannot call effectful builtin `{name}`"),
                     span,
                 );
-            } else if self.context == Context::Global {
+            } else if self.phase.context == Context::Global {
                 self.error(
                     E0315,
                     format!("global constant calls effectful builtin `{name}`"),
                     span,
                 );
-            } else if let Some(current) = &self.current_fn {
+            } else if let Some(current) = &self.phase.current_fn {
                 self.direct_effects
                     .entry(current.clone())
                     .or_default()
                     .insert(effect);
-            } else if self.context == Context::Test {
+            } else if self.phase.context == Context::Test {
                 // Tests run under an explicit policy; no function effect to
                 // propagate, and the runtime still enforces the policy.
             }
