@@ -3013,9 +3013,10 @@ fn native_engine_map_literal_mg_map_strings() {
 }
 
 #[test]
-fn native_engine_map_float_key_fail_closed() {
-    // Float keys are outside the native subset: clean E0705,
-    // never a host panic.
+fn native_engine_map_float_key_traps_e0312() {
+    // Float-keyed maps from signatures are admitted (empty
+    // only); a get with a Float key traps E0312 at runtime
+    // exactly like tree — never a rustc leak.
     let dir = TempDir::new("native-map-floatkey");
     let file = dir.write(
         "prog.magilingua",
@@ -3033,8 +3034,18 @@ fn native_engine_map_float_key_fail_closed() {
     );
     assert!(!output.status.success());
     assert!(
-        stdout(&output).contains("E0705"),
+        stdout(&output).contains("E0312"),
         "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        stdout(&output).contains("Float cannot be a map key"),
+        "got: {}",
+        stdout(&output)
+    );
+    assert!(
+        !stdout(&output).contains("rustc failed"),
+        "leaked a rustc dump: {}",
         stdout(&output)
     );
 }
@@ -4815,6 +4826,77 @@ fn native_engine_deep_lists_and_none_singleton() {
         "leaked a rustc dump: {}",
         stdout(&output)
     );
+}
+
+#[test]
+fn native_engine_float_map_keys() {
+    // Float-keyed maps from signatures are representable
+    // (empty only — every key operation traps E0312 at runtime
+    // after the key charge, exactly like tree).
+    let dir = TempDir::new("native-float-keys");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn show(m: Map<Float, Int>) -> Str { str(m) }\n",
+            "fn main() {\n",
+            " print(show([:]))\n",
+            " let m: Map<Float, Int> = [:]\n",
+            " print(str(keys(m)))\n",
+            " print(str(len(m)))\n",
+            " print(type_of(m))\n",
+            " print(str(m == [:]))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "[]\n[]\n0\nMap\ntrue\n");
+
+    for (tag, src) in [
+        (
+            "get",
+            "fn main() {\n let m: Map<Float, Int> = [:]\n print(str(get(m, 1.5)))\n}\n",
+        ),
+        (
+            "has",
+            "fn main() {\n let m: Map<Float, Int> = [:]\n print(str(has(m, 1.5)))\n}\n",
+        ),
+        (
+            "index",
+            "fn main() {\n let m: Map<Float, Int> = [:]\n print(str(m[1.5]))\n}\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains("E0312"),
+            "{tag} expected E0312: {}",
+            stdout(&output)
+        );
+        assert!(
+            stdout(&output).contains("Float cannot be a map key"),
+            "{tag} expected trap message: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
 }
 
 #[test]

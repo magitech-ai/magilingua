@@ -278,6 +278,11 @@ ease. Nothing here is implied to exist today.
       around depth 31–33; deeper types fail closed E0705).
       The parser's own depth limit (100) keeps host recursion
       over admitted types terminating.
+      Float-keys slice (2026-12-14): `Map<Float, …>` types are
+      admitted (empty maps from signatures run; every key
+      operation traps E0312 at runtime after the key charge,
+      exactly like tree — generated `MgKey::F` carries float
+      bits no entry can ever use).
       Widening slice (2026-12-14): variable-carried
       Never-sided values widen by generated conversion
       functions at read-only Eq/`assert_eq` sites and at
