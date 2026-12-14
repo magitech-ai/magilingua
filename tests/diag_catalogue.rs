@@ -29,6 +29,21 @@ fn code_literals(text: &str) -> BTreeSet<String> {
     found
 }
 
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
 fn catalogue_is_the_only_home_for_code_literals() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -41,24 +56,33 @@ fn catalogue_is_the_only_home_for_code_literals() {
         "diag.rs code literals must be exactly ALL_CODES (the constants)"
     );
 
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&root)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+    let mut emission_text = String::new();
+    for path in &files {
         if path.file_name().is_some_and(|n| n == "diag.rs") {
             continue;
         }
-        if path.extension().is_some_and(|ext| ext == "rs") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let literals = code_literals(&text);
-            assert!(
-                literals.is_empty(),
-                "{} reintroduces string-literal codes {:?}; reference the diag constants instead",
-                path.display(),
-                literals
-            );
-        }
+        let text = std::fs::read_to_string(path).unwrap();
+        let literals = code_literals(&text);
+        assert!(
+            literals.is_empty(),
+            "{} reintroduces string-literal codes {:?}; reference the diag constants instead",
+            path.display(),
+            literals
+        );
+        emission_text.push_str(&text);
+    }
+
+    // The other drift direction: a catalogue entry nothing emits is
+    // dead weight that will rot. Every code must be referenced by at
+    // least one non-catalogue source file. (Dynamically assembled
+    // codes like format!("E{}", 606) evade any source scan; that is
+    // inherent and accepted — conventions plus review cover it.)
+    for code in &catalogue {
+        assert!(
+            emission_text.contains(code),
+            "{code} is in the catalogue but never emitted outside diag.rs"
+        );
     }
 }
