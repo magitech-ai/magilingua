@@ -154,6 +154,47 @@ fn run_native(program: &Program, checked: &Checked, policy: &Policy, entry: &Ent
     run_native_source(&source)
 }
 
+/// Inverse of the generated trap protocol's field escaping
+/// (`\\`, `\n`, `\r`, `\x1f`): generated messages may carry raw
+/// newlines/quotes (e.g. assert_eq renderings), which the
+/// line-based protocol must not pass through literally.
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('x') => {
+                // Consume the "1f" of \x1f when present.
+                let mut peeked = String::new();
+                for _ in 0..2 {
+                    if let Some(n) = chars.next() {
+                        peeked.push(n);
+                    }
+                }
+                if peeked == "1f" {
+                    out.push('\u{1f}');
+                } else {
+                    out.push('x');
+                    out.push_str(&peeked);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn run_native_source(source: &str) -> RunResult {
     // Unique temp dir per invocation: pid + timestamp + a
     // process-local counter (parallel test threads share a pid
@@ -286,12 +327,12 @@ fn run_native_source(source: &str) -> RunResult {
                     value: None,
                     trap: Some(Trap {
                         code: fields[0].to_string(),
-                        message: fields[1].to_string(),
+                        message: unescape_field(fields[1]),
                         span,
                         help: if fields[4].is_empty() {
                             None
                         } else {
-                            Some(fields[4].to_string())
+                            Some(unescape_field(fields[4]))
                         },
                     }),
                 });
@@ -495,8 +536,21 @@ fn mgh_write(st: &mut State, s: &str) -> R<()> {
 }
 fn mgh_str_int(v: i64) -> String { v.to_string() }
 fn mgh_str_bool(v: bool) -> String { v.to_string() }
+fn mgh_escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1f}' => out.push_str("\\x1f"),
+            other => out.push(other),
+        }
+    }
+    out
+}
 fn mgh_emit_trap(t: &MgTrap) {
-    eprintln!("MAGILINGUA_TRAP\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", t.code, t.message, t.start, t.end, t.help.as_deref().unwrap_or(""));
+    eprintln!("MAGILINGUA_TRAP\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", t.code, mgh_escape_field(&t.message), t.start, t.end, mgh_escape_field(t.help.as_deref().unwrap_or("")));
 }
 "#;
 
@@ -1252,7 +1306,14 @@ impl<'a> FnGen<'a> {
                         StrPart::Expr(inner) => {
                             let (e, ty) = self.gen_expr(inner, operand_ctx)?;
                             match ty {
-                                STy::Nil => fmt.push_str("nil"),
+                                STy::Nil => {
+                                    // Still evaluates the part
+                                    // (side effects/traps), like
+                                    // the tree walker; discarded.
+                                    let tmp = self.fresh("p");
+                                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                                    fmt.push_str("nil");
+                                }
                                 STy::Never => {
                                     let tmp = self.fresh("p");
                                     stmts.push_str(&format!("let {tmp} = {e}; "));
@@ -1505,11 +1566,11 @@ impl<'a> FnGen<'a> {
                 if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str) {
                     return Err(self.unsupported("`assert_eq` on these types", span));
                 }
-                // Tree messages render operands with debug()
-                // (strings quoted); Rust {:?} matches for the
-                // subset types (Int/Bool debug == display).
+                // Tree messages render operands with debug():
+                // strings are raw-quoted ("...") with NO escaping
+                // (unlike Rust {:?}); Int/Bool debug == display.
                 let (oa, ob) = if lt == STy::Str {
-                    ("{:?}", "{:?}")
+                    ("\\\"{}\\\"", "\\\"{}\\\"")
                 } else {
                     ("{}", "{}")
                 };

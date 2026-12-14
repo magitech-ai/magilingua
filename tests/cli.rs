@@ -2484,6 +2484,90 @@ fn native_engine_str_assert_eq_message() {
 }
 
 #[test]
+fn native_engine_interp_nil_part_evaluates() {
+    // Interpolation evaluates every part, including Nil-typed
+    // ones (side effects and traps preserved).
+    let dir = TempDir::new("native-interp-nil");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn boom() {\n print(\"before\")\n assert(false)\n}\nfn main() { print(f\"v={boom()}\") }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0503"), "got: {out}");
+    assert!(out.contains("before"), "got: {out}");
+
+    let file = dir.write(
+        "side.magilingua",
+        "fn side() {\n print(\"inner\")\n}\nfn main() { print(f\"a{side()}b\") }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "inner\nanilb\n");
+}
+
+#[test]
+fn native_engine_str_assert_eq_raw_quoting() {
+    // Tree assert_eq messages quote strings raw (no escaping);
+    // the charge boundary flips at the raw message length.
+    let dir = TempDir::new("native-str-rawquote");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { assert_eq(\"a\\\"b\", \"c\") }\n",
+    );
+    for (budget, code) in [("65", "E0704"), ("66", "E0503")] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "budget {budget}");
+        assert!(
+            stdout(&output).contains(code),
+            "budget {budget} expected {code}: {}",
+            stdout(&output)
+        );
+    }
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+            "--max-memory",
+            "1000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        stdout(&output).contains("assertion failed: \\\"a\\\"b\\\" != \\\"c\\\""),
+        "raw-quoted message expected: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
