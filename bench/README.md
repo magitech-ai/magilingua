@@ -5,8 +5,8 @@ Measured 2026-12-13 on the development machine (release build,
 
 | Program | Work | Command | Wall time |
 | --- | --- | --- | --- |
-| `fib.mica` | fib(25), ~150k calls | `mica run bench/fib.mica` | 0.09 s |
-| `sum.mica` | sum of range(0, 1_000_000) | `mica run bench/sum.mica --max-steps 100000000` | 0.51 s |
+| `fib.magilingua` | fib(25), ~150k calls | `magilingua run bench/fib.magilingua` | 0.09 s |
+| `sum.magilingua` | sum of range(0, 1_000_000) | `magilingua run bench/sum.magilingua --max-steps 100000000` | 0.51 s |
 
 Debug builds are roughly 5–7× slower (fib25: ~0.6 s).
 

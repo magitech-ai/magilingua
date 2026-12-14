@@ -1,4 +1,4 @@
-//! A tiny JSON writer. Mica deliberately has no third-party dependencies:
+//! A tiny JSON writer. Magilingua deliberately has no third-party dependencies:
 //! the toolchain that agents run on generated code should not itself carry a
 //! supply chain.
 

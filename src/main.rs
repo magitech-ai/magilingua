@@ -1,4 +1,4 @@
-//! The `mica` command line: check, run, test, describe, explain, fmt.
+//! The `magilingua` command line: check, run, test, describe, explain, fmt.
 //!
 //! Agent-first interface rules:
 //! - `--json` on every inspecting command emits one JSON object on stdout;
@@ -11,24 +11,24 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use mica::diag::{diagnostics_json, explain};
-use mica::fmt::format_program;
-use mica::json::Json;
-use mica::runtime::{Policy, run_main, run_test};
-use mica::{Loaded, describe_json, load, parse_effects, render_diagnostics};
+use magilingua::diag::{diagnostics_json, explain};
+use magilingua::fmt::format_program;
+use magilingua::json::Json;
+use magilingua::runtime::{Policy, run_main, run_test};
+use magilingua::{Loaded, describe_json, load, parse_effects, render_diagnostics};
 
 const VERSION: &str = "0.1.0";
 
 const USAGE: &str = "\
-mica — an agent-native programming language
+magilingua — an agent-native programming language
 
 usage:
-  mica run <file.mica> [options]        run fn main() under a capability policy
-  mica check <file.mica> [--json]       lex, parse, and type/effect-check
-  mica test <file.mica> [--json]        run every `test` block
-  mica describe <file.mica> [--json]    print the semantic interface
-  mica explain <CODE> [--json]          explain an error/warning code
-  mica fmt <file.mica> [--check|--write]  format (stdout by default)
+  magilingua run <file.magilingua> [options]        run fn main() under a capability policy
+  magilingua check <file.magilingua> [--json]       lex, parse, and type/effect-check
+  magilingua test <file.magilingua> [--json]        run every `test` block
+  magilingua describe <file.magilingua> [--json]    print the semantic interface
+  magilingua explain <CODE> [--json]          explain an error/warning code
+  magilingua fmt <file.magilingua> [--check|--write]  format (stdout by default)
 
 run/test options:
   --allow io,fs,time,rand|none          grant effects (run default: io; test default: all)
@@ -61,7 +61,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("error: {message}");
-            eprintln!("run `mica --help` for usage");
+            eprintln!("run `magilingua --help` for usage");
             ExitCode::from(2)
         }
     }
@@ -78,7 +78,7 @@ fn dispatch(argv: &[String]) -> Result<u8, String> {
             Ok(0)
         }
         "--version" | "-V" | "version" => {
-            println!("mica {VERSION}");
+            println!("magilingua {VERSION}");
             Ok(0)
         }
         "run" => cmd_run(&argv[1..]),
@@ -148,7 +148,7 @@ fn parse_options(args: &[String], start: usize) -> Result<(PathBuf, Options), St
         }
         i += 1;
     }
-    let file = file.ok_or("missing <file.mica> argument")?;
+    let file = file.ok_or("missing <file.magilingua> argument")?;
     Ok((file, opts))
 }
 
@@ -187,7 +187,7 @@ fn build_policy(opts: &Options, file: &Path, is_test: bool) -> Result<Policy, St
         Some(raw) => parse_effects(raw)?,
         None => {
             if is_test {
-                mica::types::KNOWN_EFFECTS
+                magilingua::types::KNOWN_EFFECTS
                     .iter()
                     .map(|e| e.to_string())
                     .collect()
@@ -404,7 +404,7 @@ fn cmd_describe(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-fn describe_human(checked: &mica::types::Checked) -> String {
+fn describe_human(checked: &magilingua::types::Checked) -> String {
     let mut out = String::new();
     if !checked.functions.is_empty() {
         out.push_str("functions:\n");
@@ -464,7 +464,7 @@ fn describe_human(checked: &mica::types::Checked) -> String {
     }
     let hash = format!(
         "{:016x}",
-        mica::json::fnv1a64(describe_json(checked).render().as_bytes())
+        magilingua::json::fnv1a64(describe_json(checked).render().as_bytes())
     );
     out.push_str(&format!("interface_hash: {hash}\n"));
     out
@@ -552,7 +552,7 @@ fn cmd_fmt(args: &[String]) -> Result<u8, String> {
             );
         } else if differs {
             eprintln!(
-                "{name}: not formatted (run `mica fmt {}` or `mica fmt --write {}`)",
+                "{name}: not formatted (run `magilingua fmt {}` or `magilingua fmt --write {}`)",
                 name, name
             );
         }

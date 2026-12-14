@@ -1,4 +1,4 @@
-//! The Mica surface AST. Every node carries an exact byte span: diagnostics,
+//! The Magilingua surface AST. Every node carries an exact byte span: diagnostics,
 //! contracts, and effect errors all point at the node that caused them.
 
 use crate::span::Span;

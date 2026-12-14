@@ -1,5 +1,5 @@
 #!/bin/sh
-# The mica quality gate: identical locally and in CI.
+# The magilingua quality gate: identical locally and in CI.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -8,15 +8,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 
 # The formatter must accept its own output for every shipped program.
-for f in examples/*.mica bench/*.mica; do
-    ./target/debug/mica fmt --check "$f" >/dev/null
+for f in examples/*.magilingua bench/*.magilingua; do
+    ./target/debug/magilingua fmt --check "$f" >/dev/null
 done
 
-# Smoke: every runnable example must run (effects.mica needs its grants).
-./target/debug/mica run examples/hello.mica >/dev/null
-./target/debug/mica run examples/fizzbuzz.mica >/dev/null
-./target/debug/mica run examples/contracts.mica >/dev/null
-./target/debug/mica test examples/contracts.mica >/dev/null
-./target/debug/mica run examples/effects.mica --allow io,fs --fs-root examples >/dev/null
+# Smoke: every runnable example must run (effects.magilingua needs its grants).
+./target/debug/magilingua run examples/hello.magilingua >/dev/null
+./target/debug/magilingua run examples/fizzbuzz.magilingua >/dev/null
+./target/debug/magilingua run examples/contracts.magilingua >/dev/null
+./target/debug/magilingua test examples/contracts.magilingua >/dev/null
+./target/debug/magilingua run examples/effects.magilingua --allow io,fs --fs-root examples >/dev/null
 
 echo "gate: all checks passed"

@@ -1,6 +1,6 @@
 //! Hand-written, deterministic lexer. No regex, no backtracking.
 //!
-//! Newlines are tokens because Mica terminates statements with them. Comments
+//! Newlines are tokens because Magilingua terminates statements with them. Comments
 //! are collected out-of-band so the parser never has to think about them and
 //! the formatter can preserve them.
 
@@ -155,7 +155,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.error(
                     "E0105",
-                    "semicolons are not part of Mica syntax",
+                    "semicolons are not part of Magilingua syntax",
                     Span::new(start, self.pos),
                 );
             }
@@ -166,7 +166,7 @@ impl<'a> Lexer<'a> {
                 }
                 self.error(
                     "E0101",
-                    "`&&` is not Mica syntax; use `and`",
+                    "`&&` is not Magilingua syntax; use `and`",
                     Span::new(start, self.pos),
                 );
             }
@@ -177,7 +177,7 @@ impl<'a> Lexer<'a> {
                 }
                 self.error(
                     "E0101",
-                    "`||` is not Mica syntax; use `or`",
+                    "`||` is not Magilingua syntax; use `or`",
                     Span::new(start, self.pos),
                 );
             }
@@ -189,7 +189,7 @@ impl<'a> Lexer<'a> {
                 } else {
                     self.error(
                         "E0101",
-                        "`!` is not Mica syntax; use `not`",
+                        "`!` is not Magilingua syntax; use `not`",
                         Span::new(start, self.pos),
                     );
                 }
@@ -297,7 +297,7 @@ impl<'a> Lexer<'a> {
                     Span::new(start, self.pos),
                 );
                 self.diagnostics.last_mut().unwrap().help = Some(
-                    "Mica source is ASCII punctuation plus UTF-8 text inside strings and comments."
+                    "Magilingua source is ASCII punctuation plus UTF-8 text inside strings and comments."
                         .to_string(),
                 );
             }
