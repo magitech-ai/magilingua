@@ -9,6 +9,7 @@ mod builtins;
 pub mod check;
 pub mod diag;
 pub mod fmt;
+pub(crate) mod fs_sandbox;
 pub mod json;
 pub mod lexer;
 pub mod parser;
