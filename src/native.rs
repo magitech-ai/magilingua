@@ -2485,7 +2485,7 @@ impl<'a> FnGen<'a> {
         }
         // Record constructors (alias to a record type) after
         // builtin/user-fn resolution, mirroring eval_call order.
-        if self.g.checked.functions.get(name).is_none()
+        if !self.g.checked.functions.contains_key(name)
             && let Some(Type::Record(fields_map)) = self.g.checked.aliases.get(name)
         {
             return self.gen_record_ctor(name, fields_map, args, span, operand_ctx);
