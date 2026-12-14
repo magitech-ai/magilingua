@@ -4364,6 +4364,51 @@ fn native_engine_list_containers_shared_enum_charge() {
 }
 
 #[test]
+fn native_engine_map_container_values() {
+    // Map values may be scalar lists, records, enums, or
+    // options (incl. pop results): on-demand display helpers,
+    // zipwise entrywise equality (shared NaN record values
+    // self-equal via the ptr_eq shortcut).
+    let dir = TempDir::new("native-map-values");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "type P = { v: Float }\n",
+            "enum E { A(Int), B }\n",
+            "fn show(m: Map<Str, P>) -> Str { str(m) }\n",
+            "fn main() {\n",
+            " let m = [\"a\": [1, 2], \"b\": []]\n",
+            " print(str(m))\n",
+            " print(str(m[\"a\"]))\n",
+            " let e = [1: E.A(9), 2: E.B]\n",
+            " print(str(e))\n",
+            " print(show([\"x\": P(v: 1.5)]))\n",
+            " let nan = 0.0 / 0.0\n",
+            " let shared = P(v: nan)\n",
+            " let a = [\"x\": shared]\n",
+            " let b = [\"x\": shared]\n",
+            " print(str(a == b))\n",
+            " print(str([\"x\": P(v: nan)] == [\"x\": P(v: nan)]))\n",
+            " assert_eq(a, b)\n",
+            " let mut m2: Map<Str, List<Int>> = [:]\n",
+            " set(m2, \"k\", [3])\n",
+            " print(str(get(m2, \"k\")))\n",
+            " print(\"ok\")\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[\"a\": [1, 2], \"b\": []]\n[1, 2]\n[1: E.A(9), 2: E.B]\n[\"x\": { v: 1.5 }]\ntrue\nfalse\nOption.Some([3])\nok\n"
+    );
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at
