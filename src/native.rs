@@ -1293,7 +1293,11 @@ impl<'a> Gen<'a> {
     /// (tree `charge_for` parity).
     fn size_call(&self, ty: &STy, place: &str) -> String {
         match ty {
-            STy::Str => format!("16 + {place}.len() as u64"),
+            // `(*place).len()` tolerates both owned places
+            // (size_call vars) and reference places (record
+            // fields, iterator items) — `&v.f_s.len()` would
+            // parse as `&(v.f_s.len())` and fail to cast.
+            STy::Str => format!("16 + (*{place}).len() as u64"),
             STy::Int | STy::Bool | STy::Float | STy::Nil | STy::Never => "16".to_string(),
             _ => {
                 self.need_size(ty);
@@ -1309,7 +1313,11 @@ impl<'a> Gen<'a> {
     /// `place` is an expr of type `&Ty`; `mg_seen` is in scope.
     fn size_of_expr(&self, ty: &STy, place: &str) -> String {
         match ty {
-            STy::Str => format!("16 + {place}.len() as u64"),
+            // `(*place).len()` tolerates both owned places
+            // (size_call vars) and reference places (record
+            // fields, iterator items) — `&v.f_s.len()` would
+            // parse as `&(v.f_s.len())` and fail to cast.
+            STy::Str => format!("16 + (*{place}).len() as u64"),
             STy::Int | STy::Bool | STy::Float | STy::Nil | STy::Never => "16".to_string(),
             _ => {
                 self.need_size(ty);

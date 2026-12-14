@@ -4196,6 +4196,7 @@ fn native_engine_list_containers_basics() {
         "prog.magilingua",
         concat!(
             "type P = { x: Int, xs: List<Str> }\n",
+            "type RS = { s: Str, n: Int }\n",
             "enum E { A(Int), B }\n",
             "fn main() {\n",
             " let mut xs = [[1, 2], [], [3]]\n",
@@ -4219,6 +4220,9 @@ fn native_engine_list_containers_basics() {
             " print(str(pop(rs)))\n",
             " let z = [[]]\n",
             " print(str(z))\n",
+            " let mut rss = [RS(s: \"hello\", n: 1)]\n",
+            " print(str(pop(rss)))\n",
+            " print(str([RS(s: \"a\", n: 2)] + [RS(s: \"b\", n: 3)]))\n",
             "}\n",
         ),
     );
@@ -4229,7 +4233,7 @@ fn native_engine_list_containers_basics() {
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(
         stdout(&output),
-        "[[1, 2], [], [3]]\nList<List<Int>>\nOption.Some([3])\n[[1, 2, 99], []]\n[{ x: 1, xs: [\"a\"] }, { x: 2, xs: [] }]\nList<Record>\n[\"a\"]\n1\n2\n[E.A(1), E.B]\n[Option.Some(1), Option.None]\nList<Option>\nOption.Some({ x: 9, xs: [\"z\"] })\n[[]]\n"
+        "[[1, 2], [], [3]]\nList<List<Int>>\nOption.Some([3])\n[[1, 2, 99], []]\n[{ x: 1, xs: [\"a\"] }, { x: 2, xs: [] }]\nList<Record>\n[\"a\"]\n1\n2\n[E.A(1), E.B]\n[Option.Some(1), Option.None]\nList<Option>\nOption.Some({ x: 9, xs: [\"z\"] })\n[[]]\nOption.Some({ n: 1, s: \"hello\" })\n[{ n: 2, s: \"a\" }, { n: 3, s: \"b\" }]\n"
     );
 }
 
