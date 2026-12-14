@@ -1117,3 +1117,24 @@ fn deep_enum_print_is_bounded() {
     assert!(text.ends_with("done\n"), "got: {text:.100}");
     assert!(!text.contains("Leaf"), "leaf past the bound must be elided");
 }
+
+#[test]
+fn deep_value_teardown_completes() {
+    // A 100k-deep value built within the step budget must not
+    // abort the process while the interpreter drops it at
+    // shutdown (buffered output would be lost without the
+    // iterative teardown).
+    let dir = TempDir::new("deep-teardown");
+    let file = dir.write(
+        "prog.magilingua",
+        "enum T { Leaf(Int), Node(T) }\nfn main() {\n let mut a = T.Leaf(0)\n let mut i = 0\n while i < 100000 {\n  a = T.Node(a)\n  i = i + 1\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "deep teardown must complete, got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "done\n");
+}

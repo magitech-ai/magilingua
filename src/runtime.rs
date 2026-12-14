@@ -382,6 +382,47 @@ fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
     }
 }
 
+/// Iteratively tear down owned values so dropping them never
+/// recurses: uniquely-owned containers are unwrapped and their
+/// children pushed onto the worklist (each `Rc` then drops
+/// shallow); still-shared containers just lose our reference.
+/// Cycles (a list containing itself) leak by design — their
+/// refcounts never reach zero — bounded by the allocation budget
+/// that charged their construction. This is the interpreter
+/// shutdown path for frames/globals: without it, dropping a
+/// ~100k-deep value recursed in `Drop` and aborted the process
+/// during teardown, losing buffered output.
+fn teardown_owned_values(roots: Vec<Value>) {
+    let mut stack = roots;
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::List(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    stack.extend(cell.into_inner());
+                }
+            }
+            Value::Map(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    stack.extend(cell.into_inner().into_values());
+                }
+            }
+            Value::Record(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    stack.extend(cell.into_inner().into_values());
+                }
+            }
+            Value::Enum { payload, .. } => {
+                if let Ok(values) = Rc::try_unwrap(payload) {
+                    stack.extend(values);
+                }
+            }
+            Value::Option(Some(inner)) => stack.push(*inner),
+            Value::Result(_, inner) => stack.push(*inner),
+            _ => {}
+        }
+    }
+}
+
 fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<bool, Control> {
     if depth > 512 {
         return Err(Control::Trap(Trap::new(
@@ -545,39 +586,28 @@ pub fn run_main(program: &Program, checked: &Checked, policy: Policy) -> RunResu
         };
     }
     let mut interp = Interpreter::new(program, checked, policy);
-    match interp.boot() {
-        Ok(()) => {}
-        Err(trap) => {
-            return RunResult {
-                output: interp.output,
-                value: None,
-                trap: Some(trap),
-            };
-        }
-    }
-    if !interp.functions.contains_key("main") {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(Trap {
+    let (value, trap) = match interp.boot() {
+        Err(trap) => (None, Some(trap)),
+        Ok(()) if !interp.functions.contains_key("main") => (
+            None,
+            Some(Trap {
                 code: E0308.to_string(),
                 message: "`main` is not defined".to_string(),
                 span: None,
                 help: Some("Add `fn main() { ... }` or use `magilingua test`.".to_string()),
             }),
-        };
-    }
-    match interp.call_function("main", Vec::new(), Span::point(0)) {
-        Ok(value) => RunResult {
-            output: interp.output,
-            value: Some(value),
-            trap: None,
+        ),
+        Ok(()) => match interp.call_function("main", Vec::new(), Span::point(0)) {
+            Ok(value) => (Some(value), None),
+            Err(control) => (None, Some(control_into_trap(control, Span::point(0)))),
         },
-        Err(control) => RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(control_into_trap(control, Span::point(0))),
-        },
+    };
+    let output = std::mem::take(&mut interp.output);
+    interp.teardown_values();
+    RunResult {
+        output,
+        value,
+        trap,
     }
 }
 
@@ -599,41 +629,44 @@ pub fn run_test(
         };
     }
     let mut interp = Interpreter::new(program, checked, policy);
-    if let Err(trap) = interp.boot() {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(trap),
-        };
-    }
-    let decl = program.items.iter().find_map(|item| match item {
-        Item::Test(t) if t.name == test_name => Some(t),
-        _ => None,
-    });
-    let Some(decl) = decl else {
-        return RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(Trap {
-                code: E0301.to_string(),
-                message: format!("test `{test_name}` does not exist"),
-                span: None,
-                help: None,
-            }),
-        };
+    let (value, trap) = match interp.boot() {
+        Err(trap) => (None, Some(trap)),
+        Ok(()) => {
+            match program.items.iter().find_map(|item| match item {
+                Item::Test(t) if t.name == test_name => Some(t),
+                _ => None,
+            }) {
+                None => (
+                    None,
+                    Some(Trap {
+                        code: E0301.to_string(),
+                        message: format!("test `{test_name}` does not exist"),
+                        span: None,
+                        help: None,
+                    }),
+                ),
+                Some(decl) => {
+                    let old_frames = std::mem::replace(&mut interp.env, vec![BTreeMap::new()]);
+                    teardown_owned_values(
+                        old_frames
+                            .into_iter()
+                            .flat_map(|frame| frame.into_values())
+                            .collect(),
+                    );
+                    match interp.exec_block(&decl.body, true) {
+                        Ok(_) | Err(Control::Return(_)) => (Some(Value::Nil), None),
+                        Err(control) => (None, Some(control_into_trap(control, decl.body.span))),
+                    }
+                }
+            }
+        }
     };
-    interp.env = vec![BTreeMap::new()];
-    match interp.exec_block(&decl.body, true) {
-        Ok(_) | Err(Control::Return(_)) => RunResult {
-            output: interp.output,
-            value: Some(Value::Nil),
-            trap: None,
-        },
-        Err(control) => RunResult {
-            output: interp.output,
-            value: None,
-            trap: Some(control_into_trap(control, decl.body.span)),
-        },
+    let output = std::mem::take(&mut interp.output);
+    interp.teardown_values();
+    RunResult {
+        output,
+        value,
+        trap,
     }
 }
 
@@ -698,6 +731,18 @@ impl<'a> Interpreter<'a> {
     /// bytes: it bounds allocation work and growth together, and
     /// is deliberately conservative for shared/reused values.
     /// Scalar temporaries are bounded by the step budget instead.
+    /// Flatten-drop every value reachable from frames and globals
+    /// before the interpreter itself drops (see
+    /// `teardown_owned_values`). Output is taken by callers first.
+    fn teardown_values(&mut self) {
+        let mut roots: Vec<Value> = Vec::new();
+        for frame in self.env.drain(..) {
+            roots.extend(frame.into_values());
+        }
+        roots.extend(std::mem::take(&mut self.globals).into_values());
+        teardown_owned_values(roots);
+    }
+
     fn charge(&mut self, bytes: u64, span: Span) -> Result<(), Control> {
         self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
         if self.alloc_bytes > self.policy.max_alloc_bytes {
@@ -753,13 +798,23 @@ impl<'a> Interpreter<'a> {
         self.env.push(BTreeMap::new());
     }
 
+    /// Pop the top frame, flatten-dropping its bindings: a frame
+    /// can hold a uniquely-owned deep value whose recursive Drop
+    /// would overflow the stack here, mid-execution, long before
+    /// run_main's shutdown teardown could run.
     fn pop_scope(&mut self) {
-        self.env.pop();
+        if let Some(frame) = self.env.pop() {
+            teardown_owned_values(frame.into_values().collect());
+        }
     }
 
     fn bind(&mut self, name: &str, value: Value) {
-        if let Some(frame) = self.env.last_mut() {
-            frame.insert(name.to_string(), value);
+        let replaced = self
+            .env
+            .last_mut()
+            .map(|frame| frame.insert(name.to_string(), value));
+        if let Some(Some(old)) = replaced {
+            teardown_owned_values(vec![old]);
         }
     }
 
@@ -775,7 +830,10 @@ impl<'a> Interpreter<'a> {
     fn assign(&mut self, name: &str, value: Value) -> bool {
         for frame in self.env.iter_mut().rev() {
             if frame.contains_key(name) {
-                frame.insert(name.to_string(), value);
+                let replaced = frame.insert(name.to_string(), value);
+                if let Some(old) = replaced {
+                    teardown_owned_values(vec![old]);
+                }
                 return true;
             }
         }
@@ -2205,5 +2263,28 @@ mod alloc_tests {
         assert_eq!(charged_size(&outer, &mut HashSet::new()), 72);
         assert_eq!(charged_size(&Value::str("abcd"), &mut HashSet::new()), 20);
         assert_eq!(charged_size(&Value::Nil, &mut HashSet::new()), 16);
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn teardown_deep_rc_chain_does_not_recurse() {
+        let mut deep = Value::Int(0);
+        for _ in 0..100_000 {
+            deep = Value::list(vec![deep]);
+        }
+        teardown_owned_values(vec![deep]);
+    }
+
+    #[test]
+    fn teardown_cyclic_value_terminates() {
+        let cyclic = Value::list(vec![Value::Int(1)]);
+        if let Value::List(items) = &cyclic {
+            items.borrow_mut().push(cyclic.clone());
+        }
+        teardown_owned_values(vec![cyclic]);
     }
 }
