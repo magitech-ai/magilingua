@@ -4922,6 +4922,191 @@ fn native_engine_float_map_keys() {
 }
 
 #[test]
+fn native_engine_fs_builtins() {
+    // read_file/write_file in the generated binary: sandboxed
+    // under --fs-root with the tree walker's E0703 escape
+    // traps, Err(io message) results, parent creation on
+    // write, and the fs effect gate — all matching tree.
+    let dir = TempDir::new("native-fs");
+    dir.write("data.txt", "hello\n");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            "    match read_file(\"data.txt\") {\n",
+            "        Result.Ok(t) => print(t),\n",
+            "        Result.Err(e) => print(f\"err:{e}\"),\n",
+            "    }\n",
+            "    match read_file(\"missing.txt\") {\n",
+            "        Result.Ok(t) => print(t),\n",
+            "        Result.Err(e) => print(f\"err:{e}\"),\n",
+            "    }\n",
+            "    match write_file(\"no/dir/out.txt\", \"content\") {\n",
+            "        Result.Ok(_) => print(\"wrote\"),\n",
+            "        Result.Err(e) => print(f\"werr:{e}\"),\n",
+            "    }\n",
+            "    match read_file(\"no/dir/out.txt\") {\n",
+            "        Result.Ok(t) => print(t),\n",
+            "        Result.Err(e) => print(f\"rerr:{e}\"),\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--allow",
+            "io,fs",
+            "--fs-root",
+            dir.path().to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "hello\n\nerr:No such file or directory (os error 2)\nwrote\ncontent\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("no/dir/out.txt")).unwrap(),
+        "content"
+    );
+
+    // Escape traps E0703 at the call span; denial traps E0401.
+    for (tag, src, code) in [
+        (
+            "escape",
+            "fn main() {\n match read_file(\"../outside.txt\") {\n  Result.Ok(t) => print(t),\n  Result.Err(e) => print(f\"err:{e}\"),\n }\n}\n",
+            "E0703",
+        ),
+        (
+            "denied",
+            "fn main() {\n match read_file(\"data.txt\") {\n  Result.Ok(t) => print(t),\n  Result.Err(e) => print(f\"err:{e}\"),\n }\n}\n",
+            "E0401",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let allow = if tag == "denied" { "io" } else { "io,fs" };
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--allow",
+                allow,
+                "--fs-root",
+                dir.path().to_str().unwrap(),
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains(code),
+            "{tag} expected {code}: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn native_engine_string_numeric_builtins() {
+    // The pure string/numeric builtin surface (trim, contains,
+    // starts_with, ends_with, chars, parse_int, parse_float,
+    // abs, min, max) plus panic/clock_ms/rand_int with the
+    // deterministic seed — all matching tree exactly.
+    let dir = TempDir::new("native-builtins2");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() {\n",
+            " let padded = \"  hi  \"\n",
+            " print(f\"[{trim(padded)}]\")\n",
+            " print(str(contains(\"hello\", \"ell\")))\n",
+            " print(str(starts_with(\"hello\", \"he\")))\n",
+            " print(str(ends_with(\"hello\", \"lo\")))\n",
+            " print(str(chars(\"héllo\")))\n",
+            " print(str(parse_int(\" 42 \")))\n",
+            " print(str(parse_int(\"abc\")))\n",
+            " print(str(parse_float(\"1.5\")))\n",
+            " print(str(parse_float(\"inf\")))\n",
+            " print(str(abs(-5)))\n",
+            " print(str(abs(-5.5)))\n",
+            " print(str(min(3, 7)))\n",
+            " print(str(max(3, 7)))\n",
+            " print(str(min(2.5, 1.5)))\n",
+            " print(str(rand_int(0, 100)))\n",
+            " print(str(rand_int(0, 100)))\n",
+            " print(type_of(clock_ms()))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--allow",
+            "io,fs,time,rand",
+            "--seed",
+            "42",
+        ],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(
+        stdout(&output),
+        "[hi]\ntrue\ntrue\ntrue\n[\"h\", \"é\", \"l\", \"l\", \"o\"]\nOption.Some(42)\nOption.None\nOption.Some(1.5)\nOption.None\n5\n5.5\n3\n7\n1.5\n0\n98\nInt\n"
+    );
+
+    // panic traps E0605 with the message; rand range and
+    // effect denials trap identically.
+    for (tag, src, needle) in [
+        ("panic", "fn main() { panic(\"boom\") }\n", "E0605"),
+        (
+            "rand-range",
+            "fn main() { print(str(rand_int(5, 5))) }\n",
+            "requires low < high, found [5, 5)",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--allow",
+                "io,fs,time,rand",
+                "--json",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains(needle),
+            "{tag} expected {needle}: {}",
+            stdout(&output)
+        );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{tag} leaked a rustc dump: {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
 fn deep_value_teardown_completes() {
     // A 100k-deep value built within the step budget must not
     // abort the process while the interpreter drops it at

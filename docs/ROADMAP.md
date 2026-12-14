@@ -294,6 +294,19 @@ ease. Nothing here is implied to exist today.
       Identity-preserving for unchanged subtrees, so
       shared-payload equalities keep their `ptr_eq`
       shortcuts. Ununifiable mixes still fail closed E0705.
+      Fs slice (2026-12-14): `read_file`/`write_file` run in
+      the generated binary via a port of the tree walker's
+      dirfd-anchored sandbox (same E0703 escapes, io-error
+      `Err` strings, parent creation, and charges). A
+      configured library host still rejects fail-closed
+      (previous slice) — the binary cannot consult it. The
+      remaining pure builtins (`trim`, `contains`, `starts_/
+      ends_with`, `chars`, `parse_int`/`parse_float`, `abs`,
+      `min`/`max`, `panic`) and the deterministic core
+      (`clock_ms`, seeded `rand_int` xorshift64*) are also
+      implemented, completing the builtin surface on all
+      three engines (gate smoke runs every example on
+      tree/vm/native).
       Recursive enum types (self- or mutually-recursive
       payloads) fail closed E0705 at the registry gate:
       codegen recursion over payload types would not
