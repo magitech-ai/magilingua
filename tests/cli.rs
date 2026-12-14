@@ -572,6 +572,75 @@ fn explain_known_and_unknown_codes() {
 }
 
 #[test]
+fn block_scope_shadowing_does_not_leak() {
+    // Pins the single executor's scope discipline: bindings made
+    // inside a block frame must not leak into the enclosing scope
+    // (removing exec_block's pop_scope flips the second print to 2).
+    let dir = TempDir::new("block-scope");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let x = 1\n if true {\n  let x = 2\n  print(str(x))\n }\n print(str(x))\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "2\n1\n");
+}
+
+#[test]
+fn loop_tail_break_and_continue_reach_the_loop() {
+    // Regression (found by differential review of PR #12): on the old
+    // dual-channel runtime, break/continue raised from a loop body's
+    // tail expression never converted back to loop signals — valid,
+    // checker-clean programs trapped E0606 (or silently broke the
+    // outer loop). The single-channel executor propagates them.
+    let dir = TempDir::new("loop-tail-break");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut i = 0\n while i < 10 {\n  i = i + 1\n  if i == 3 { break } else { print(str(i)) }\n }\n print(\"done\")\n print(str(i))\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "1\n2\ndone\n3\n");
+
+    let file = dir.write(
+        "prog2.magilingua",
+        "fn main() {\n let mut i = 0\n while i < 5 {\n  i = i + 1\n  if i % 2 == 0 { continue } else { print(str(i)) }\n }\n print(\"done\")\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "1\n3\n5\ndone\n");
+}
+
+#[test]
+fn nested_loop_tail_break_only_breaks_inner() {
+    // Worst case of the same old bug: tail break in an inner loop
+    // silently broke the OUTER loop on the old runtime.
+    let dir = TempDir::new("loop-tail-nested");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() {\n let mut i = 0\n while i < 3 {\n  i = i + 1\n  let mut j = 0\n  while j < 10 {\n   j = j + 1\n   if j == 3 { break } else { print(str(j)) }\n  }\n  print(str(i))\n }\n}\n",
+    );
+    let output = run(&["run", file.to_str().unwrap()], dir.path());
+    assert!(
+        output.status.success(),
+        "got: {} {}",
+        stdout(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "1\n2\n1\n1\n2\n2\n1\n2\n3\n");
+}
+
+#[test]
 fn deep_equality_traps_e0607() {
     let dir = TempDir::new("deep-eq");
     let file = dir.write(
