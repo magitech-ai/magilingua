@@ -82,9 +82,16 @@ ease. Nothing here is implied to exist today.
 
 ## v0.3 — performance
 
-- [ ] Bytecode VM behind the same checker/policy, benchmarked against
-      the interpreter numbers in `bench/README.md`; the interpreter
-      remains as the reference oracle for differential tests.
+- [x] Bytecode VM behind the same checker/policy, benchmarked
+      against the interpreter numbers in `bench/README.md`; the
+      interpreter remains as the reference oracle. `--engine vm`
+      compiles the checked AST to bytecode (explicit frames, no
+      Rust recursion for calls/loops) sharing builtin execution
+      and every charge/trap shape; verified by 86 differential
+      probes vs the tree walker (identical output/traps/budgets,
+      only step-trap *points* may differ) plus permanent
+      `vm_engine_*` tests. Release bench (2026-12-14, medians):
+      sum 0.41 s → 0.29 s, fib 0.10 s → 0.08 s (VM).
 - [x] Lazy `range` in `for` (no materialization): `for i in
       range(a, b)` evaluates bounds once and iterates directly
       (one tick per iteration, no allocation charge), while the

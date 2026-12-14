@@ -49,7 +49,10 @@ and protecting secrets the operator deliberately placed inside
    any single run. The `range(a, b)` builtin ticks and charges per
    element while materializing its list; `for` over `range(...)`
    iterates lazily (one tick per iteration, nothing materialized
-   or charged beyond scalar temporaries).
+   or charged beyond scalar temporaries). Both engines (tree
+   walker, `--engine vm`) enforce the same budgets and charges;
+   only step-trap *points* differ (per-evaluation vs
+   per-instruction ticks).
 6. **Determinism.** `rand_int` uses xorshift64* seeded by `--seed`
    (default fixed), so any run is reproducible from (source, policy, seed).
    `clock_ms` is the only nondeterministic builtin and is `time`-gated.

@@ -17,6 +17,7 @@ pub mod runtime;
 pub mod span;
 pub mod token;
 pub mod types;
+pub(crate) mod vm;
 
 use std::collections::BTreeSet;
 
