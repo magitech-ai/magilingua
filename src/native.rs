@@ -4,9 +4,11 @@
 //! subprocess, mapping its trap protocol back to `RunResult`.
 //!
 //! Bounded subset (fail-closed outside it, E0705): `Int`/`Bool`/
-//! `Nil` values only, user function calls, while/for-range loops,
-//! if/match on scalars, `print`/`str`/`assert`/`assert_eq`
-//! builtins, and contracts. The tree walker and VM remain the
+//! `Nil`/`Str` values (owned `String`s; reads clone, since
+//! Magilingua values are shared), user function calls,
+//! while/for-range loops, if/match on scalars, `print`/`str`/
+//! `len`(Str)/`type_of`/`assert`/`assert_eq` builtins, string
+//! interpolation, and contracts. The tree walker and VM remain the
 //! differential oracles; generated-code trap *points* for the
 //! step budget follow the native tick policy (per arithmetic
 //! op, per call, per loop iteration), the same documented
@@ -35,9 +37,10 @@ enum STy {
     /// Diverging expression (return/break-terminated block);
     /// unifies with any expected type, binds without annotation.
     Never,
-    /// A string literal / `str()` result: usable only as a
-    /// `print`/`str` argument, never bindable in the subset.
-    StrLit,
+    /// Owned string values (literals, `str()` results,
+    /// concatenation). Reads clone (generated code is owned;
+    /// Magilingua values are shared/immutable).
+    Str,
 }
 
 impl STy {
@@ -47,12 +50,13 @@ impl STy {
             STy::Bool => "bool",
             STy::Nil => "()",
             STy::Never => "!",
-            STy::StrLit => "&str",
+            STy::Str => "String",
         }
     }
     fn default_expr(self) -> &'static str {
         match self {
-            STy::Int | STy::StrLit => "0",
+            STy::Int => "0",
+            STy::Str => "String::new()",
             STy::Bool => "false",
             STy::Nil | STy::Never => "()",
         }
@@ -64,6 +68,7 @@ fn subset_ty(ty: &Type) -> Option<STy> {
         Type::Int => Some(STy::Int),
         Type::Bool => Some(STy::Bool),
         Type::Nil => Some(STy::Nil),
+        Type::Str => Some(STy::Str),
         _ => None,
     }
 }
@@ -147,6 +152,47 @@ fn run_native(program: &Program, checked: &Checked, policy: &Policy, entry: &Ent
         }
     };
     run_native_source(&source)
+}
+
+/// Inverse of the generated trap protocol's field escaping
+/// (`\\`, `\n`, `\r`, `\x1f`): generated messages may carry raw
+/// newlines/quotes (e.g. assert_eq renderings), which the
+/// line-based protocol must not pass through literally.
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('x') => {
+                // Consume the "1f" of \x1f when present.
+                let mut peeked = String::new();
+                for _ in 0..2 {
+                    if let Some(n) = chars.next() {
+                        peeked.push(n);
+                    }
+                }
+                if peeked == "1f" {
+                    out.push('\u{1f}');
+                } else {
+                    out.push('x');
+                    out.push_str(&peeked);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn run_native_source(source: &str) -> RunResult {
@@ -281,12 +327,12 @@ fn run_native_source(source: &str) -> RunResult {
                     value: None,
                     trap: Some(Trap {
                         code: fields[0].to_string(),
-                        message: fields[1].to_string(),
+                        message: unescape_field(fields[1]),
                         span,
                         help: if fields[4].is_empty() {
                             None
                         } else {
-                            Some(fields[4].to_string())
+                            Some(unescape_field(fields[4]))
                         },
                     }),
                 });
@@ -490,8 +536,21 @@ fn mgh_write(st: &mut State, s: &str) -> R<()> {
 }
 fn mgh_str_int(v: i64) -> String { v.to_string() }
 fn mgh_str_bool(v: bool) -> String { v.to_string() }
+fn mgh_escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1f}' => out.push_str("\\x1f"),
+            other => out.push(other),
+        }
+    }
+    out
+}
 fn mgh_emit_trap(t: &MgTrap) {
-    eprintln!("MAGILINGUA_TRAP\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", t.code, t.message, t.start, t.end, t.help.as_deref().unwrap_or(""));
+    eprintln!("MAGILINGUA_TRAP\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", t.code, mgh_escape_field(&t.message), t.start, t.end, mgh_escape_field(t.help.as_deref().unwrap_or("")));
 }
 "#;
 
@@ -948,12 +1007,6 @@ impl<'a> FnGen<'a> {
                 name, value, span, ..
             } => {
                 let (e, ty) = self.gen_expr(value, operand_ctx)?;
-                if ty == STy::StrLit {
-                    return Err(self.unsupported(
-                        "binding Str values (native subset is Int/Bool/Nil)",
-                        value.span,
-                    ));
-                }
                 let out = if ty == STy::Never {
                     format!("let mut v_{name} = {e};")
                 } else {
@@ -1167,12 +1220,12 @@ impl<'a> FnGen<'a> {
             ExprKind::Bool(v) => Ok((v.to_string(), STy::Bool)),
             ExprKind::Str(s) => Ok((
                 format!(
-                    "{{ mgh_charge(st, {}, {}, {})?; {s:?} }}",
+                    "{{ mgh_charge(st, {}, {}, {})?; {s:?}.to_string() }}",
                     16 + s.len(),
                     expr.span.start,
                     expr.span.end
                 ),
-                STy::StrLit,
+                STy::Str,
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
             ExprKind::Path(path) => {
@@ -1181,9 +1234,19 @@ impl<'a> FnGen<'a> {
                 }
                 let name = &path[0];
                 if let Some(ty) = self.lookup(name) {
-                    Ok((format!("v_{name}"), ty))
+                    let place = if ty == STy::Str {
+                        format!("v_{name}.clone()")
+                    } else {
+                        format!("v_{name}")
+                    };
+                    Ok((place, ty))
                 } else if let Some(ty) = self.g.globals_ty.get(name) {
-                    Ok((format!("st.g_{name}"), *ty))
+                    let place = if *ty == STy::Str {
+                        format!("st.g_{name}.clone()")
+                    } else {
+                        format!("st.g_{name}")
+                    };
+                    Ok((place, *ty))
                 } else {
                     Err(self.unsupported(
                         &format!("resolving the name `{name}` as a value"),
@@ -1228,6 +1291,58 @@ impl<'a> FnGen<'a> {
                 Ok((format!("if ({c}) {then_s} else {else_s}"), ty))
             }
             ExprKind::Match(scrutinee, arms) => self.gen_match(scrutinee, arms, expr.span, ctx),
+            ExprKind::Interp(parts) => {
+                // String interpolation: parts evaluate in order
+                // into temps; the built string is charged at its
+                // size (tree parity). Nil renders as "nil".
+                let mut fmt = String::new();
+                let mut temps: Vec<String> = Vec::new();
+                let mut stmts = String::new();
+                for part in parts {
+                    match part {
+                        StrPart::Text(text) => {
+                            fmt.push_str(&text.replace('{', "{{").replace('}', "}}"));
+                        }
+                        StrPart::Expr(inner) => {
+                            let (e, ty) = self.gen_expr(inner, operand_ctx)?;
+                            match ty {
+                                STy::Nil => {
+                                    // Still evaluates the part
+                                    // (side effects/traps), like
+                                    // the tree walker; discarded.
+                                    let tmp = self.fresh("p");
+                                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                                    fmt.push_str("nil");
+                                }
+                                STy::Never => {
+                                    let tmp = self.fresh("p");
+                                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                                }
+                                _ => {
+                                    let tmp = self.fresh("p");
+                                    stmts.push_str(&format!("let {tmp} = {e}; "));
+                                    fmt.push_str("{}");
+                                    temps.push(tmp);
+                                }
+                            }
+                        }
+                    }
+                }
+                let stmp = self.fresh("s");
+                Ok((
+                    format!(
+                        "{{ {stmts}let {stmp} = format!({fmt:?}{args}); mgh_charge(st, 16 + {stmp}.len() as u64, {}, {})?; {stmp} }}",
+                        expr.span.start,
+                        expr.span.end,
+                        args = if temps.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", {}", temps.join(", "))
+                        }
+                    ),
+                    STy::Str,
+                ))
+            }
             ExprKind::Block(block) => {
                 if ctx.in_contract {
                     return Err(self.unsupported("blocks in contracts", expr.span));
@@ -1260,15 +1375,15 @@ impl<'a> FnGen<'a> {
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Eq | BinOp::Ne => {
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool) {
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str) {
                     return Err(self.unsupported("comparison of these types", span));
                 }
                 let sym = if op == BinOp::Eq { "==" } else { "!=" };
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lt != STy::Int || rt != STy::Int {
-                    return Err(self.unsupported("ordering of non-Int operands", span));
+                if !matches!((lt, rt), (STy::Int, STy::Int) | (STy::Str, STy::Str)) {
+                    return Err(self.unsupported("ordering of these operands", span));
                 }
                 let sym = match op {
                     BinOp::Lt => "<",
@@ -1277,6 +1392,19 @@ impl<'a> FnGen<'a> {
                     _ => ">=",
                 };
                 Ok((format!("({l} {sym} {r})"), STy::Bool))
+            }
+            BinOp::Add if lt == STy::Str && rt == STy::Str => {
+                // Concatenation: operands eval left-to-right into
+                // temps, result charged at its size (tree parity).
+                let lt2 = self.fresh("l");
+                let rt2 = self.fresh("r");
+                let mt = self.fresh("s");
+                Ok((
+                    format!(
+                        "{{ let {lt2} = {l}; let {rt2} = {r}; let mut {mt} = {lt2}; {mt}.push_str(&{rt2}); mgh_charge(st, 16 + {mt}.len() as u64, {s}, {e})?; {mt} }}"
+                    ),
+                    STy::Str,
+                ))
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                 if lt != STy::Int || rt != STy::Int {
@@ -1382,7 +1510,7 @@ impl<'a> FnGen<'a> {
             Builtin::Print => {
                 let _ = one_arg(self)?;
                 let (ae, aty) = one_arg(self)?;
-                if aty != STy::StrLit {
+                if aty != STy::Str {
                     return Err(self.unsupported(
                         "`print` of a non-string expression (use `str(...)`)",
                         args[0].value.span,
@@ -1408,13 +1536,13 @@ impl<'a> FnGen<'a> {
                     STy::Int => format!("mgh_str_int({at})"),
                     STy::Bool => format!("mgh_str_bool({at})"),
                     STy::Nil | STy::Never => "\"nil\".to_string()".to_string(),
-                    STy::StrLit => format!("{at}.to_string()"),
+                    STy::Str => format!("{at}.to_string()"),
                 };
                 Ok((
                     format!(
                         "{{ let {at} = {ae}; let {st2} = {rendered}; mgh_charge(st, 16 + {st2}.len() as u64, {s}, {e})?; {st2} }}"
                     ),
-                    STy::StrLit,
+                    STy::Str,
                 ))
             }
             Builtin::Assert => {
@@ -1435,14 +1563,55 @@ impl<'a> FnGen<'a> {
                 }
                 let (le, lt) = self.gen_expr(&args[0].value, operand_ctx)?;
                 let (re, rt) = self.gen_expr(&args[1].value, operand_ctx)?;
-                if lt != rt || !matches!(lt, STy::Int | STy::Bool) {
+                if lt != rt || !matches!(lt, STy::Int | STy::Bool | STy::Str) {
                     return Err(self.unsupported("`assert_eq` on these types", span));
                 }
+                // Tree messages render operands with debug():
+                // strings are raw-quoted ("...") with NO escaping
+                // (unlike Rust {:?}); Int/Bool debug == display.
+                let (oa, ob) = if lt == STy::Str {
+                    ("\\\"{}\\\"", "\\\"{}\\\"")
+                } else {
+                    ("{}", "{}")
+                };
                 Ok((
                     format!(
-                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {{}} != {{}}\", mg_a, mg_b); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
+                        "{{ let mg_a = {le}; let mg_b = {re}; if mg_a != mg_b {{ let mg_m = format!(\"assertion failed: {oa} != {ob}\", mg_a, mg_b); mgh_charge(st, mg_m.len() as u64, {s}, {e})?; return Err(MgTrap::coded({E0503:?}, mg_m, {s}, {e}, None)); }} mgh_charge(st, 16, {s}, {e})?; () }}"
                     ),
                     STy::Nil,
+                ))
+            }
+            Builtin::Len => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(
+                        self.unsupported("`len` of a non-Str (native subset)", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_charge(st, 16, {s}, {e})?; {at}.chars().count() as i64 }}"
+                    ),
+                    STy::Int,
+                ))
+            }
+            Builtin::TypeOf => {
+                let (ae, aty) = one_arg(self)?;
+                let label = match aty {
+                    STy::Int => "Int",
+                    STy::Bool => "Bool",
+                    STy::Nil => "Nil",
+                    STy::Str => "Str",
+                    STy::Never => "Never",
+                };
+                let at = self.fresh("a");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_charge(st, {}, {s}, {e})?; {label:?}.to_string() }}",
+                        16 + label.len()
+                    ),
+                    STy::Str,
                 ))
             }
             other => Err(self.unsupported(&format!("builtin `{}`", other.name()), span)),
@@ -1462,7 +1631,7 @@ impl<'a> FnGen<'a> {
             in_contract: ctx.in_contract,
         };
         let (se, sty) = self.gen_expr(scrutinee, operand_ctx)?;
-        if !matches!(sty, STy::Int | STy::Bool) {
+        if !matches!(sty, STy::Int | STy::Bool | STy::Str) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));
         }
         let tmp = self.fresh("scrut");

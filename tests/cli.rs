@@ -2239,15 +2239,18 @@ fn native_engine_traps_match_tree() {
 fn native_engine_ineligible_programs_fail_closed() {
     let dir = TempDir::new("native-ineligible");
     for (tag, src) in [
-        ("str-var", "fn main() {\n let s = \"hello\"\n print(s)\n}\n"),
         (
             "list",
             "fn main() {\n let xs = [1, 2]\n print(str(len(xs)))\n}\n",
         ),
         ("float", "fn main() { print(str(1.5)) }\n"),
         (
-            "str-fn",
-            "fn greet() -> Str { \"hi\" }\nfn main() { print(greet()) }\n",
+            "map",
+            "fn main() {\n let m = [\"a\": 1]\n print(str(len(m)))\n}\n",
+        ),
+        (
+            "try-result",
+            "fn may() -> Result<Int, Str> { Ok(1) }\nfn wrap() -> Result<Int, Str> { Ok(may()?) }\nfn main() { print(\"x\") }\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
@@ -2390,6 +2393,178 @@ fn native_engine_return_in_match_arm() {
     );
     assert!(output.status.success(), "got: {}", stdout(&output));
     assert_eq!(stdout(&output), "49\n");
+}
+
+#[test]
+fn native_engine_str_values_run() {
+    // Str slice: bindings, params, returns, concat, equality/
+    // ordering, len (chars), type_of, interpolation.
+    let dir = TempDir::new("native-str");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn greet(name: Str) -> Str { \"hi \" + name }\n",
+            "fn main() {\n",
+            " let s = greet(\"bob\")\n",
+            " print(s + s)\n",
+            " print(f\"len={len(s)} type={type_of(s)}\")\n",
+            " print(str(s == \"hi bob\"))\n",
+            "}\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "hi bobhi bob\nlen=6 type=Str\ntrue\n");
+}
+
+#[test]
+fn native_engine_str_concat_charge_boundary() {
+    // Charges mirror the tree walker to the byte:
+    // literals 18+18, concat result 20, str() result 20,
+    // print 20 (16+len) + 16 result = 112 total.
+    let dir = TempDir::new("native-str-charge");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { print(str(\"ab\" + \"cd\")) }\n",
+    );
+    for (budget, ok) in [("111", false), ("112", true)] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "budget {budget}: {}",
+            stdout(&output)
+        );
+        if !ok {
+            assert!(
+                stdout(&output).contains("E0704"),
+                "got: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_str_assert_eq_message() {
+    // Failure messages render strings debug-quoted, like the
+    // tree walker's assert_eq.
+    let dir = TempDir::new("native-str-assert");
+    let file = dir.write("prog.magilingua", "fn main() { assert_eq(\"a\", \"b\") }\n");
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("assertion failed: \\\"a\\\" != \\\"b\\\""),
+        "got: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn native_engine_interp_nil_part_evaluates() {
+    // Interpolation evaluates every part, including Nil-typed
+    // ones (side effects and traps preserved).
+    let dir = TempDir::new("native-interp-nil");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn boom() {\n print(\"before\")\n assert(false)\n}\nfn main() { print(f\"v={boom()}\") }\n",
+    );
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    let out = stdout(&output);
+    assert!(out.contains("E0503"), "got: {out}");
+    assert!(out.contains("before"), "got: {out}");
+
+    let file = dir.write(
+        "side.magilingua",
+        "fn side() {\n print(\"inner\")\n}\nfn main() { print(f\"a{side()}b\") }\n",
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), "inner\nanilb\n");
+}
+
+#[test]
+fn native_engine_str_assert_eq_raw_quoting() {
+    // Tree assert_eq messages quote strings raw (no escaping);
+    // the charge boundary flips at the raw message length.
+    let dir = TempDir::new("native-str-rawquote");
+    let file = dir.write(
+        "prog.magilingua",
+        "fn main() { assert_eq(\"a\\\"b\", \"c\") }\n",
+    );
+    for (budget, code) in [("65", "E0704"), ("66", "E0503")] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+                "--max-memory",
+                budget,
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "budget {budget}");
+        assert!(
+            stdout(&output).contains(code),
+            "budget {budget} expected {code}: {}",
+            stdout(&output)
+        );
+    }
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+            "--max-memory",
+            "1000",
+        ],
+        dir.path(),
+    );
+    assert!(
+        stdout(&output).contains("assertion failed: \\\"a\\\"b\\\" != \\\"c\\\""),
+        "raw-quoted message expected: {}",
+        stdout(&output)
+    );
 }
 
 #[test]
