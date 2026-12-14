@@ -14,7 +14,8 @@
 //! (on-demand display and recursive charged-size helpers
 //! mirror the tree walker's `charged_size` incl.
 //! `Rc`-identity dedup), maps with scalar/container values
-//! (nested maps included, scalar keys only), records with
+//! (nested maps included, scalar keys only; Float keys trap
+//! E0312 at runtime like tree), records with
 //! scalar/container fields,
 //! enums with scalar/container payloads
 //! (generated enums behind `Rc`, mirroring the tree walker's
@@ -53,8 +54,8 @@ use std::process::Command;
 use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
-    E0208, E0301, E0308, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0606, E0611,
-    E0701, E0702, E0704, E0705,
+    E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0606,
+    E0611, E0701, E0702, E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
@@ -328,7 +329,8 @@ fn nested_elem_ok_depth(ty: &STy, depth: usize) -> bool {
         // Maps nest anywhere scalar keys hold (values are
         // themselves nested_elem_ok types).
         STy::Map(k, v) => {
-            matches!(**k, STy::Int | STy::Bool | STy::Str) && nested_elem_ok_depth(v, depth + 1)
+            matches!(**k, STy::Int | STy::Bool | STy::Str | STy::Float)
+                && nested_elem_ok_depth(v, depth + 1)
         }
         STy::Record(fields) => fields
             .iter()
@@ -383,10 +385,11 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             _ => None,
         },
         Type::Map(k, v) => {
-            // Keys: Int/Bool/Str only (Float keys trap E0312 in
-            // the engines via map_key; the subset excludes them
-            // rather than admitting a key codegen cannot wrap).
-            let key_ok = |t: &STy| matches!(t, STy::Int | STy::Bool | STy::Str);
+            // Keys: Int/Bool/Str/Float. Float keys can never
+            // be inserted (tree traps E0312 at key conversion),
+            // but empty Float-keyed maps from signatures are
+            // representable and run; operations trap E0312.
+            let key_ok = |t: &STy| matches!(t, STy::Int | STy::Bool | STy::Str | STy::Float);
             match (subset_ty(k), subset_ty(v)) {
                 (Some(kk), Some(vv)) if key_ok(&kk) && nested_elem_ok(&vv) => {
                     Some(STy::Map(Box::new(kk), Box::new(vv)))
@@ -461,7 +464,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
                 let kk = typeexpr_to_sty(&args[0], checked);
                 let vv = typeexpr_to_sty(&args[1], checked);
                 match (kk, vv) {
-                    (Some(k @ (STy::Int | STy::Bool | STy::Str)), Some(v))
+                    (Some(k @ (STy::Int | STy::Bool | STy::Str | STy::Float)), Some(v))
                         if nested_elem_ok(&v) =>
                     {
                         Some(STy::Map(Box::new(k), Box::new(v)))
@@ -1064,12 +1067,13 @@ struct State {
 
 const PRELUDE_TAIL: &str = r#"}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum MgKey { B(bool), I(i64), S(String) }
+enum MgKey { B(bool), I(i64), S(String), F(u64) }
 fn mgh_key_render(k: &MgKey) -> String {
     match k {
         MgKey::B(b) => b.to_string(),
         MgKey::I(v) => v.to_string(),
         MgKey::S(s) => format!("\"{s}\""),
+        MgKey::F(v) => mgh_str_float(f64::from_bits(*v)),
     }
 }
 fn mgh_tick(st: &mut State, start: usize, end: usize) -> R<()> {
@@ -1214,6 +1218,9 @@ fn mgh_key_as_int(k: &MgKey) -> i64 {
 }
 fn mgh_key_as_bool(k: &MgKey) -> bool {
     match k { MgKey::B(v) => *v, _ => unreachable!("homogeneous map keys") }
+}
+fn mgh_key_as_float(k: &MgKey) -> f64 {
+    match k { MgKey::F(v) => f64::from_bits(*v), _ => unreachable!("homogeneous map keys") }
 }
 fn mgh_key_as_str(k: &MgKey) -> String {
     match k { MgKey::S(v) => v.clone(), _ => unreachable!("homogeneous map keys") }
@@ -2875,7 +2882,7 @@ impl<'a> FnGen<'a> {
                         let bt2 = self.fresh("b");
                         let it2 = self.fresh("i");
                         let charge = Self::key_charge_expr(kty, &it2);
-                        let wrap = Self::key_wrap(kty, &it2);
+                        let wrap = Self::key_wrap(kty, &it2, index.span);
                         return Ok(format!(
                             "{{ let {vt} = {e}; let {bt2} = {be}; let {it2} = {ie}; mgh_charge(st, {charge}, {}, {})?; {bt2}.borrow_mut().insert({wrap}, {vt}); }}",
                             index.span.start, index.span.end
@@ -3227,7 +3234,7 @@ impl<'a> FnGen<'a> {
                 for (k_expr, v_expr) in entries {
                     let (ke, kty) = self.gen_expr(k_expr, operand_ctx)?;
                     match &kty {
-                        STy::Int | STy::Bool | STy::Str => {}
+                        STy::Int | STy::Bool | STy::Str | STy::Float => {}
                         _ => {
                             return Err(self.unsupported(
                                 "map literal with a non-scalar key type",
@@ -3246,7 +3253,7 @@ impl<'a> FnGen<'a> {
                     }
                     let ktmp = self.fresh("k");
                     let key_charge = Self::key_charge_expr(&kty, &ktmp);
-                    let key_wrap = Self::key_wrap(&kty, &ktmp);
+                    let key_wrap = Self::key_wrap(&kty, &ktmp, k_expr.span);
                     let saved = match &vt_unified {
                         Some(u) => self.expect.replace(u.clone()),
                         None => None,
@@ -3483,7 +3490,7 @@ impl<'a> FnGen<'a> {
                     let ktmp = self.fresh("k");
                     let ot = self.fresh("o");
                     let charge = Self::key_charge_expr(kty, &it2);
-                    let wrap = Self::key_wrap(kty, &it2);
+                    let wrap = Self::key_wrap(kty, &it2, index.span);
                     return Ok((
                         format!(
                             "{{ let {bt2} = {b}; let {it2} = {ie}; mgh_charge(st, {charge}, {}, {})?; let {ktmp} = {wrap}; let {ot} = {bt2}.borrow().get(&{ktmp}).cloned(); match {ot} {{ Some({ot}) => {ot}, None => return Err(MgTrap::coded({E0604:?}, format!(\"map has no key {{}}\", mgh_key_render(&{ktmp})), {}, {}, Some(\"Use `get(map, key)` when a missing key is expected.\".to_string()))) }} }}",
@@ -3942,11 +3949,20 @@ impl<'a> FnGen<'a> {
         Self::empty_placeholder(expr).is_some()
     }
 
-    fn key_wrap(kty: &STy, temp: &str) -> String {
+    fn key_wrap(kty: &STy, temp: &str, span: Span) -> String {
         match kty {
             STy::Int => format!("MgKey::I({temp})"),
             STy::Bool => format!("MgKey::B({temp})"),
             STy::Str => format!("MgKey::S({temp})"),
+            // Float keys trap E0312 at runtime in the tree
+            // walker (after the key charge, mirroring order);
+            // the checker rejects Float keys in literals/set
+            // statically, so this arm serves get/has/index on
+            // empty Float-keyed maps from signatures.
+            STy::Float => format!(
+                "{{ return Err(MgTrap::coded({E0312:?}, \"Float cannot be a map key\", {}, {}, None)); }}",
+                span.start, span.end
+            ),
             _ => unreachable!("scalar key types only"),
         }
     }
@@ -4897,7 +4913,7 @@ impl<'a> FnGen<'a> {
                 let kt2 = self.fresh("k");
                 let ot = self.fresh("o");
                 let charge = Self::key_charge_expr(&kty, &kt2);
-                let wrap = Self::key_wrap(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2, args[1].value.span);
                 let size_expr = self.g.size_call(&vty, "mg_v");
                 Ok((
                     format!(
@@ -4926,7 +4942,7 @@ impl<'a> FnGen<'a> {
                 let kt2 = self.fresh("k");
                 let rt2 = self.fresh("r");
                 let charge = Self::key_charge_expr(&kty, &kt2);
-                let wrap = Self::key_wrap(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2, args[1].value.span);
                 Ok((
                     format!(
                         "{{ let {mt2} = {me}; let {kt2} = {ke}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; let {rt2} = {mt2}.borrow().contains_key(&mg_key); mgh_charge(st, 16, {s}, {e})?; {rt2} }}",
@@ -4963,7 +4979,7 @@ impl<'a> FnGen<'a> {
                 let kt2 = self.fresh("k");
                 let vt2 = self.fresh("v");
                 let charge = Self::key_charge_expr(&kty, &kt2);
-                let wrap = Self::key_wrap(&kty, &kt2);
+                let wrap = Self::key_wrap(&kty, &kt2, args[1].value.span);
                 Ok((
                     format!(
                         "{{ let {mt2} = {me}; let {kt2} = {ke}; let {vt2} = {ve}; mgh_charge(st, {charge}, {}, {})?; let mg_key = {wrap}; {mt2}.borrow_mut().insert(mg_key, {vt2}); mgh_charge(st, 16, {s}, {e})?; () }}",
@@ -4985,6 +5001,7 @@ impl<'a> FnGen<'a> {
                     STy::Int => "mgh_key_as_int",
                     STy::Bool => "mgh_key_as_bool",
                     STy::Str => "mgh_key_as_str",
+                    STy::Float => "mgh_key_as_float",
                     _ => unreachable!("scalar keys only"),
                 };
                 Ok((
