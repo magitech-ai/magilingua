@@ -146,6 +146,21 @@ ease. Nothing here is implied to exist today.
       host (`Policy::host_effects`) fail-closed E0705 — its
       generated binary cannot consult a library host, and
       silently bypassing the seam would be a security bug.
+      Time/rand slice (2026-12-15): defaulted trait methods
+      `clock_ms() -> Option<i64>` and `next_u64() -> Option<u64>`
+      extend the seam per-effect behind the same `time`/`rand`
+      gates (denial never reaches the host, pinned per effect).
+      Abstention (`None`, the default) keeps the core system
+      clock and seeded xorshift64* stream bit-for-bit, so
+      per-seed determinism holds for filesystem-only hosts; a
+      host supplying values opts the run out of per-seed
+      determinism for that effect — the host's explicit choice.
+      Probe: scripted fake-clock/entropy host unit tests on
+      tree+VM, an abstention-equals-host-less seeded-stream
+      pin, and the native E0705 guard on a time/rand-only host
+      (presence-triggered, never consulted). Consumer: library
+      hosts embedding Magilingua that need a virtual clock or
+      an audited entropy stream (the fs slice's consumer).
 
 ## v0.5 — native backend
 

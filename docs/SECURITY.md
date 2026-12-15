@@ -60,6 +60,14 @@ and protecting secrets the operator deliberately placed inside
    consulted, and host errors surface as `Result.Err` values like
    sandbox I/O errors, but path confinement then becomes the host
    implementation's responsibility — hosts are trusted code. The
+   seam extends per-effect to `time` and `rand`: a host may
+   supply a clock (`clock_ms`) and/or an entropy stream
+   (`next_u64`) behind the same gates — denial never reaches the
+   host. Abstaining (the default) keeps the core system clock
+   and the seeded PRNG stream, so per-seed determinism holds;
+   a host that supplies values opts the run out of per-seed
+   determinism for that effect, which is the host's explicit
+   choice, never the program's. The
    native engine cannot consult a library host (its generated
    binary performs its own sandboxed fs), so combining `--engine
    native` with `Policy::host_effects` fails closed E0705 rather

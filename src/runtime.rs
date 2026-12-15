@@ -43,7 +43,7 @@ pub enum Engine {
     Native,
 }
 
-/// Host-provided filesystem services: the host effects seam.
+/// Host-provided services: the host effects seam.
 ///
 /// The default (`None` in [`Policy::host_effects`]) is the
 /// built-in sandbox: paths are confined component-by-component
@@ -62,9 +62,41 @@ pub enum Engine {
 /// (`Rc`/`RefCell` throughout) regardless; switch the seam to
 /// `Arc<dyn HostEffects + Send + Sync>` when a host first needs
 /// to move a policy across threads.
+///
+/// The same gating discipline extends per-effect to `time` and
+/// `rand`: [`clock_ms`](HostEffects::clock_ms) and
+/// [`next_u64`](HostEffects::next_u64) let a host supply a
+/// (virtual) clock or an entropy stream, behind the `time` /
+/// `rand` effect gates. Returning `None` from either keeps the
+/// core behavior for that effect — system time, or the seeded
+/// xorshift64* stream — so a filesystem-only host changes
+/// nothing about determinism. A host that supplies values opts
+/// the run out of per-seed determinism for that effect; that is
+/// the host's explicit choice, never the program's. The native
+/// engine cannot consult a library host at all: a configured
+/// `host_effects` fails closed E0705 there, exactly as for `fs`.
 pub trait HostEffects: std::fmt::Debug {
     fn read_file(&self, path: &str) -> Result<String, String>;
     fn write_file(&self, path: &str, contents: &str) -> Result<(), String>;
+
+    /// Host clock backing `clock_ms`: `Some(millis)` is returned
+    /// to the program verbatim (the host owns the value's meaning
+    /// and range; hosts are trusted code). `None` (the default)
+    /// keeps the core system-time clock. Consulted only after
+    /// the `time` effect gate passes.
+    fn clock_ms(&self) -> Option<i64> {
+        None
+    }
+
+    /// Host entropy stream backing `rand_int`: each `Some(word)`
+    /// replaces one core xorshift64* step, and `rand_int` applies
+    /// the same range mapping to host words as to core words.
+    /// `None` (the default) keeps the seeded core stream, so
+    /// per-seed determinism holds. Consulted only after the
+    /// `rand` effect gate passes.
+    fn next_u64(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -72,8 +104,9 @@ pub struct Policy {
     pub engine: Engine,
     pub allowed_effects: BTreeSet<Effect>,
     pub fs_root: PathBuf,
-    /// Optional host filesystem services (see [`HostEffects`]);
-    /// `None` selects the built-in `fs_root` sandbox.
+    /// Optional host services (see [`HostEffects`]);
+    /// `None` selects the built-in `fs_root` sandbox and the
+    /// core clock/PRNG.
     pub host_effects: Option<Rc<dyn HostEffects>>,
     pub max_steps: u64,
     pub max_depth: usize,
@@ -1170,10 +1203,18 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
             other => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
         Builtin::ClockMs => {
-            let millis = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            // Host seam (after the `time` gate above): a host
+            // clock answers verbatim; abstention keeps the core
+            // system-time clock bit-for-bit.
+            let millis = host
+                .host_effects()
+                .and_then(|he| he.clock_ms())
+                .unwrap_or_else(|| {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0)
+                });
             Ok(Value::Int(millis))
         }
         Builtin::RandInt => match (arg(0), arg(1)) {
@@ -1186,10 +1227,18 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                     )));
                 }
                 let span_width = (*high as i128 - *low as i128) as u64;
+                // Host seam (after the `rand` gate above): a host
+                // word replaces one core xorshift64* step with the
+                // same range mapping; abstention keeps the seeded
+                // core stream.
+                let word = host
+                    .host_effects()
+                    .and_then(|he| he.next_u64())
+                    .unwrap_or_else(|| host.next_rand());
                 // i128 offset: the u64 remainder can exceed
                 // i64::MAX at full range; the sum fits i64 by
                 // construction (offset < span_width).
-                let offset = (host.next_rand() % span_width) as i128;
+                let offset = (word % span_width) as i128;
                 Ok(Value::Int((*low as i128 + offset) as i64))
             }
             (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
@@ -2724,10 +2773,10 @@ mod host_effects_tests {
         }
     }
 
-    fn run_with(
+    fn run_with<H: HostEffects + 'static>(
         src: &str,
         allowed: &[Effect],
-        host: Option<Rc<MemFs>>,
+        host: Option<Rc<H>>,
         engine: Engine,
     ) -> RunResult {
         let loaded = crate::load("host-effects-test.magilingua", src);
@@ -2854,5 +2903,184 @@ mod host_effects_tests {
         let trap = result.trap.expect("missing main must trap");
         assert_eq!(trap.code, crate::diag::E0308);
         assert!(host.log.borrow().is_empty());
+    }
+
+    /// Scripted time/rand host: a fixed clock and a queue of
+    /// entropy words, every consultation logged. Its filesystem
+    /// methods are inert (these tests never call them).
+    #[derive(Debug)]
+    struct FakeTimeRand {
+        clock: i64,
+        words: RefCell<std::collections::VecDeque<u64>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl FakeTimeRand {
+        fn new(clock: i64, words: &[u64]) -> Self {
+            FakeTimeRand {
+                clock,
+                words: RefCell::new(words.iter().copied().collect()),
+                log: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HostEffects for FakeTimeRand {
+        fn read_file(&self, _path: &str) -> Result<String, String> {
+            Err("fake host has no filesystem".to_string())
+        }
+
+        fn write_file(&self, _path: &str, _contents: &str) -> Result<(), String> {
+            Err("fake host has no filesystem".to_string())
+        }
+
+        fn clock_ms(&self) -> Option<i64> {
+            self.log.borrow_mut().push("clock".to_string());
+            Some(self.clock)
+        }
+
+        fn next_u64(&self) -> Option<u64> {
+            self.log.borrow_mut().push("rand".to_string());
+            self.words.borrow_mut().pop_front()
+        }
+    }
+
+    const TIME_RAND_PROGRAM: &str = concat!(
+        "fn main() {\n",
+        "    print(str(clock_ms()))\n",
+        "    print(str(rand_int(0, 100)))\n",
+        "    print(str(rand_int(0, 100)))\n",
+        "    print(str(clock_ms()))\n",
+        "}\n",
+    );
+
+    #[test]
+    fn host_clock_and_rand_both_engines() {
+        // Scripted words 7 and 142 map through rand_int(0, 100)
+        // to 7 and 42; the fixed clock answers both reads.
+        for engine in [Engine::Tree, Engine::Vm] {
+            let host = Rc::new(FakeTimeRand::new(42_424_242, &[7, 142]));
+            let result = run_with(
+                TIME_RAND_PROGRAM,
+                &[Effect::Io, Effect::Time, Effect::Rand],
+                Some(host.clone()),
+                engine,
+            );
+            assert!(
+                result.trap.is_none(),
+                "{engine:?} trapped: {:?}",
+                result.trap
+            );
+            assert_eq!(result.output, "42424242\n7\n42\n42424242\n", "{engine:?}");
+            assert_eq!(
+                *host.log.borrow(),
+                ["clock", "rand", "rand", "clock"],
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_time_and_rand_never_reach_host() {
+        for engine in [Engine::Tree, Engine::Vm] {
+            // No `time` grant: the first clock read traps before
+            // the host is consulted.
+            let host = Rc::new(FakeTimeRand::new(42_424_242, &[7]));
+            let result = run_with(
+                TIME_RAND_PROGRAM,
+                &[Effect::Io, Effect::Rand],
+                Some(host.clone()),
+                engine,
+            );
+            let trap = result.trap.expect("time denial must trap");
+            assert_eq!(trap.code, crate::diag::E0401, "{engine:?}");
+            assert_eq!(result.output, "", "{engine:?}");
+            assert!(
+                host.log.borrow().is_empty(),
+                "{engine:?}: host consulted despite time denial"
+            );
+
+            // `time` granted, `rand` denied: the clock read
+            // succeeds, the first rand draw traps, and the host's
+            // entropy stream is never consulted.
+            let host = Rc::new(FakeTimeRand::new(42_424_242, &[7]));
+            let result = run_with(
+                TIME_RAND_PROGRAM,
+                &[Effect::Io, Effect::Time],
+                Some(host.clone()),
+                engine,
+            );
+            let trap = result.trap.expect("rand denial must trap");
+            assert_eq!(trap.code, crate::diag::E0401, "{engine:?}");
+            assert_eq!(result.output, "42424242\n", "{engine:?}");
+            assert_eq!(
+                *host.log.borrow(),
+                ["clock"],
+                "{engine:?}: host rand consulted despite denial"
+            );
+        }
+    }
+
+    #[test]
+    fn abstaining_host_keeps_seeded_core_stream() {
+        // MemFs uses the default (abstaining) time/rand methods:
+        // rand draws must reproduce the host-less seeded stream
+        // exactly, and the clock falls back to system time.
+        let program = concat!(
+            "fn main() {\n",
+            "    print(str(rand_int(0, 1000000)))\n",
+            "    print(str(rand_int(0, 1000000)))\n",
+            "    print(str(clock_ms() >= 1577836800000))\n",
+            "}\n",
+        );
+        for engine in [Engine::Tree, Engine::Vm] {
+            let bare_host: Option<Rc<MemFs>> = None;
+            let bare = run_with(
+                program,
+                &[Effect::Io, Effect::Time, Effect::Rand],
+                bare_host,
+                engine,
+            );
+            let host = Rc::new(MemFs::default());
+            let hosted = run_with(
+                program,
+                &[Effect::Io, Effect::Time, Effect::Rand],
+                Some(host),
+                engine,
+            );
+            assert!(
+                bare.trap.is_none() && hosted.trap.is_none(),
+                "{engine:?} trapped: {:?} / {:?}",
+                bare.trap,
+                hosted.trap
+            );
+            assert_eq!(hosted.output, bare.output, "{engine:?}");
+            assert!(
+                hosted.output.ends_with("true\n"),
+                "{engine:?}: core clock fallback must return system time: {:?}",
+                hosted.output
+            );
+        }
+    }
+
+    #[test]
+    fn native_rejects_time_rand_host_without_consulting() {
+        // The native guard triggers on host presence, not on fs
+        // use: a time/rand-only host still fails closed E0705
+        // and is never consulted.
+        let host = Rc::new(FakeTimeRand::new(42_424_242, &[7]));
+        let result = run_with(
+            TIME_RAND_PROGRAM,
+            &[Effect::Io, Effect::Time, Effect::Rand],
+            Some(host.clone()),
+            Engine::Native,
+        );
+        let trap = result.trap.expect("native+host must fail closed");
+        assert_eq!(trap.code, crate::diag::E0705);
+        assert_eq!(result.output, "");
+        assert!(
+            host.log.borrow().is_empty(),
+            "host consulted on native engine"
+        );
     }
 }
