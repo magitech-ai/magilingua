@@ -18,9 +18,14 @@ pub enum Item {
     Global(GlobalDecl),
     /// `import "path/to/file.magilingua"` — expanded by the
     /// loader (`crate::load`) into the merged program; the
-    /// checker rejects raw Import items (E0316).
+    /// checker rejects raw Import items (E0316). With
+    /// `alias` (`import "..." as lib`), the file's top-level
+    /// declarations are namespaced under the alias instead of
+    /// spliced into the importing file's namespace (see the
+    /// loader's namespace rewrite).
     Import {
         path: String,
+        alias: Option<String>,
         span: Span,
     },
 }

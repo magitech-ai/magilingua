@@ -228,9 +228,11 @@ impl Parser {
             }
             matches!(self.peek_at(lookahead), TokenKind::Str(_))
         } {
-            return self
-                .parse_import()
-                .map(|(path, span)| Item::Import { path, span });
+            return self.parse_import().map(|(path, alias, span)| Item::Import {
+                path,
+                alias,
+                span,
+            });
         }
         match self.peek().clone() {
             TokenKind::Fn => self.parse_fn().map(Item::Fn),
@@ -429,13 +431,24 @@ impl Parser {
         })
     }
 
-    fn parse_import(&mut self) -> Result<(String, Span), ()> {
+    fn parse_import(&mut self) -> Result<(String, Option<String>, Span), ()> {
         let keyword = self.advance(); // `import` identifier
         self.skip_newlines();
         match self.peek().clone() {
             TokenKind::Str(path) => {
                 let token = self.advance();
-                Ok((path, keyword.span.merge(token.span)))
+                let mut span = keyword.span.merge(token.span);
+                // Optional namespace alias: `import "x" as lib`
+                // (`as` is a contextual identifier here).
+                let alias = if matches!(self.peek(), TokenKind::Ident(name) if name == "as") {
+                    self.advance();
+                    let (alias, alias_span) = self.expect_ident("a namespace alias after `as`")?;
+                    span = span.merge(alias_span);
+                    Some(alias)
+                } else {
+                    None
+                };
+                Ok((path, alias, span))
             }
             other => {
                 self.error(
@@ -1137,8 +1150,20 @@ impl Parser {
         match token.kind {
             TokenKind::Ident(name) => {
                 self.advance();
-                let mut args = Vec::new();
+                // Dotted type names (`lib.Point`) parse as one
+                // Named type; the loader's namespace rewrite
+                // resolves the head segment against the file's
+                // import aliases.
+                let mut name = name;
                 let mut end = token.span.end;
+                while self.at(&TokenKind::Dot) {
+                    self.advance();
+                    let (segment, segment_span) =
+                        self.expect_ident("a type name segment after `.`")?;
+                    name = format!("{name}.{segment}");
+                    end = segment_span.end;
+                }
+                let mut args = Vec::new();
                 if self.eat(&TokenKind::Lt) {
                     self.skip_newlines();
                     while !self.at(&TokenKind::Gt) {

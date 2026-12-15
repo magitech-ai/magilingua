@@ -1929,6 +1929,238 @@ fn fmt_formats_entry_file_only() {
 }
 
 #[test]
+fn import_as_namespaces_colliding_names() {
+    // `import "..." as lib` namespaces the file's declarations:
+    // both files may define `helper`, and qualified references
+    // (`lib.helper()`, `lib.Shape.Circle`, `lib.P` types,
+    // `lib.origin` globals) resolve to the namespaced
+    // declarations on every engine.
+    let dir = TempDir::new("import-as-basic");
+    dir.write(
+        "lib.magilingua",
+        concat!(
+            "enum Shape { Circle(Int), Rect(Int, Int) }\n",
+            "type P = { x: Int, y: Int }\n",
+            "let origin = P(x: 0, y: 0)\n",
+            "fn area(s: Shape) -> Int {\n",
+            "    match s {\n",
+            "        Shape.Circle(r) => 3 * r * r,\n",
+            "        Shape.Rect(w, h) => w * h,\n",
+            "    }\n",
+            "}\n",
+            "fn helper() -> Int { 40 }\n",
+        ),
+    );
+    let file = dir.write(
+        "main.magilingua",
+        concat!(
+            "import \"lib.magilingua\" as lib\n",
+            "fn helper() -> Int { 1 }\n",
+            "fn describe(s: lib.Shape) -> Str {\n",
+            "    match s {\n",
+            "        lib.Shape.Circle(r) => f\"circle r={r}\",\n",
+            "        lib.Shape.Rect(w, h) => f\"rect {w}x{h}\",\n",
+            "    }\n",
+            "}\n",
+            "fn main() {\n",
+            "    print(str(helper() + lib.helper()))\n",
+            "    print(str(lib.area(lib.Shape.Circle(2))))\n",
+            "    print(str(lib.area(lib.Shape.Rect(3, 4))))\n",
+            "    print(describe(lib.Shape.Rect(1, 2)))\n",
+            "    let o: lib.P = lib.origin\n",
+            "    print(str(o.x + o.y))\n",
+            "    print(str(lib.origin == lib.P(x: 0, y: 0)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(
+            stdout(&output),
+            "41\n12\n12\nrect 1x2\n0\ntrue\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn import_as_nested_diamond_and_dual_alias() {
+    // Nested `as` imports resolve through each file's own
+    // aliases; a diamond under the same alias loads once;
+    // the same file under two aliases loads as two namespaces.
+    let dir = TempDir::new("import-as-nested");
+    dir.write("b.magilingua", "fn val() -> Int { 20 }\n");
+    dir.write(
+        "a.magilingua",
+        concat!(
+            "import \"b.magilingua\" as b\n",
+            "fn val() -> Int { b.val() + 1 }\n",
+            "fn shadow(helper: Int) -> Int { helper }\n",
+        ),
+    );
+    let file = dir.write(
+        "main.magilingua",
+        concat!(
+            "import \"a.magilingua\" as a\n",
+            "import \"b.magilingua\" as b\n",
+            "fn main() {\n",
+            "    print(str(a.val()))\n",
+            "    print(str(b.val()))\n",
+            "    print(str(a.shadow(7)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "native"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "nested/{engine}: {}",
+            stdout(&output)
+        );
+        assert_eq!(stdout(&output), "21\n20\n7\n", "nested/{engine}");
+    }
+    let dual = dir.write(
+        "dual.magilingua",
+        concat!(
+            "import \"b.magilingua\" as x\n",
+            "import \"b.magilingua\" as y\n",
+            "fn main() { print(str(x.val() + y.val())) }\n",
+        ),
+    );
+    let output = run(&["run", dual.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "dual: {}", stdout(&output));
+    assert_eq!(stdout(&output), "40\n");
+    // Plain splice and namespaced copies of one file coexist.
+    let plain = dir.write(
+        "plain.magilingua",
+        concat!(
+            "import \"b.magilingua\"\n",
+            "import \"b.magilingua\" as b\n",
+            "fn main() { print(str(val() + b.val())) }\n",
+        ),
+    );
+    let output = run(
+        &["run", plain.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "plain+as: {}", stdout(&output));
+    assert_eq!(stdout(&output), "40\n");
+}
+
+#[test]
+fn import_as_shadowing_and_unqualified_rejection() {
+    // A local binding named like an alias shadows it (the
+    // rewrite is scope-aware); params shadow own declarations.
+    // An unqualified reference to a namespaced declaration is
+    // an unknown name — qualification is required.
+    let dir = TempDir::new("import-as-shadow");
+    dir.write(
+        "lib.magilingua",
+        concat!(
+            "fn val() -> Int { 20 }\n",
+            "fn helper() -> Int { 40 }\n",
+            "fn pick(helper: Int) -> Int { helper }\n",
+        ),
+    );
+    let file = dir.write(
+        "main.magilingua",
+        concat!(
+            "import \"lib.magilingua\" as lib\n",
+            "fn main() {\n",
+            "    let lib = 5\n",
+            "    print(str(lib))\n",
+            "    print(str(b_val()))\n",
+            "}\n",
+            "fn b_val() -> Int { 3 }\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "shadow: {}", stdout(&output));
+    assert_eq!(stdout(&output), "5\n3\n");
+
+    // A parameter named like an own-segment declaration
+    // shadows it: `helper` in the body is the parameter.
+    let param_file = dir.write(
+        "param.magilingua",
+        concat!(
+            "import \"lib.magilingua\" as lib\n",
+            "fn main() { print(str(lib.pick(5))) }\n",
+        ),
+    );
+    for engine in ["tree", "native"] {
+        let output = run(
+            &["run", param_file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "param/{engine}: {}",
+            stdout(&output)
+        );
+        assert_eq!(stdout(&output), "5\n", "param/{engine}");
+    }
+
+    let unqual = dir.write(
+        "unqual.magilingua",
+        concat!(
+            "import \"lib.magilingua\" as lib\n",
+            "fn main() { print(str(val())) }\n",
+        ),
+    );
+    let output = run(&["run", unqual.to_str().unwrap()], dir.path());
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0301") && stdout(&output).contains("unknown function `val`"),
+        "unqualified reference must be rejected by name: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn import_as_describe_and_fmt() {
+    // Describe shows qualified names; the formatter round-trips
+    // `import ... as` and dotted type names idempotently.
+    let dir = TempDir::new("import-as-describe");
+    dir.write(
+        "lib.magilingua",
+        "enum Shape { Circle(Int) }\nfn helper() -> Int { 40 }\n",
+    );
+    let file = dir.write(
+        "main.magilingua",
+        concat!(
+            "import \"lib.magilingua\" as lib\n",
+            "fn main() { print(str(lib.helper())) }\n",
+        ),
+    );
+    let output = run(&["describe", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "describe: {}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("fn lib.helper()"), "describe: {text}");
+    assert!(text.contains("enum lib.Shape"), "describe: {text}");
+
+    let output = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "fmt: {}", stdout(&output));
+    let formatted = stdout(&output);
+    assert!(
+        formatted.contains("import \"lib.magilingua\" as lib"),
+        "fmt: {formatted}"
+    );
+    let again = dir.write("main2.magilingua", &formatted);
+    let output2 = run(&["fmt", again.to_str().unwrap()], dir.path());
+    assert_eq!(formatted, stdout(&output2), "fmt must be idempotent");
+}
+
+#[test]
 fn import_doc_comments_stay_in_their_file() {
     // Doc attachment is per-file: the entry's doc comment after
     // the import belongs to the entry fn, not the imported one.
