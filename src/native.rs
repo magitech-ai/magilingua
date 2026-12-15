@@ -132,8 +132,12 @@ impl STy {
             STy::Fn { .. } => format!("std::rc::Rc<MgFn_{}>", helper_tag(self)),
         }
     }
-    fn default_expr(&self, enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>) -> String {
-        self.default_expr_inner(enums, &mut BTreeSet::new())
+    fn default_expr_with(
+        &self,
+        enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+        fn_dummies: &BTreeMap<String, String>,
+    ) -> String {
+        self.default_expr_inner(enums, &mut BTreeSet::new(), fn_dummies)
     }
 
     /// Whether `default_expr` can produce a finite value for
@@ -170,11 +174,11 @@ impl STy {
                 visiting.remove(name);
                 found
             }
-            // No finite dummy closure exists before any site
-            // of the signature registers, so `fn`-typed
-            // globals are rejected E0705 at codegen (locals,
-            // parameters, and returns are unaffected).
-            STy::Fn { .. } => false,
+            // `fn` types always have a finite default: a
+            // registered dummy closure site (see
+            // `Gen::fn_dummies`) whose body panics if ever
+            // called — unreachable before initializers run.
+            STy::Fn { .. } => true,
         }
     }
 
@@ -189,6 +193,7 @@ impl STy {
         &self,
         enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
         visiting: &mut BTreeSet<String>,
+        fn_dummies: &BTreeMap<String, String>,
     ) -> String {
         match self {
             STy::Int => "0".to_string(),
@@ -209,7 +214,10 @@ impl STy {
                 let parts: Vec<String> = fields
                     .iter()
                     .map(|(name, ty)| {
-                        format!("f_{name}: {}", ty.default_expr_inner(enums, visiting))
+                        format!(
+                            "f_{name}: {}",
+                            ty.default_expr_inner(enums, visiting, fn_dummies)
+                        )
                     })
                     .collect();
                 format!(
@@ -246,7 +254,7 @@ impl STy {
                         } else {
                             let defs: Vec<String> = payload
                                 .iter()
-                                .map(|t| t.default_expr_inner(enums, visiting))
+                                .map(|t| t.default_expr_inner(enums, visiting, fn_dummies))
                                 .collect();
                             format!(
                                 "std::rc::Rc::new(MgEnum_{}::{}({}))",
@@ -261,18 +269,28 @@ impl STy {
                 visiting.remove(name);
                 rendered
             }
-            // Typecheck-only fallback; emission rejects
-            // `fn`-typed globals (see has_default).
-            STy::Fn { .. } => "unreachable!()".to_string(),
+            // Registered dummy closure for this signature
+            // (see `Gen::fn_dummies`); the placeholder only
+            // remains if no dummy was built (rejected paths).
+            STy::Fn { .. } => fn_dummies
+                .get(&helper_tag(self))
+                .cloned()
+                .unwrap_or_else(|| "unreachable!()".to_string()),
             STy::Result(ok, err) => {
                 if **ok != STy::Never && ok.has_default(enums, visiting) {
-                    format!("Ok({})", ok.default_expr_inner(enums, visiting))
+                    format!("Ok({})", ok.default_expr_inner(enums, visiting, fn_dummies))
                 } else if **err != STy::Never && err.has_default(enums, visiting) {
-                    format!("Err({})", err.default_expr_inner(enums, visiting))
+                    format!(
+                        "Err({})",
+                        err.default_expr_inner(enums, visiting, fn_dummies)
+                    )
                 } else if **ok != STy::Never {
-                    format!("Ok({})", ok.default_expr_inner(enums, visiting))
+                    format!("Ok({})", ok.default_expr_inner(enums, visiting, fn_dummies))
                 } else if **err != STy::Never {
-                    format!("Err({})", err.default_expr_inner(enums, visiting))
+                    format!(
+                        "Err({})",
+                        err.default_expr_inner(enums, visiting, fn_dummies)
+                    )
                 } else {
                     "unreachable!()".to_string()
                 }
@@ -988,6 +1006,61 @@ fn cap_struct_name(site_idx: usize) -> String {
     format!("MgCap{site_idx}")
 }
 
+/// Synthetic panic-bodied site giving a `fn` signature a
+/// finite default value for the startup State literal.
+/// Never called before initializers overwrite it (and
+/// unreachable from checked programs otherwise).
+fn dummy_lambda_site(sig: STy) -> LambdaSite {
+    let (params, effects) = match &sig {
+        STy::Fn {
+            params, effects, ..
+        } => (params.clone(), effects.clone()),
+        _ => unreachable!("dummy site built only for fn sigs"),
+    };
+    let span = Span::point(usize::MAX);
+    let decl = LambdaDecl {
+        params: (0..params.len())
+            .map(|i| Param {
+                name: format!("mg_p{i}"),
+                name_span: span,
+                ty: TypeExpr::Named {
+                    name: "Int".to_string(),
+                    args: Vec::new(),
+                    span,
+                },
+                span,
+            })
+            .collect(),
+        ret: None,
+        effects: Some(effects.iter().map(|e| e.to_string()).collect()),
+        effect_spans: vec![span; effects.len()],
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr::new(
+                ExprKind::Call(
+                    Box::new(Expr::new(ExprKind::Path(vec!["panic".to_string()]), span)),
+                    vec![Arg {
+                        name: None,
+                        name_span: None,
+                        value: Expr::new(
+                            ExprKind::Str("unreachable dummy closure".to_string()),
+                            span,
+                        ),
+                    }],
+                ),
+                span,
+            ))),
+            span,
+        },
+        span,
+    };
+    LambdaSite {
+        decl,
+        sig: Some(sig),
+        captures: Some(Vec::new()),
+    }
+}
+
 /// Pre-collect every lambda literal in the program (stable
 /// site indices in source encounter order), so early
 /// emissions (eq/size walker arms generated mid-body) can
@@ -1163,6 +1236,9 @@ struct Gen<'a> {
     /// Every `fn` signature type mentioned anywhere
     /// (for `MgFn_<sig>` enum emission, incl. zero-site sigs).
     fn_sigs: std::cell::RefCell<BTreeSet<STy>>,
+    /// Dummy closure defaults per `fn` signature tag,
+    /// built lazily by `fn_dummies` (registers dummy sites).
+    fn_dummy_exprs: std::cell::RefCell<Option<BTreeMap<String, String>>>,
     /// Container types whose display routes through
     /// `mgh_disp_walk` (registered by `str_helper_for`):
     /// seeds for the walker node universe at emission time.
@@ -1311,7 +1387,12 @@ fn compile_to_rust(
         display_roots: std::cell::RefCell::new(BTreeSet::new()),
         lambda_sites: std::cell::RefCell::new(collect_lambda_sites(program, checked)),
         fn_sigs: std::cell::RefCell::new(BTreeSet::new()),
+        fn_dummy_exprs: std::cell::RefCell::new(None),
     };
+    // Register dummy closure sites before body generation
+    // so every dispatch/eq/walker enumeration (which happens
+    // during body generation) includes their variants.
+    codegen.fn_dummies();
     for variants in codegen.enums.values() {
         for (_, payload) in variants {
             for pty in payload {
@@ -1835,6 +1916,11 @@ impl<'a> Gen<'a> {
     /// Register a record shape for struct emission (idempotent;
     /// hash-collision with a different shape is a hard error).
     fn register(&self, sty: &STy) -> Result<(), Trap> {
+        // Every emitted shape references its field types'
+        // dispatch enums: register `fn` sigs here so alias-
+        // only shapes (never constructed or displayed) still
+        // emit their `MgFn_<sig>` types.
+        self.register_fn_sigs(sty);
         let STy::Record(fields) = sty else {
             return Ok(());
         };
@@ -1884,6 +1970,7 @@ impl<'a> Gen<'a> {
                 | STy::Enum(_)
                 | STy::Option(_)
                 | STy::Result(_, _)
+                | STy::Fn { .. }
         ) {
             self.display_roots.borrow_mut().insert(ty.clone());
             return Some(format!("mgh_dispw_{}", helper_tag(ty)));
@@ -2475,7 +2562,7 @@ impl<'a> Gen<'a> {
                         arm.push_str(" }\n");
                         out.push_str(&arm);
                     }
-                    out.push_str("            }} }}\n");
+                    out.push_str("                _ => unreachable!(),\n            } } }\n");
                 }
                 STy::Option(inner) => {
                     out.push_str(&format!(
@@ -2712,7 +2799,7 @@ impl<'a> Gen<'a> {
                             "                    (MgFn_{tag}::Site{site_idx}(mg_ca), MgFn_{tag}::Site{site_idx}(mg_cb)) => {{"
                         );
                         if site.captures_list().is_empty() {
-                            arm.push_str("}}\n");
+                            arm.push_str("}\n");
                         } else {
                             let pairs: Vec<String> = site
                                 .captures_list()
@@ -2733,7 +2820,7 @@ impl<'a> Gen<'a> {
                         out.push_str(&arm);
                     }
                     out.push_str(
-                        "                    _ => { return Ok(false); }\n                }} }}\n",
+                        "                    _ => { return Ok(false); }\n                } } }\n",
                     );
                 }
                 STy::Option(inner) => {
@@ -2952,7 +3039,7 @@ impl<'a> Gen<'a> {
                             "        MgFn_{tag}::Site{site_idx}(mg_cap) => {expr},\n"
                         ));
                     }
-                    out.push_str("    }\n");
+                    out.push_str("        _ => unreachable!(),\n    }\n");
                 }
                 _ => unreachable!("only containers registered"),
             }
@@ -3796,7 +3883,7 @@ impl<'a> Gen<'a> {
             out.push_str(&format!(
                 "        g_{}: {},\n",
                 rust_ident(name),
-                ty.default_expr(&self.enums)
+                ty.default_expr_with(&self.enums, &self.fn_dummies())
             ));
         }
         out.push_str("    };\n");
@@ -4114,6 +4201,49 @@ impl<'a> Gen<'a> {
             .collect()
     }
 
+    /// Dummy closure defaults per `fn` signature tag:
+    /// registers one panic-bodied dummy site per signature
+    /// reachable from globals (plus already-registered
+    /// sigs) and returns each sig's constructor expression.
+    /// Dummies exist only to give the startup State literal
+    /// a finite value for `fn`-typed globals; initializers
+    /// overwrite them before any user code runs, and a
+    /// global initializer cannot observe its own dummy
+    /// (checker rejects self-reference). Built once,
+    /// lazily; `lambda_text` invokes it before emitting
+    /// site functions so dummy sites are included.
+    fn fn_dummies(&self) -> BTreeMap<String, String> {
+        if let Some(map) = self.fn_dummy_exprs.borrow().as_ref() {
+            return map.clone();
+        }
+        for ty in self.globals_ty.values() {
+            self.register_fn_sigs(ty);
+        }
+        let sigs: Vec<STy> = self.fn_sigs.borrow().iter().cloned().collect();
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for sig in sigs {
+            let tag = helper_tag(&sig);
+            if map.contains_key(&tag) {
+                continue;
+            }
+            let idx = {
+                let mut reg = self.lambda_sites.borrow_mut();
+                let idx = reg.len();
+                reg.push(dummy_lambda_site(sig.clone()));
+                idx
+            };
+            map.insert(
+                tag.clone(),
+                format!(
+                    "std::rc::Rc::new(MgFn_{tag}::Site{idx}(std::rc::Rc::new({} {{}})))",
+                    cap_struct_name(idx)
+                ),
+            );
+        }
+        *self.fn_dummy_exprs.borrow_mut() = Some(map.clone());
+        map
+    }
+
     fn gen_lambda_fn(&self, site_idx: usize, site: &LambdaSite) -> Result<String, Trap> {
         let Some(STy::Fn {
             params: param_tys,
@@ -4157,6 +4287,9 @@ impl<'a> Gen<'a> {
     /// Emitted before `sizes_text` so walker arms enumerate
     /// the final site registry.
     fn lambda_text(&self) -> Result<String, Trap> {
+        // Register dummy sites for fn-typed globals first
+        // (they are generated with every other site below).
+        let _ = self.fn_dummies();
         // Generate site bodies first (re-reading each site
         // fresh: nested sites' captures fill during their
         // enclosing site's generation), then emit capture
@@ -4181,7 +4314,7 @@ impl<'a> Gen<'a> {
                 .map(|(name, ty)| format!("f_{name}: {}", ty.rust()))
                 .collect();
             out.push_str(&format!(
-                "struct {} {{ {} }}\n",
+                "#[derive(Clone, PartialEq)]\nstruct {} {{ {} }}\n",
                 cap_struct_name(index),
                 fields.join(", ")
             ));
@@ -4209,7 +4342,7 @@ impl<'a> Gen<'a> {
                 .map(|(index, _)| format!("Site{index}(std::rc::Rc<{}>)", cap_struct_name(index)))
                 .collect();
             out.push_str(&format!(
-                "#[derive(Clone)]\nenum MgFn_{tag} {{ {} }}\n",
+                "#[derive(Clone, PartialEq)]\nenum MgFn_{tag} {{ {} }}\n",
                 variants.join(", ")
             ));
         }
@@ -5912,7 +6045,7 @@ impl<'a> FnGen<'a> {
         } else {
             format!(", {}", temps.join(", "))
         };
-        let arms: Vec<String> = self
+        let mut arms: Vec<String> = self
             .g
             .lambda_sites_for_sig(&sig)
             .iter()
@@ -5920,6 +6053,9 @@ impl<'a> FnGen<'a> {
                 format!("MgFn_{tag}::Site{i}(mg_cap) => mgf_lambda_{i}(st, mg_cap{temps_str})")
             })
             .collect();
+        // Dummy sites (registered after this call was
+        // generated) are covered by the unreachable arm.
+        arms.push("_ => unreachable!()".to_string());
         out.push_str(&format!(
             "let mg_r{n} = match &*mg_cl{n} {{ {} }}; st.depth -= 1; mg_r{n}? }}",
             arms.join(", ")
@@ -7168,6 +7304,7 @@ impl<'a> FnGen<'a> {
                 | STy::Record(_)
                 | STy::Enum(_)
                 | STy::Result(_, _)
+                | STy::Fn { .. }
                 | STy::Nil
         ) {
             return Err(self.unsupported("match on a non-scalar value", scrutinee.span));

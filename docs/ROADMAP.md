@@ -19,7 +19,18 @@ ease. Nothing here is implied to exist today.
       counterfactual: removing the guards makes the harness abort.
       libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
       against the zero-dependency rule; revisit if a consumer named
-      nightly toolchain coverage appears.
+      nightly toolchain coverage appears. Feasibility probe
+      (2026-12-15): the workspace has only the stable toolchain
+      installed (`rustup toolchain list` shows stable only;
+      `cargo fuzz` absent), and cargo-fuzz additionally needs
+      the external `libfuzzer-sys` crate — so adoption requires
+      an explicit toolchain+dependency decision (installing a
+      nightly toolchain and vendoring/approving the sys crate),
+      not just code. An opt-in `fuzz/` harness behind a
+      dev-dependency would keep the shipped crate
+      zero-dependency, but the nightly requirement itself is
+      the decision; the deterministic in-repo harness above
+      remains the coverage mechanism until then.
 - [x] TOCTOU-safe path resolution (dirfd-relative opens on Linux):
       component-by-component walk anchored to open directory fds via
       `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW` on every component
@@ -193,9 +204,10 @@ ease. Nothing here is implied to exist today.
       site; equality is site+capture-values; display is the
       bare `fn` keyword through the budgeted walker. Sites
       are pre-collected before body generation so walker/eq
-      arms enumerate the final registry. Documented
-      residual: `fn`-typed globals fail closed E0705 (no
-      finite dummy closure for the startup State literal).
+      arms enumerate the final registry. `fn`-typed globals
+      take registered dummy-site defaults in the startup
+      State literal (panic-bodied sites, unreachable before
+      initializers overwrite them) — no residual boundary.
 - [x] Host effects seam (filesystem slice): library hosts supply
       `Policy::host_effects` (`HostEffects` trait: `read_file` /
       `write_file`) with in-memory/audited implementations; every
