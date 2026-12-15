@@ -10,7 +10,7 @@
 //! `Nil`/`Str`/`Float` values (owned `String`s; reads clone,
 //! since Magilingua values are shared), lists of
 //! scalars/lists/records/enums/options/maps (container
-//! nesting depth capped at 16)
+//! nesting depth capped at 100 — see MAX_CONTAINER_DEPTH)
 //! (on-demand display and recursive charged-size helpers
 //! mirror the tree walker's `charged_size` incl.
 //! `Rc`-identity dedup), maps with scalar/container values
@@ -381,10 +381,17 @@ fn size_fn_name(ty: &STy) -> String {
 /// Maximum container nesting depth admitted by
 /// `nested_elem_ok`. Generated Rust types nest one
 /// `Rc<RefCell<...>>` layer per container level along a
-/// type path, and rustc's drop-check overflows (E0320) at
-/// syntactic depths around 31–33 (measured); 16 keeps a
-/// 2× margin. Deeper types fail closed E0705.
-const MAX_CONTAINER_DEPTH: usize = 16;
+/// type path. rustc's drop-check overflows (E0320) at
+/// syntactic depth ~33 under the default recursion limit
+/// (measured: depth 32 compiles, 34 overflows; boxing
+/// elements is worse, overflowing at 28). The generated
+/// crate pins `#![recursion_limit = "1024"]` (PRELUDE_HEAD),
+/// under which depth 100 compiles (measured; depth 200
+/// needs 4096). The cap sits at the parser's own depth
+/// bound (E0208 beyond ~90 nested literals): deeper types
+/// fail closed E0705 cleanly for host-built ASTs that
+/// bypass the parser.
+const MAX_CONTAINER_DEPTH: usize = 100;
 
 /// Element/inner types admitted inside containers:
 /// recursive over admitted contents; depth is
@@ -1090,6 +1097,7 @@ fn compile_to_rust(
 }
 
 const PRELUDE_HEAD: &str = r#"#![allow(warnings)]
+#![recursion_limit = "1024"]
 use std::io::{BufWriter, Write as _};
 struct MgTrap { code: &'static str, message: String, start: usize, end: usize, help: Option<String>, esc: Option<Box<dyn std::any::Any>> }
 impl MgTrap {

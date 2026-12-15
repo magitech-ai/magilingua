@@ -334,6 +334,19 @@ ease. Nothing here is implied to exist today.
       around depth 31–33; deeper types fail closed E0705).
       The parser's own depth limit (100) keeps host recursion
       over admitted types terminating.
+      Depth-cap raise (2026-12-15): the cap is now 100 (the
+      parser bound). Probes measured the ceiling precisely:
+      the current representation compiles to depth 32 and
+      overflows at 34; boxed-element and boxed-alias
+      representations are worse (overflow at 28); the
+      generated crate's `#![recursion_limit = "1024"]`
+      attribute lifts compilation to depth 100+ (depth 200
+      needs 4096). Beyond the parser bound, programs fail
+      cleanly (E0208) and host-built deep types fail closed
+      E0705 at the cap — never a rustc dump. Pinned by
+      depth-64 native success (counterfactual: removing the
+      attribute restores the E0320 dump and fails the test)
+      and depth-150 clean-failure tests.
       Float-keys slice (2026-12-14): `Map<Float, …>` types are
       admitted (empty maps from signatures run; every key
       operation traps E0312 at runtime after the key charge,
@@ -410,9 +423,10 @@ ease. Nothing here is implied to exist today.
       plus `native_engine_*` tests and a differential fuzz
       harness (`differential_engines_agree`). The subset is
       complete for the current grammar modulo the documented
-      boundaries above (container depth > 16,
-      variable-carried widening that would rebuild List/Map
-      containers at escaping sites, configured library hosts);
+      boundaries above (container depth beyond the parser
+      bound, variable-carried widening that would rebuild
+      List/Map containers at escaping sites, configured
+      library hosts);
       each expansion slice above landed with its own runtime
       value model in generated code.
 
