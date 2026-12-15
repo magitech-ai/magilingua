@@ -138,7 +138,7 @@ principles rather than patches.
   via a `rustc` subprocess) must match it observably — identical
   traps/messages/charges except documented step-trap points —
   enforced by differential tests and a differential fuzz harness.
-  The native backend's subset boundaries (recursive enums, deep
+  The native backend's subset boundaries (deep
   container nesting, a configured library host) are enumerated in
   `docs/ROADMAP.md` v0.5 and `docs/SECURITY.md`.
 - **Not built on Animas.** See the README's "Relationship to Animas":

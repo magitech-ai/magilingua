@@ -4800,57 +4800,325 @@ fn native_engine_enum_container_payloads() {
 }
 
 #[test]
-fn native_engine_recursive_enum_fail_closed() {
-    // Recursive enum types would loop codegen recursion over
-    // payload types (equality/size generation): the registry
-    // gate rejects the cycle member cleanly at its decl span.
-    // (Tree/VM accept them; documented subset boundary.)
+fn native_engine_recursive_enums() {
+    // Recursive enum types — self, mutual, container-mediated,
+    // record-mediated, map-mediated — run on all three engines
+    // with identical display, equality, and size behavior
+    // (iterative walkers in generated code).
     let dir = TempDir::new("native-recursive-enum");
-    for (tag, src, needle) in [
+    for (tag, src, expected) in [
         (
             "self",
-            "enum E { V(E), N }\nfn main() { print(str(E.V(E.N) == E.V(E.N))) }\n",
-            "recursive enum `E`",
+            "enum E { V(E), N }\nfn main() { print(str(E.V(E.N) == E.V(E.N)))\n print(str(E.V(E.N))) }\n",
+            "true\nE.V(E.N)\n",
         ),
         (
             "mutual",
-            "enum A { V(B), N }\nenum B { W(A), M }\nfn main() { print(str(A.V(B.M))) }\n",
-            "recursive enum",
+            concat!(
+                "enum A { V(B), N }\n",
+                "enum B { W(A), M }\n",
+                "fn main() {\n",
+                "    let a = A.V(B.W(A.N))\n",
+                "    print(str(a))\n",
+                "    print(str(a == A.V(B.W(A.N))))\n",
+                "    print(str(a == A.V(B.M)))\n",
+                "}\n",
+            ),
+            "A.V(B.W(A.N))\ntrue\nfalse\n",
         ),
         (
             "container",
-            "enum E { V(List<E>), N }\nfn main() { print(str(E.V([E.N]))) }\n",
-            "recursive enum `E`",
+            concat!(
+                "enum E { V(List<E>), N }\n",
+                "fn main() {\n",
+                "    let e = E.V([E.N, E.V([E.N])])\n",
+                "    print(str(e))\n",
+                "    print(str(e == E.V([E.N, E.V([E.N])])))\n",
+                "    let mut xs: List<E> = []\n",
+                "    push(xs, e)\n",
+                "    match pop(xs) {\n",
+                "        Option.Some(v) => print(str(v)),\n",
+                "        Option.None => print(\"empty\"),\n",
+                "    }\n",
+                "}\n",
+            ),
+            "E.V([E.N, E.V([E.N])])\ntrue\nE.V([E.N, E.V([E.N])])\n",
+        ),
+        (
+            "record",
+            concat!(
+                "type P = { x: Int, e: E }\n",
+                "enum E { V(P), N }\n",
+                "fn main() {\n",
+                "    let e = E.V(P(x: 7, e: E.N))\n",
+                "    print(str(e))\n",
+                "    print(str(e == E.V(P(x: 7, e: E.N))))\n",
+                "    print(str(e == E.V(P(x: 8, e: E.N))))\n",
+                "}\n",
+            ),
+            "E.V({ e: E.N, x: 7 })\ntrue\nfalse\n",
+        ),
+        (
+            "map",
+            concat!(
+                "enum E { V(Map<Str, E>), N }\n",
+                "fn main() {\n",
+                "    let e = E.V([\"k\": E.V([\"j\": E.N])])\n",
+                "    print(str(e))\n",
+                "    print(str(e == E.V([\"k\": E.V([\"j\": E.N])])))\n",
+                "    print(str(e == E.V([\"k\": E.N])))\n",
+                "}\n",
+            ),
+            "E.V([\"k\": E.V([\"j\": E.N])])\ntrue\nfalse\n",
         ),
     ] {
         let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), expected, "{tag}/{engine}");
+            assert!(
+                !stdout(&output).contains("rustc failed"),
+                "{tag}/{engine} leaked a rustc dump"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_engine_recursive_enum_deep_display_drop_and_eq() {
+    // Values far deeper than any type nesting: display elides
+    // at depth 512 exactly like the tree walker (byte-identical
+    // output), a 100k-deep value survives a size-charged pop
+    // and program-end drop (worker-thread stack), and equality
+    // traps E0607 past depth 512 on every engine while a
+    // shallow mismatch still short-circuits to false first.
+    let dir = TempDir::new("native-recursive-enum-deep");
+    let build_loop = concat!(
+        "    let mut t = Expr.Num(0)\n",
+        "    let mut i = 0\n",
+        "    while i < __N__ {\n",
+        "        t = Expr.Add(t, Expr.Num(1))\n",
+        "        i = i + 1\n",
+        "    }\n",
+    );
+    // Display elision + drop at depth 600.
+    let display_src = format!(
+        "enum Expr {{ Num(Int), Add(Expr, Expr) }}\nfn main() {{\n{}    print(str(t))\n}}\n",
+        build_loop.replace("__N__", "600")
+    );
+    let file = dir.write("display.magilingua", &display_src);
+    let mut outputs = Vec::new();
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "display/{engine}: {}",
+            stdout(&output)
+        );
+        outputs.push(stdout(&output));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
+    assert!(
+        outputs[0].contains('\u{2026}'),
+        "expected elision: {}",
+        outputs[0]
+    );
+
+    // 100k-deep build: pop charges the full iterative size,
+    // program-end drop tears the chain down without overflow.
+    let deep_src = format!(
+        concat!(
+            "enum Expr {{ Num(Int), Add(Expr, Expr) }}\n",
+            "fn main() {{\n",
+            "{build}",
+            "    let mut xs: List<Expr> = []\n",
+            "    push(xs, t)\n",
+            "    match pop(xs) {{\n",
+            "        Option.Some(e) => print(\"popped\"),\n",
+            "        Option.None => print(\"empty\"),\n",
+            "    }}\n",
+            "    print(str(t == t))\n",
+            "}}\n",
+        ),
+        build = build_loop.replace("__N__", "100000")
+    );
+    let file = dir.write("deep.magilingua", &deep_src);
+    for engine in ["tree", "native"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "deep/{engine}: {}",
+            stdout(&output)
+        );
+        assert_eq!(stdout(&output), "popped\ntrue\n", "deep/{engine}");
+    }
+
+    // Depth 900k: dropping the chain at program end overflows
+    // a default 8 MiB stack (the generated binary runs on a
+    // 512 MiB worker-thread stack); both engines build and
+    // drop it cleanly under a raised step budget.
+    let drop_src = format!(
+        concat!(
+            "enum Expr {{ Num(Int), Add(Expr, Expr) }}\n",
+            "fn main() {{\n",
+            "{build}",
+            "    print(\"built\")\n",
+            "}}\n",
+        ),
+        build = build_loop.replace("__N__", "900000")
+    );
+    let file = dir.write("drop.magilingua", &drop_src);
+    for engine in ["tree", "native"] {
         let output = run(
             &[
                 "run",
                 file.to_str().unwrap(),
                 "--engine",
-                "native",
+                engine,
+                "--max-steps",
+                "50000000",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "drop/{engine}: {}",
+            stdout(&output)
+        );
+        assert_eq!(stdout(&output), "built\n", "drop/{engine}");
+    }
+
+    // Equality past depth 512 traps E0607 (identical code and
+    // message) on all engines; a shallow mismatch wins first.
+    let build_fn = concat!(
+        "enum Expr { Num(Int), Add(Expr, Expr) }\n",
+        "fn build(n: Int) -> Expr {\n",
+        "    let mut t = Expr.Num(0)\n",
+        "    let mut i = 0\n",
+        "    while i < n {\n",
+        "        t = Expr.Add(t, Expr.Num(1))\n",
+        "        i = i + 1\n",
+        "    }\n",
+        "    t\n",
+        "}\n",
+    );
+    let trap_file = dir.write(
+        "eqtrap.magilingua",
+        &format!("{build_fn}fn main() {{ print(str(build(600) == build(600))) }}\n"),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                trap_file.to_str().unwrap(),
+                "--engine",
+                engine,
                 "--json",
             ],
             dir.path(),
         );
-        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
+        let text = stdout(&output);
         assert!(
-            stdout(&output).contains("E0705"),
-            "{tag} expected E0705: {}",
-            stdout(&output)
-        );
-        assert!(
-            stdout(&output).contains(needle),
-            "{tag} expected {needle}: {}",
-            stdout(&output)
-        );
-        assert!(
-            !stdout(&output).contains("rustc failed"),
-            "{tag} leaked a rustc dump: {}",
-            stdout(&output)
+            text.contains("\"code\":\"E0607\"")
+                && text.contains("values are nested too deeply to compare for equality"),
+            "eqtrap/{engine}: {text}"
         );
     }
+    let false_file = dir.write(
+        "eqfalse.magilingua",
+        &format!(
+            "{build_fn}fn main() {{\n    let a = Expr.Add(Expr.Num(1), build(600))\n    let b = Expr.Add(Expr.Num(2), build(600))\n    print(str(a == b))\n}}\n"
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &["run", false_file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "eqfalse/{engine}: {}",
+            stdout(&output)
+        );
+        assert_eq!(stdout(&output), "false\n", "eqfalse/{engine}");
+    }
+}
+
+#[test]
+fn native_engine_recursive_enum_size_charge_boundary() {
+    // Walker size charges are byte-exact against the tree
+    // model: the minimum --max-memory admitting the charged
+    // pop of a 2000-deep tree is identical on tree and
+    // native (boundary - 1 traps E0704).
+    let dir = TempDir::new("native-recursive-enum-size");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "enum Expr { Num(Int), Add(Expr, Expr) }\n",
+            "fn main() {\n",
+            "    let mut t = Expr.Num(0)\n",
+            "    let mut i = 0\n",
+            "    while i < 2000 {\n",
+            "        t = Expr.Add(t, Expr.Num(1))\n",
+            "        i = i + 1\n",
+            "    }\n",
+            "    let mut xs: List<Expr> = []\n",
+            "    push(xs, t)\n",
+            "    match pop(xs) {\n",
+            "        Option.Some(e) => print(\"ok\"),\n",
+            "        Option.None => print(\"empty\"),\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    let succeeds = |engine: &str, budget: u64| {
+        let budget = budget.to_string();
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--max-memory",
+                &budget,
+            ],
+            dir.path(),
+        );
+        output.status.success() && stdout(&output).contains("ok")
+    };
+    let (mut lo, mut hi) = (1u64, 4_000_000u64);
+    assert!(succeeds("tree", hi), "tree must succeed at the ceiling");
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if succeeds("tree", mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(
+        !succeeds("native", lo - 1),
+        "native must trap below the boundary"
+    );
+    assert!(
+        succeeds("native", lo),
+        "native must succeed at the boundary"
+    );
 }
 
 #[test]

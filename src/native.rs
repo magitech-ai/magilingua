@@ -52,7 +52,7 @@
 //! divergence class as the VM's per-instruction ticks. All
 //! other trap codes/messages/spans are constructed identically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -60,13 +60,13 @@ use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
     E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604, E0605,
-    E0606, E0611, E0701, E0702, E0703, E0704, E0705,
+    E0606, E0607, E0611, E0701, E0702, E0703, E0704, E0705,
 };
 use crate::runtime::{Policy, RunResult, Trap, Value};
 use crate::span::Span;
 use crate::types::{Checked, Effect, Type};
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum STy {
     Int,
     Float,
@@ -124,6 +124,21 @@ impl STy {
         }
     }
     fn default_expr(&self, enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>) -> String {
+        self.default_expr_inner(enums, &mut BTreeSet::new())
+    }
+
+    /// `visiting` holds enum names on the current default
+    /// descent path: re-entering one (a recursive enum) yields
+    /// `unreachable!()` instead of recursing forever when
+    /// generating host code. Defaults only need to typecheck
+    /// (globals are overwritten before user code runs), and
+    /// the placeholder sits inside a payload that real
+    /// initializers replace wholesale.
+    fn default_expr_inner(
+        &self,
+        enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+        visiting: &mut BTreeSet<String>,
+    ) -> String {
         match self {
             STy::Int => "0".to_string(),
             STy::Float => "0.0".to_string(),
@@ -142,7 +157,9 @@ impl STy {
             STy::Record(fields) => {
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|(name, ty)| format!("f_{name}: {}", ty.default_expr(enums)))
+                    .map(|(name, ty)| {
+                        format!("f_{name}: {}", ty.default_expr_inner(enums, visiting))
+                    })
                     .collect();
                 format!(
                     "std::rc::Rc::new({} {{ {} }})",
@@ -154,30 +171,39 @@ impl STy {
             // `mg_program` before any user code runs; these
             // defaults only need to typecheck (Rust evaluates
             // the State literal). First variant / Ok side.
-            STy::Enum(name) => match enums.get(name).and_then(|vs| vs.first()) {
-                Some((variant, payload)) => {
-                    if payload.is_empty() {
-                        format!(
-                            "std::rc::Rc::new(MgEnum_{name}::{})",
-                            enum_variant_rust(variant)
-                        )
-                    } else {
-                        let defs: Vec<String> =
-                            payload.iter().map(|t| t.default_expr(enums)).collect();
-                        format!(
-                            "std::rc::Rc::new(MgEnum_{name}::{}({}))",
-                            enum_variant_rust(variant),
-                            defs.join(", ")
-                        )
-                    }
+            STy::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return "unreachable!()".to_string();
                 }
-                None => "unreachable!()".to_string(),
-            },
+                let rendered = match enums.get(name).and_then(|vs| vs.first()) {
+                    Some((variant, payload)) => {
+                        if payload.is_empty() {
+                            format!(
+                                "std::rc::Rc::new(MgEnum_{name}::{})",
+                                enum_variant_rust(variant)
+                            )
+                        } else {
+                            let defs: Vec<String> = payload
+                                .iter()
+                                .map(|t| t.default_expr_inner(enums, visiting))
+                                .collect();
+                            format!(
+                                "std::rc::Rc::new(MgEnum_{name}::{}({}))",
+                                enum_variant_rust(variant),
+                                defs.join(", ")
+                            )
+                        }
+                    }
+                    None => "unreachable!()".to_string(),
+                };
+                visiting.remove(name);
+                rendered
+            }
             STy::Result(ok, err) => {
                 if **ok != STy::Never {
-                    format!("Ok({})", ok.default_expr(enums))
+                    format!("Ok({})", ok.default_expr_inner(enums, visiting))
                 } else if **err != STy::Never {
-                    format!("Err({})", err.default_expr(enums))
+                    format!("Err({})", err.default_expr_inner(enums, visiting))
                 } else {
                     "unreachable!()".to_string()
                 }
@@ -246,31 +272,6 @@ fn expr_is_empty_coll(e: &Expr) -> bool {
         || matches!(&e.kind, ExprKind::MapLit(entries) if entries.is_empty())
 }
 
-/// Element/inner types admitted inside containers (see
-/// `nested_elem_ok` below): recursive over admitted
-/// contents; depth is parser-bounded (E0208).
-/// Enum names referenced anywhere inside a subset type.
-fn enum_refs(ty: &STy, out: &mut Vec<String>) {
-    match ty {
-        STy::Enum(name) => out.push(name.clone()),
-        STy::List(e) | STy::Option(e) => enum_refs(e, out),
-        STy::Map(k, v) => {
-            enum_refs(k, out);
-            enum_refs(v, out);
-        }
-        STy::Record(fields) => {
-            for (_, f) in fields {
-                enum_refs(f, out);
-            }
-        }
-        STy::Result(o, e) => {
-            enum_refs(o, out);
-            enum_refs(e, out);
-        }
-        _ => {}
-    }
-}
-
 /// Whether widening `from` -> `to` preserves `Rc` identity
 /// of every shared container in the value. Conversions
 /// rebuild `List`/`Map` nodes whose type changed, severing
@@ -316,6 +317,9 @@ fn size_fn_name(ty: &STy) -> String {
 /// 2× margin. Deeper types fail closed E0705.
 const MAX_CONTAINER_DEPTH: usize = 16;
 
+/// Element/inner types admitted inside containers:
+/// recursive over admitted contents; depth is
+/// parser-bounded (E0208).
 fn nested_elem_ok(ty: &STy) -> bool {
     nested_elem_ok_depth(ty, 0)
 }
@@ -839,6 +843,13 @@ struct Gen<'a> {
     /// On-demand Never-widening conversion functions
     /// (fn name -> (from, to) subset types).
     widenings: std::cell::RefCell<BTreeMap<String, (STy, STy)>>,
+    /// Lazily computed recursive-type sets for the iterative
+    /// walkers: types reaching a payload cycle (adaptor types,
+    /// whose size/display/equality route through the walkers)
+    /// and the walker node universe (variant name -> type).
+    /// `None` until first computed; empty when no cycle exists.
+    walker_adaptors: std::cell::RefCell<Option<BTreeSet<STy>>>,
+    walker_nodes: std::cell::RefCell<Option<BTreeMap<String, STy>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -918,9 +929,7 @@ fn compile_to_rust(
     // Enum registry: payloads must be nested_elem_ok types
     // (scalars and admitted containers).
     let mut enums: BTreeMap<String, Vec<(String, Vec<STy>)>> = BTreeMap::new();
-    let mut enum_spans: BTreeMap<String, Span> = BTreeMap::new();
     for info in checked.enums.values() {
-        enum_spans.insert(info.name.clone(), info.span);
         let mut variants: Vec<(String, Vec<STy>)> = Vec::new();
         for (vname, payload_tys, vspan) in &info.variants {
             let mut payload: Vec<STy> = Vec::new();
@@ -946,65 +955,12 @@ fn compile_to_rust(
         }
         enums.insert(info.name.clone(), variants);
     }
-    // Recursive enum types are outside the subset: codegen
-    // recursion over payload types (equality/size generation)
-    // would not terminate. Fail closed at the cycle member.
-    {
-        fn visit(
-            name: &str,
-            enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
-            state: &mut BTreeMap<String, u8>,
-            cyclic: &mut Option<String>,
-        ) {
-            if cyclic.is_some() {
-                return;
-            }
-            match state.get(name) {
-                Some(1) => {
-                    *cyclic = Some(name.to_string());
-                    return;
-                }
-                Some(_) => return,
-                None => {}
-            }
-            state.insert(name.to_string(), 1);
-            if let Some(variants) = enums.get(name) {
-                for (_, payload) in variants {
-                    let mut refs = Vec::new();
-                    for pty in payload {
-                        enum_refs(pty, &mut refs);
-                    }
-                    for r in refs {
-                        if enums.contains_key(&r) {
-                            visit(&r, enums, state, cyclic);
-                            if cyclic.is_some() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            state.insert(name.to_string(), 2);
-        }
-        let mut state: BTreeMap<String, u8> = BTreeMap::new();
-        let mut cyclic: Option<String> = None;
-        for name in enums.keys() {
-            visit(name, &enums, &mut state, &mut cyclic);
-            if cyclic.is_some() {
-                break;
-            }
-        }
-        if let Some(name) = cyclic {
-            let span = enum_spans
-                .get(&name)
-                .copied()
-                .unwrap_or_else(|| Span::point(0));
-            return Err(e0705(
-                format!("native backend does not support recursive enum `{name}`"),
-                span,
-            ));
-        }
-    }
+    // Recursive enum types are supported: types on or reaching
+    // a payload cycle route size/display/equality through the
+    // iterative walkers (`Gen::walker_text`), mirroring the
+    // tree walker's bounded traversals; all other codegen
+    // recursion over payload *types* is guarded by visited sets
+    // (`need_size`, `need_widening`, `default_expr`).
     let codegen = Gen {
         checked,
         globals_ty,
@@ -1014,6 +970,8 @@ fn compile_to_rust(
         display_helpers: std::cell::RefCell::new(BTreeMap::new()),
         size_helpers: std::cell::RefCell::new(BTreeMap::new()),
         widenings: std::cell::RefCell::new(BTreeMap::new()),
+        walker_adaptors: std::cell::RefCell::new(None),
+        walker_nodes: std::cell::RefCell::new(None),
     };
     for variants in codegen.enums.values() {
         for (_, payload) in variants {
@@ -1684,8 +1642,17 @@ impl<'a> Gen<'a> {
             .iter()
             .map(|(n, t)| (n.clone(), t.clone()))
             .collect();
+        let adaptors = self.walker_adaptors();
         let mut out = String::new();
         for (name, ty) in &snapshot {
+            if adaptors.contains(ty) {
+                out.push_str(&format!(
+                    "fn {name}(v: &{}) -> String {{\n    mgh_disp_walk({})\n}}\n",
+                    ty.rust(),
+                    self.node_expr(ty, "v")
+                ));
+                continue;
+            }
             match ty {
                 STy::List(elem) => {
                     let render = self.display_render(elem, "e");
@@ -1732,32 +1699,39 @@ impl<'a> Gen<'a> {
     /// count once per top-level charge by `Rc` identity
     /// (the `mg_seen` set threaded through the recursion).
     fn need_size(&self, ty: &STy) {
+        // Insert-before-descend with a newly-inserted check:
+        // recursive enum payloads revisit their own type, and
+        // the descent must stop there (the size function is
+        // already registered for the cycle member). Scalars
+        // never register (their charges are inline).
+        if matches!(
+            ty,
+            STy::Int | STy::Float | STy::Bool | STy::Nil | STy::Never | STy::Str
+        ) {
+            return;
+        }
+        let fresh = self
+            .size_helpers
+            .borrow_mut()
+            .insert(size_fn_name(ty), ty.clone())
+            .is_none();
+        if !fresh {
+            return;
+        }
         match ty {
             STy::List(e) | STy::Option(e) => {
-                self.size_helpers
-                    .borrow_mut()
-                    .insert(size_fn_name(ty), ty.clone());
                 self.need_size(e);
             }
             STy::Map(k, v) => {
-                self.size_helpers
-                    .borrow_mut()
-                    .insert(size_fn_name(ty), ty.clone());
                 self.need_size(k);
                 self.need_size(v);
             }
             STy::Record(fields) => {
-                self.size_helpers
-                    .borrow_mut()
-                    .insert(size_fn_name(ty), ty.clone());
                 for (_, fty) in fields {
                     self.need_size(fty);
                 }
             }
             STy::Enum(name) => {
-                self.size_helpers
-                    .borrow_mut()
-                    .insert(size_fn_name(ty), ty.clone());
                 if let Some(variants) = self.enums.get(name) {
                     for (_, payload) in variants {
                         for pty in payload {
@@ -1767,14 +1741,563 @@ impl<'a> Gen<'a> {
                 }
             }
             STy::Result(ok, err) => {
-                self.size_helpers
-                    .borrow_mut()
-                    .insert(size_fn_name(ty), ty.clone());
                 self.need_size(ok);
                 self.need_size(err);
             }
             _ => {}
         }
+    }
+
+    /// Immediate component types of `ty` in the STy graph
+    /// (Enum names expand to their payload types).
+    fn sty_children(&self, ty: &STy) -> Vec<STy> {
+        match ty {
+            STy::List(e) | STy::Option(e) => vec![(**e).clone()],
+            STy::Map(k, v) => vec![(**k).clone(), (**v).clone()],
+            STy::Record(fields) => fields.iter().map(|(_, t)| t.clone()).collect(),
+            STy::Result(o, e) => vec![(**o).clone(), (**e).clone()],
+            STy::Enum(name) => self
+                .enums
+                .get(name)
+                .map(|vs| vs.iter().flat_map(|(_, p)| p.iter().cloned()).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Compute (adaptor types, walker node universe). Adaptors
+    /// are every type that can reach a payload cycle; the node
+    /// universe is every container-ish type reachable from an
+    /// adaptor. Both empty when the program has no recursive
+    /// enum type. Seeds are enum payloads only: cycles exist
+    /// only through enum payload edges (a record shape alone
+    /// is a finite structural tree), payload traversal reaches
+    /// every cycle member — and depending only on the
+    /// immutable enum registry keeps the cached sets valid no
+    /// matter when during generation they are first computed
+    /// (record shapes register lazily during body generation).
+    fn compute_walker_sets(&self) -> (BTreeSet<STy>, BTreeMap<String, STy>) {
+        let mut edges: BTreeMap<STy, Vec<STy>> = BTreeMap::new();
+        let mut work: Vec<STy> = Vec::new();
+        for variants in self.enums.values() {
+            for (_, payload) in variants {
+                work.extend(payload.iter().cloned());
+            }
+        }
+        while let Some(ty) = work.pop() {
+            if edges.contains_key(&ty) {
+                continue;
+            }
+            let children = self.sty_children(&ty);
+            work.extend(children.iter().cloned());
+            edges.insert(ty, children);
+        }
+        if edges.is_empty() {
+            return (BTreeSet::new(), BTreeMap::new());
+        }
+        // Kosaraju first pass: iterative DFS finish order.
+        let mut visited: BTreeSet<STy> = BTreeSet::new();
+        let mut finish: Vec<STy> = Vec::new();
+        for start in edges.keys().cloned().collect::<Vec<_>>() {
+            if !visited.insert(start.clone()) {
+                continue;
+            }
+            let mut stack: Vec<(STy, usize)> = vec![(start, 0)];
+            while !stack.is_empty() {
+                let (node, index) = {
+                    let top = stack.last().expect("nonempty stack");
+                    (top.0.clone(), top.1)
+                };
+                let children = edges.get(&node).cloned().unwrap_or_default();
+                if index < children.len() {
+                    let child = children[index].clone();
+                    stack.last_mut().expect("nonempty stack").1 += 1;
+                    if visited.insert(child.clone()) {
+                        stack.push((child, 0));
+                    }
+                } else {
+                    finish.push(stack.pop().expect("nonempty stack").0);
+                }
+            }
+        }
+        // Reversed adjacency.
+        let mut reversed: BTreeMap<STy, Vec<STy>> = BTreeMap::new();
+        for (from, tos) in &edges {
+            for to in tos {
+                reversed.entry(to.clone()).or_default().push(from.clone());
+            }
+        }
+        // Kosaraju second pass: components in reverse finish
+        // order over the reversed graph.
+        let mut assigned: BTreeSet<STy> = BTreeSet::new();
+        let mut cyclic: BTreeSet<STy> = BTreeSet::new();
+        for start in finish.iter().rev() {
+            if !assigned.insert(start.clone()) {
+                continue;
+            }
+            let mut component: Vec<STy> = Vec::new();
+            let mut stack: Vec<STy> = vec![start.clone()];
+            while let Some(node) = stack.pop() {
+                component.push(node.clone());
+                if let Some(preds) = reversed.get(&node) {
+                    for pred in preds {
+                        if assigned.insert(pred.clone()) {
+                            stack.push(pred.clone());
+                        }
+                    }
+                }
+            }
+            let self_loop = component.len() == 1
+                && edges
+                    .get(&component[0])
+                    .is_some_and(|children| children.contains(&component[0]));
+            if component.len() > 1 || self_loop {
+                cyclic.extend(component);
+            }
+        }
+        if cyclic.is_empty() {
+            return (BTreeSet::new(), BTreeMap::new());
+        }
+        // Adaptors: reverse-reachable to the cyclic set.
+        let mut adaptors: BTreeSet<STy> = cyclic.clone();
+        let mut stack: Vec<STy> = cyclic.into_iter().collect();
+        while let Some(node) = stack.pop() {
+            if let Some(preds) = reversed.get(&node) {
+                for pred in preds {
+                    if adaptors.insert(pred.clone()) {
+                        stack.push(pred.clone());
+                    }
+                }
+            }
+        }
+        // Node universe: forward-reachable from adaptors,
+        // container-ish types only (scalars are walker leaves).
+        let mut universe: BTreeSet<STy> = BTreeSet::new();
+        let mut stack: Vec<STy> = adaptors.iter().cloned().collect();
+        let mut seen: BTreeSet<STy> = BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            if matches!(
+                node,
+                STy::List(_)
+                    | STy::Map(_, _)
+                    | STy::Record(_)
+                    | STy::Enum(_)
+                    | STy::Option(_)
+                    | STy::Result(_, _)
+            ) {
+                universe.insert(node.clone());
+            }
+            if let Some(children) = edges.get(&node) {
+                stack.extend(children.iter().cloned());
+            }
+        }
+        let mut sorted: Vec<STy> = universe.into_iter().collect();
+        sorted.sort_by_key(|t| format!("{t:?}"));
+        let nodes: BTreeMap<String, STy> = sorted
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (format!("N{i}"), t))
+            .collect();
+        (adaptors, nodes)
+    }
+
+    /// Types whose size/display/equality route through the
+    /// iterative walkers (every type reaching a payload cycle).
+    fn walker_adaptors(&self) -> BTreeSet<STy> {
+        if let Some(cached) = self.walker_adaptors.borrow().as_ref() {
+            return cached.clone();
+        }
+        let adaptors = self.compute_walker_sets().0;
+        *self.walker_adaptors.borrow_mut() = Some(adaptors.clone());
+        adaptors
+    }
+
+    /// Walker node universe (variant name -> type); empty when
+    /// the program has no recursive enum type.
+    fn walker_nodes(&self) -> BTreeMap<String, STy> {
+        if let Some(cached) = self.walker_nodes.borrow().as_ref() {
+            return cached.clone();
+        }
+        let nodes = self.compute_walker_sets().1;
+        *self.walker_nodes.borrow_mut() = Some(nodes.clone());
+        nodes
+    }
+
+    fn node_variant(&self, ty: &STy) -> String {
+        self.walker_nodes()
+            .iter()
+            .find(|(_, t)| *t == ty)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| panic!("walker node missing for {ty:?}"))
+    }
+
+    /// Expression converting a place of type `ty` into the
+    /// walkers' `MgNode` (placed values are references or
+    /// owned clones — `({place}).clone()` covers both).
+    fn node_expr(&self, ty: &STy, place: &str) -> String {
+        match ty {
+            STy::Int => format!("MgNode::Int(*{place})"),
+            STy::Bool => format!("MgNode::Bool(*{place})"),
+            STy::Float => format!("MgNode::Float(*{place})"),
+            STy::Str => format!("MgNode::Str(({place}).clone())"),
+            STy::Nil | STy::Never => "MgNode::Nil".to_string(),
+            _ => format!("MgNode::{}(({place}).clone())", self.node_variant(ty)),
+        }
+    }
+
+    /// The iterative traversals for recursive types, emitted
+    /// once when any cycle exists (empty otherwise). Each
+    /// mirrors the tree walker's traversal exactly:
+    /// `mgh_size_walk` mirrors `charged_size` (Rc-identity
+    /// dedup through the caller's seen set), `mgh_disp_walk`
+    /// mirrors `Value::render` (depth-512 elision, 10,000-node
+    /// budget, ancestor-cycle elision), and `mgh_eq_walk`
+    /// mirrors `values_equal_at` (left-to-right depth-first,
+    /// ptr_eq shortcuts, E0607 past depth 512). Depth/node
+    /// budgets count from the walker root; adaptor entry from
+    /// a non-walker helper (a non-cycle wrapper type) resets
+    /// them — a documented residual affecting only values
+    /// deeper than ~512 nesting through such wrappers.
+    fn walker_text(&self) -> String {
+        let nodes = self.walker_nodes();
+        if nodes.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        out.push_str(
+            "#[derive(Clone)]\nenum MgNode { Int(i64), Bool(bool), Float(f64), Str(String), Nil",
+        );
+        for (name, ty) in &nodes {
+            out.push_str(&format!(", {name}({})", ty.rust()));
+        }
+        out.push_str(" }\n");
+        out.push_str(&self.size_walk_text(&nodes));
+        out.push_str(&self.disp_walk_text(&nodes));
+        out.push_str(&self.eq_walk_text(&nodes));
+        out
+    }
+
+    fn size_walk_text(&self, nodes: &BTreeMap<String, STy>) -> String {
+        let mut out = String::new();
+        out.push_str("fn mgh_size_walk(mg_root: MgNode, mg_seen: &mut std::collections::HashSet<usize>) -> u64 {\n");
+        out.push_str(
+            "    let mut mg_total: u64 = 0;\n    let mut mg_stack: Vec<MgNode> = vec![mg_root];\n",
+        );
+        out.push_str("    while let Some(mg_n) = mg_stack.pop() {\n        match mg_n {\n");
+        out.push_str("            MgNode::Int(_) | MgNode::Bool(_) | MgNode::Float(_) | MgNode::Nil => { mg_total += 16; }\n");
+        out.push_str("            MgNode::Str(mg_s) => { mg_total += 16 + mg_s.len() as u64; }\n");
+        for (name, ty) in nodes {
+            match ty {
+                STy::List(elem) => {
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ if mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize) {{ let mg_b = mg_r.borrow(); mg_total += 16 + 8 * mg_b.len() as u64; for mg_e in mg_b.iter() {{ mg_stack.push({}); }} }} }}\n",
+                        self.node_expr(elem, "mg_e")
+                    ));
+                }
+                STy::Map(_, v) => {
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ if mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize) {{ let mg_b = mg_r.borrow(); mg_total += 16; for (mg_k, mg_v) in mg_b.iter() {{ mg_total += match mg_k {{ MgKey::S(mg_ks) => 16 + mg_ks.len() as u64, _ => 16 }}; mg_stack.push({}); }} }} }}\n",
+                        self.node_expr(v, "mg_v")
+                    ));
+                }
+                STy::Record(fields) => {
+                    let mut body = format!(
+                        "            MgNode::{name}(mg_r) => {{ if mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize) {{ mg_total += 16;"
+                    );
+                    for (fname, fty) in fields {
+                        body.push_str(&format!(
+                            " mg_total += {}; mg_stack.push({});",
+                            fname.len(),
+                            self.node_expr(fty, &format!("&mg_r.f_{fname}"))
+                        ));
+                    }
+                    body.push_str(" } }\n");
+                    out.push_str(&body);
+                }
+                STy::Enum(ename) => {
+                    let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ let mg_first = mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize); match &*mg_r {{\n"
+                    ));
+                    for (vname, payload) in &variants {
+                        let rv = enum_variant_rust(vname);
+                        let head = format!("16 + {} + {}", ename.len(), vname.len());
+                        if payload.is_empty() {
+                            out.push_str(&format!(
+                                "                MgEnum_{ename}::{rv} => {{ mg_total += {head}; }}\n"
+                            ));
+                        } else {
+                            let binds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("p{i}")).collect();
+                            let mut arm = format!(
+                                "                MgEnum_{ename}::{rv}({}) => {{ mg_total += {head}; if mg_first {{",
+                                binds.join(", ")
+                            );
+                            for (i, pty) in payload.iter().enumerate() {
+                                arm.push_str(&format!(
+                                    " mg_stack.push({});",
+                                    self.node_expr(pty, &format!("p{i}"))
+                                ));
+                            }
+                            arm.push_str(" } }\n");
+                            out.push_str(&arm);
+                        }
+                    }
+                    if variants.is_empty() {
+                        out.push_str("                _ => unreachable!(),\n");
+                    }
+                    out.push_str("            } }\n");
+                }
+                STy::Option(inner) => {
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ mg_total += 16; if let Some(mg_x) = &mg_r {{ mg_stack.push({}); }} }}\n",
+                        self.node_expr(inner, "mg_x")
+                    ));
+                }
+                STy::Result(ok, err) => {
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ mg_total += 16; match &mg_r {{ Ok(mg_x) => mg_stack.push({}), Err(mg_e) => mg_stack.push({}) }} }}\n",
+                        self.node_expr(ok, "mg_x"),
+                        self.node_expr(err, "mg_e")
+                    ));
+                }
+                _ => unreachable!("walker nodes are container-ish"),
+            }
+        }
+        out.push_str("        }\n    }\n    mg_total\n}\n");
+        out
+    }
+
+    fn disp_walk_text(&self, nodes: &BTreeMap<String, STy>) -> String {
+        let mut out = String::new();
+        out.push_str("enum MgDispFrame { Node(MgNode, usize), Text(String), Pop(usize) }\n");
+        out.push_str("fn mgh_disp_walk(mg_root: MgNode) -> String {\n");
+        out.push_str("    let mut mg_out = String::new();\n    let mut mg_stack: Vec<MgDispFrame> = vec![MgDispFrame::Node(mg_root, 0)];\n    let mut mg_anc: Vec<usize> = Vec::new();\n    let mut mg_nodes: usize = 0;\n");
+        out.push_str("    while let Some(mg_fr) = mg_stack.pop() {\n        match mg_fr {\n");
+        out.push_str("            MgDispFrame::Text(mg_t) => { mg_out.push_str(&mg_t); }\n");
+        out.push_str("            MgDispFrame::Pop(_) => { mg_anc.pop(); }\n");
+        out.push_str("            MgDispFrame::Node(mg_n, mg_depth) => {\n");
+        out.push_str("                mg_nodes += 1;\n                if mg_depth > 512 || mg_nodes > 10000 { mg_out.push_str(\"\\u{2026}\"); continue; }\n");
+        out.push_str("                match mg_n {\n");
+        out.push_str(
+            "                    MgNode::Int(mg_v) => { mg_out.push_str(&mg_v.to_string()); }\n",
+        );
+        out.push_str(
+            "                    MgNode::Bool(mg_v) => { mg_out.push_str(&mg_v.to_string()); }\n",
+        );
+        out.push_str("                    MgNode::Float(mg_v) => { mg_out.push_str(&mgh_str_float(mg_v)); }\n");
+        out.push_str("                    MgNode::Nil => { mg_out.push_str(\"nil\"); }\n");
+        out.push_str("                    MgNode::Str(mg_v) => { mg_out.push_str(&format!(\"\\\"{}\\\"\", mg_v)); }\n");
+        for (name, ty) in nodes {
+            match ty {
+                STy::List(elem) => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_elems: Vec<MgNode> = mg_r.borrow().iter().map(|mg_e| {}).collect(); let mg_len = mg_elems.len(); mg_out.push('['); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\"]\".to_string())); for (mg_i, mg_el) in mg_elems.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); }} }} }}\n",
+                        self.node_expr(elem, "mg_e")
+                    ));
+                }
+                STy::Map(_, v) => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_entries: Vec<(String, MgNode)> = mg_r.borrow().iter().map(|(mg_k, mg_v)| (format!(\"{{}}: \", mgh_key_render(mg_k)), {})).collect(); let mg_len = mg_entries.len(); mg_out.push('['); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\"]\".to_string())); for (mg_i, (mg_kt, mg_el)) in mg_entries.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); mg_stack.push(MgDispFrame::Text(mg_kt)); }} }} }}\n",
+                        self.node_expr(v, "mg_v")
+                    ));
+                }
+                STy::Record(fields) => {
+                    let entries: Vec<String> = fields
+                        .iter()
+                        .map(|(fname, fty)| {
+                            format!(
+                                "(format!(\"{fname}: \"), {})",
+                                self.node_expr(fty, &format!("&mg_r.f_{fname}"))
+                            )
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_entries: Vec<(String, MgNode)> = vec![{}]; let mg_len = mg_entries.len(); mg_out.push_str(\"{{ \"); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\" }}\".to_string())); for (mg_i, (mg_kt, mg_el)) in mg_entries.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); mg_stack.push(MgDispFrame::Text(mg_kt)); }} }} }}\n",
+                        entries.join(", ")
+                    ));
+                }
+                STy::Enum(ename) => {
+                    let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ match &*mg_r {{\n"
+                    ));
+                    for (vname, payload) in &variants {
+                        let rv = enum_variant_rust(vname);
+                        if payload.is_empty() {
+                            out.push_str(&format!(
+                                "                        MgEnum_{ename}::{rv} => {{ mg_out.push_str(\"{ename}.{vname}\"); }}\n"
+                            ));
+                        } else {
+                            let binds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("p{i}")).collect();
+                            let elems: Vec<String> = payload
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pty)| self.node_expr(pty, &format!("p{i}")))
+                                .collect();
+                            out.push_str(&format!(
+                                "                        MgEnum_{ename}::{rv}({}) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_elems: Vec<MgNode> = vec![{}]; let mg_len = mg_elems.len(); mg_out.push_str(\"{ename}.{vname}(\"); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\")\".to_string())); for (mg_i, mg_el) in mg_elems.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); }} }} }}\n",
+                                binds.join(", "),
+                                elems.join(", ")
+                            ));
+                        }
+                    }
+                    if variants.is_empty() {
+                        out.push_str("                        _ => unreachable!(),\n");
+                    }
+                    out.push_str("                    } }\n");
+                }
+                STy::Option(inner) => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ match &mg_r {{ None => mg_out.push_str(\"Option.None\"), Some(mg_x) => {{ mg_out.push_str(\"Option.Some(\"); mg_stack.push(MgDispFrame::Text(\")\".to_string())); mg_stack.push(MgDispFrame::Node({}, mg_depth + 1)); }} }} }}\n",
+                        self.node_expr(inner, "mg_x")
+                    ));
+                }
+                STy::Result(ok, err) => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ match &mg_r {{ Ok(mg_x) => {{ mg_out.push_str(\"Result.Ok(\"); mg_stack.push(MgDispFrame::Text(\")\".to_string())); mg_stack.push(MgDispFrame::Node({}, mg_depth + 1)); }}, Err(mg_e) => {{ mg_out.push_str(\"Result.Err(\"); mg_stack.push(MgDispFrame::Text(\")\".to_string())); mg_stack.push(MgDispFrame::Node({}, mg_depth + 1)); }} }} }}\n",
+                        self.node_expr(ok, "mg_x"),
+                        self.node_expr(err, "mg_e")
+                    ));
+                }
+                _ => unreachable!("walker nodes are container-ish"),
+            }
+        }
+        out.push_str("                }\n            }\n        }\n    }\n    mg_out\n}\n");
+        out
+    }
+
+    fn eq_walk_text(&self, nodes: &BTreeMap<String, STy>) -> String {
+        let mut out = String::new();
+        // Frame enum: a pair frame plus one scan frame per map
+        // node (scan frames preserve the tree walker's exact
+        // left-to-right trap-vs-false precedence for maps).
+        out.push_str("enum MgEqFrame { Pair(MgNode, MgNode, usize)");
+        for (name, ty) in nodes {
+            if let STy::Map(_, v) = ty {
+                out.push_str(&format!(
+                    ", MapScan{name}(std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<MgKey, {}>>>, std::collections::VecDeque<(MgKey, MgNode)>, usize)",
+                    v.rust()
+                ));
+            }
+        }
+        out.push_str(" }\n");
+        out.push_str("fn mgh_eq_walk(mg_a0: MgNode, mg_b0: MgNode, mg_s: usize, mg_e: usize) -> Result<bool, MgTrap> {\n");
+        out.push_str(
+            "    let mut mg_stack: Vec<MgEqFrame> = vec![MgEqFrame::Pair(mg_a0, mg_b0, 0)];\n",
+        );
+        out.push_str("    while let Some(mg_fr) = mg_stack.pop() {\n        match mg_fr {\n");
+        out.push_str(&format!(
+            "            MgEqFrame::Pair(mg_a, mg_b, mg_depth) => {{ if mg_depth > 512 {{ return Err(MgTrap::coded({E0607:?}, \"values are nested too deeply to compare for equality\", mg_s, mg_e, None)); }} match (mg_a, mg_b) {{\n"
+        ));
+        out.push_str("                (MgNode::Int(mg_x), MgNode::Int(mg_y)) => { if mg_x != mg_y { return Ok(false); } }\n");
+        out.push_str("                (MgNode::Bool(mg_x), MgNode::Bool(mg_y)) => { if mg_x != mg_y { return Ok(false); } }\n");
+        out.push_str("                (MgNode::Str(mg_x), MgNode::Str(mg_y)) => { if mg_x != mg_y { return Ok(false); } }\n");
+        out.push_str("                (MgNode::Float(mg_x), MgNode::Float(mg_y)) => { if mg_x != mg_y { return Ok(false); } }\n");
+        out.push_str("                (MgNode::Nil, MgNode::Nil) => {}\n");
+        for (name, ty) in nodes {
+            match ty {
+                STy::List(elem) => {
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ let mg_pairs: Vec<(MgNode, MgNode)> = {{ let mg_b1 = mg_x.borrow(); let mg_b2 = mg_y.borrow(); if mg_b1.len() != mg_b2.len() {{ return Ok(false); }} mg_b1.iter().zip(mg_b2.iter()).map(|(mg_p, mg_q)| ({}, {})).collect() }}; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }} }}\n",
+                        self.node_expr(elem, "mg_p"),
+                        self.node_expr(elem, "mg_q")
+                    ));
+                }
+                STy::Map(_, v) => {
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ let mg_entries: std::collections::VecDeque<(MgKey, MgNode)> = {{ let mg_b1 = mg_x.borrow(); if mg_b1.len() != mg_y.borrow().len() {{ return Ok(false); }} mg_b1.iter().map(|(mg_k, mg_v)| (mg_k.clone(), {})).collect() }}; mg_stack.push(MgEqFrame::MapScan{name}(mg_y, mg_entries, mg_depth)); }} }}\n",
+                        self.node_expr(v, "mg_v")
+                    ));
+                }
+                STy::Record(fields) => {
+                    let pairs: Vec<String> = fields
+                        .iter()
+                        .map(|(fname, fty)| {
+                            format!(
+                                "({}, {})",
+                                self.node_expr(fty, &format!("&mg_x.f_{fname}")),
+                                self.node_expr(fty, &format!("&mg_y.f_{fname}"))
+                            )
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ let mg_pairs: Vec<(MgNode, MgNode)> = vec![{}]; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }} }}\n",
+                        pairs.join(", ")
+                    ));
+                }
+                STy::Enum(ename) => {
+                    let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ match (&*mg_x, &*mg_y) {{\n"
+                    ));
+                    for (vname, payload) in &variants {
+                        let rv = enum_variant_rust(vname);
+                        if payload.is_empty() {
+                            out.push_str(&format!(
+                                "                    (MgEnum_{ename}::{rv}, MgEnum_{ename}::{rv}) => {{}}\n"
+                            ));
+                        } else {
+                            let pbinds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("p{i}")).collect();
+                            let qbinds: Vec<String> =
+                                (0..payload.len()).map(|i| format!("q{i}")).collect();
+                            let pairs: Vec<String> = payload
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pty)| {
+                                    format!(
+                                        "({}, {})",
+                                        self.node_expr(pty, &format!("p{i}")),
+                                        self.node_expr(pty, &format!("q{i}"))
+                                    )
+                                })
+                                .collect();
+                            out.push_str(&format!(
+                                "                    (MgEnum_{ename}::{rv}({}), MgEnum_{ename}::{rv}({})) => {{ let mg_pairs: Vec<(MgNode, MgNode)> = vec![{}]; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }}\n",
+                                pbinds.join(", "),
+                                qbinds.join(", "),
+                                pairs.join(", ")
+                            ));
+                        }
+                    }
+                    out.push_str("                    _ => { return Ok(false); }\n");
+                    out.push_str("                } } }\n");
+                }
+                STy::Option(inner) => {
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ match (&mg_x, &mg_y) {{ (Some(mg_p), Some(mg_q)) => mg_stack.push(MgEqFrame::Pair({}, {}, mg_depth + 1)), (None, None) => {{}}, _ => {{ return Ok(false); }} }} }}\n",
+                        self.node_expr(inner, "mg_p"),
+                        self.node_expr(inner, "mg_q")
+                    ));
+                }
+                STy::Result(ok, err) => {
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ match (&mg_x, &mg_y) {{ (Ok(mg_p), Ok(mg_q)) => mg_stack.push(MgEqFrame::Pair({}, {}, mg_depth + 1)), (Err(mg_p), Err(mg_q)) => mg_stack.push(MgEqFrame::Pair({}, {}, mg_depth + 1)), _ => {{ return Ok(false); }} }} }}\n",
+                        self.node_expr(ok, "mg_p"),
+                        self.node_expr(ok, "mg_q"),
+                        self.node_expr(err, "mg_p"),
+                        self.node_expr(err, "mg_q")
+                    ));
+                }
+                _ => unreachable!("walker nodes are container-ish"),
+            }
+        }
+        out.push_str("                _ => { return Ok(false); }\n            } }\n");
+        for (name, ty) in nodes {
+            if let STy::Map(_, v) = ty {
+                out.push_str(&format!(
+                    "            MgEqFrame::MapScan{name}(mg_bmap, mut mg_entries, mg_depth) => {{ if let Some((mg_k, mg_va)) = mg_entries.pop_front() {{ let mg_vb = {{ let mg_bb = mg_bmap.borrow(); match mg_bb.get(&mg_k) {{ Some(mg_v) => {}, None => {{ return Ok(false); }} }} }}; if !mg_entries.is_empty() {{ mg_stack.push(MgEqFrame::MapScan{name}(mg_bmap, mg_entries, mg_depth)); }} mg_stack.push(MgEqFrame::Pair(mg_va, mg_vb, mg_depth + 1)); }} }}\n",
+                    self.node_expr(v, "mg_v")
+                ));
+            }
+        }
+        out.push_str("        }\n    }\n    Ok(true)\n}\n");
+        out
     }
 
     /// Charge expression for a fresh top-level value at
@@ -1823,12 +2346,24 @@ impl<'a> Gen<'a> {
             .iter()
             .map(|(n, t)| (n.clone(), t.clone()))
             .collect();
+        let adaptors = self.walker_adaptors();
         let mut out = String::new();
         for (name, ty) in &snapshot {
             out.push_str(&format!(
                 "fn {name}(v: &{}, mg_seen: &mut std::collections::HashSet<usize>) -> u64 {{\n",
                 ty.rust()
             ));
+            if adaptors.contains(ty) {
+                // Recursive values can nest unboundedly: charge
+                // through the iterative walker (same formulas,
+                // same shared seen set).
+                out.push_str(&format!(
+                    "    mgh_size_walk({}, mg_seen)\n",
+                    self.node_expr(ty, "v")
+                ));
+                out.push_str("}\n");
+                continue;
+            }
             match ty {
                 STy::List(elem) => {
                     let esize = self.size_of_expr(elem, "e");
@@ -1926,6 +2461,7 @@ impl<'a> Gen<'a> {
             }
             out.push_str("}\n");
         }
+        out.push_str(&self.walker_text());
         out
     }
 
@@ -2155,6 +2691,7 @@ impl<'a> Gen<'a> {
     /// generated, so late registrations are still included;
     /// Rust item order is declaration-independent).
     fn structs_text(&self) -> String {
+        let adaptors = self.walker_adaptors();
         let mut out = String::new();
         for (name, fields) in self.shapes.borrow().iter() {
             let field_decls: Vec<String> = fields
@@ -2168,7 +2705,12 @@ impl<'a> Gen<'a> {
             out.push_str(&format!(
                 "fn mgh_str_record_{name}(v: &std::rc::Rc<{name}>) -> String {{\n"
             ));
-            if fields.is_empty() {
+            if adaptors.contains(&STy::Record(fields.clone())) {
+                out.push_str(&format!(
+                    "    mgh_disp_walk({})\n}}\n",
+                    self.node_expr(&STy::Record(fields.clone()), "v")
+                ));
+            } else if fields.is_empty() {
                 out.push_str("    \"{  }\".to_string()\n}\n");
             } else {
                 let parts: Vec<String> = fields
@@ -2216,6 +2758,7 @@ impl<'a> Gen<'a> {
                 _ => place.to_string(),
             }
         }
+        let adaptors = self.walker_adaptors();
         let mut out = String::new();
         for (ename, variants) in &self.enums {
             let vdecls: Vec<String> = variants
@@ -2235,8 +2778,16 @@ impl<'a> Gen<'a> {
                 vdecls.join(", ")
             ));
             out.push_str(&format!(
-                "fn mgh_str_enum_{ename}(v: &std::rc::Rc<MgEnum_{ename}>) -> String {{\n    match &**v {{\n"
+                "fn mgh_str_enum_{ename}(v: &std::rc::Rc<MgEnum_{ename}>) -> String {{\n"
             ));
+            if adaptors.contains(&STy::Enum(ename.clone())) {
+                out.push_str(&format!(
+                    "    mgh_disp_walk({})\n}}\n",
+                    self.node_expr(&STy::Enum(ename.clone()), "v")
+                ));
+                continue;
+            }
+            out.push_str("    match &**v {\n");
             for (vname, payload) in variants {
                 let rv = enum_variant_rust(vname);
                 if payload.is_empty() {
@@ -2678,7 +3229,15 @@ impl<'a> Gen<'a> {
         out.push_str(&self.sizes_text());
         out.push_str(&self.widenings_text());
         // main(): state init, run, protocol report.
-        out.push_str("fn main() {\n");
+        // The program runs on a worker thread with a large
+        // stack: dropping a deeply nested value (a recursive
+        // enum chain) recurses in Rust drop glue, and the tree
+        // walker survives depths (100k+) that overflow the
+        // default 8 MiB main-thread stack. The traversals that
+        // can be iterative are (the walkers); this bounds the
+        // rest (value drops, widening rebuilds). Spawn failure
+        // falls back to running inline.
+        out.push_str("fn main() {\n    match std::thread::Builder::new().stack_size(536870912).spawn(mg_main_inner) { Ok(mg_h) => { if mg_h.join().is_err() { std::process::exit(101); } } Err(_) => { mg_main_inner(); } }\n}\nfn mg_main_inner() {\n");
         out.push_str("    let mut st = State {\n");
         out.push_str("        steps: 0,\n        depth: 0,\n");
         out.push_str(&format!("        max_steps: {},\n", policy.max_steps));
@@ -4347,34 +4906,45 @@ impl<'a> FnGen<'a> {
                     let lt2 = self.fresh("l");
                     let rt2 = self.fresh("r");
                     let sym = if op == BinOp::Eq { "==" } else { "!=" };
-                    let cmp = match &lt {
-                        // Tree values_equal short-circuits ptr_eq
-                        // lists (a NaN-containing list equals
-                        // itself); mirror before element compare.
-                        STy::List(_) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
-                        STy::Map(_, _) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
-                        STy::Enum(_) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
-                        STy::Result(_, _) => value_eq_expr(&lt, &lt2, &rt2, &self.g.enums),
-                        STy::Record(fields) => {
-                            if fields.is_empty() {
-                                "true".to_string()
-                            } else {
-                                format!(
-                                    "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || ({})",
-                                    fields_eq_expr(fields, &lt2, &rt2, &self.g.enums)
-                                )
+                    // Recursive types compare through the
+                    // iterative walker (values can nest
+                    // unboundedly; the generated expression
+                    // recursion and derived PartialEq would
+                    // overflow the generated binary's stack).
+                    let walker = self.g.walker_adaptors().contains(&lt);
+                    let cmp = if walker {
+                        self.g.value_eq_expr(&lt, &lt2, &rt2, span)
+                    } else {
+                        match &lt {
+                            // Tree values_equal short-circuits ptr_eq
+                            // lists (a NaN-containing list equals
+                            // itself); mirror before element compare.
+                            STy::List(_) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
+                            STy::Map(_, _) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
+                            STy::Enum(_) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
+                            STy::Result(_, _) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
+                            STy::Record(fields) => {
+                                if fields.is_empty() {
+                                    "true".to_string()
+                                } else {
+                                    format!(
+                                        "std::rc::Rc::ptr_eq(&{lt2}, &{rt2}) || ({})",
+                                        self.g.fields_eq_expr(fields, &lt2, &rt2, span)
+                                    )
+                                }
                             }
+                            _ => format!("{lt2} {sym} {rt2}"),
                         }
-                        _ => format!("{lt2} {sym} {rt2}"),
                     };
-                    let cmp = if matches!(
+                    let cmp = if (matches!(
                         &lt,
                         STy::List(_)
                             | STy::Map(_, _)
                             | STy::Record(_)
                             | STy::Enum(_)
                             | STy::Result(_, _)
-                    ) && op == BinOp::Ne
+                    ) || walker)
+                        && op == BinOp::Ne
                     {
                         format!("!({cmp})")
                     } else {
@@ -5006,7 +5576,9 @@ impl<'a> FnGen<'a> {
                 // Lists compare with the tree walker's ptr_eq
                 // shortcut (NaN self-equality); other types use
                 // plain inequality on the temps.
-                let cond = if let STy::Record(fields) = &lt {
+                let cond = if self.g.walker_adaptors().contains(&lt) {
+                    format!("!({})", self.g.value_eq_expr(&lt, "mg_a", "mg_b", span))
+                } else if let STy::Record(fields) = &lt {
                     // Records compare fieldwise (Rc deref) with
                     // the ptr_eq shortcut (NaN field self-eq).
                     if fields.is_empty() {
@@ -5014,14 +5586,14 @@ impl<'a> FnGen<'a> {
                     } else {
                         format!(
                             "!(std::rc::Rc::ptr_eq(&mg_a, &mg_b) || ({}))",
-                            fields_eq_expr(fields, "mg_a", "mg_b", &self.g.enums)
+                            self.g.fields_eq_expr(fields, "mg_a", "mg_b", span)
                         )
                     }
                 } else if matches!(
                     lt,
                     STy::List(_) | STy::Map(_, _) | STy::Result(_, _) | STy::Enum(_)
                 ) {
-                    format!("!({})", value_eq_expr(&lt, "mg_a", "mg_b", &self.g.enums))
+                    format!("!({})", self.g.value_eq_expr(&lt, "mg_a", "mg_b", span))
                 } else {
                     "mg_a != mg_b".to_string()
                 };
@@ -6005,110 +6577,117 @@ impl<'a> FnGen<'a> {
 /// (so NaN-containing shared values self-equal), then compare
 /// contents. Used for record fieldwise comparison, where a
 /// plain `==` on an `Rc` field would be pointer equality.
-fn value_eq_expr(
-    ty: &STy,
-    a: &str,
-    b: &str,
-    enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
-) -> String {
-    match ty {
-        // Lists compare elementwise (zip) after the ptr_eq
-        // shortcut: derived Vec equality would miss the
-        // shortcut for shared NaN-containing elements.
-        STy::List(elem) => format!(
-            "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|(mg_x, mg_y)| {}))",
-            value_eq_expr(elem, "mg_x", "mg_y", enums)
-        ),
-        // Maps compare entrywise in key order (both sides are
-        // BTreeMaps over the same MgKey order) after the
-        // ptr_eq shortcut. The value comparison is
-        // parenthesized: it may itself be a top-level `||`
-        // form, and `&&` binds tighter than `||`.
-        STy::Map(_, v) => format!(
-            "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && ({})))",
-            value_eq_expr(v, "mg_v1", "mg_v2", enums)
-        ),
-        STy::Option(inner) => format!(
-            "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
-            value_eq_expr(inner, "mg_x", "mg_y", enums)
-        ),
-        STy::Result(ok, err) => format!(
-            "match (&{a}, &{b}) {{ (Ok(mg_x), Ok(mg_y)) => {}, (Err(mg_x), Err(mg_y)) => {}, _ => false }}",
-            value_eq_expr(ok, "mg_x", "mg_y", enums),
-            value_eq_expr(err, "mg_x", "mg_y", enums)
-        ),
-        STy::Enum(name) => match enums.get(name) {
-            Some(variants) => {
-                // `.as_ref()` normalizes owned Rc places and
-                // reference places alike to `&MgEnum_<name>`.
-                let mut arms = format!("match ({a}.as_ref(), {b}.as_ref()) {{ ");
-                for (vname, payload) in variants {
-                    let rv = enum_variant_rust(vname);
-                    let pbinds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();
-                    let qbinds: Vec<String> = (0..payload.len()).map(|i| format!("q{i}")).collect();
-                    let pat = |binds: &[String]| {
-                        if binds.is_empty() {
-                            format!("MgEnum_{name}::{rv}")
-                        } else {
-                            format!("MgEnum_{name}::{rv}({})", binds.join(", "))
-                        }
-                    };
-                    let conj: Vec<String> = payload
-                        .iter()
-                        .enumerate()
-                        .map(|(i, pty)| {
-                            format!("({})", value_eq_expr(pty, &pbinds[i], &qbinds[i], enums))
-                        })
-                        .collect();
-                    let body = if conj.is_empty() {
-                        "true".to_string()
-                    } else {
-                        conj.join(" && ")
-                    };
-                    arms.push_str(&format!(
-                        "({}, {}) => {}, ",
-                        pat(&pbinds),
-                        pat(&qbinds),
-                        body
-                    ));
-                }
-                arms.push_str("_ => false }");
-                format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || {arms}")
-            }
-            None => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
-        },
-        STy::Record(fields) => {
-            if fields.is_empty() {
-                "true".to_string()
-            } else {
-                format!(
-                    "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({})",
-                    fields_eq_expr(fields, a, b, enums)
-                )
-            }
+impl<'a> Gen<'a> {
+    fn value_eq_expr(&self, ty: &STy, a: &str, b: &str, span: Span) -> String {
+        if self.walker_adaptors().contains(ty) {
+            return format!(
+                "mgh_eq_walk({}, {}, {}, {})?",
+                self.node_expr(ty, a),
+                self.node_expr(ty, b),
+                span.start,
+                span.end
+            );
         }
-        _ => format!("{a} == {b}"),
+        let enums = &self.enums;
+        match ty {
+            // Lists compare elementwise (zip) after the ptr_eq
+            // shortcut: derived Vec equality would miss the
+            // shortcut for shared NaN-containing elements.
+            STy::List(elem) => format!(
+                "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|(mg_x, mg_y)| {}))",
+                self.value_eq_expr(elem, "mg_x", "mg_y", span)
+            ),
+            // Maps compare entrywise in key order (both sides are
+            // BTreeMaps over the same MgKey order) after the
+            // ptr_eq shortcut. The value comparison is
+            // parenthesized: it may itself be a top-level `||`
+            // form, and `&&` binds tighter than `||`.
+            STy::Map(_, v) => format!(
+                "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && ({})))",
+                self.value_eq_expr(v, "mg_v1", "mg_v2", span)
+            ),
+            STy::Option(inner) => format!(
+                "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
+                self.value_eq_expr(inner, "mg_x", "mg_y", span)
+            ),
+            STy::Result(ok, err) => format!(
+                "match (&{a}, &{b}) {{ (Ok(mg_x), Ok(mg_y)) => {}, (Err(mg_x), Err(mg_y)) => {}, _ => false }}",
+                self.value_eq_expr(ok, "mg_x", "mg_y", span),
+                self.value_eq_expr(err, "mg_x", "mg_y", span)
+            ),
+            STy::Enum(name) => match enums.get(name) {
+                Some(variants) => {
+                    // `.as_ref()` normalizes owned Rc places and
+                    // reference places alike to `&MgEnum_<name>`.
+                    let mut arms = format!("match ({a}.as_ref(), {b}.as_ref()) {{ ");
+                    for (vname, payload) in variants {
+                        let rv = enum_variant_rust(vname);
+                        let pbinds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("p{i}")).collect();
+                        let qbinds: Vec<String> =
+                            (0..payload.len()).map(|i| format!("q{i}")).collect();
+                        let pat = |binds: &[String]| {
+                            if binds.is_empty() {
+                                format!("MgEnum_{name}::{rv}")
+                            } else {
+                                format!("MgEnum_{name}::{rv}({})", binds.join(", "))
+                            }
+                        };
+                        let conj: Vec<String> = payload
+                            .iter()
+                            .enumerate()
+                            .map(|(i, pty)| {
+                                format!(
+                                    "({})",
+                                    self.value_eq_expr(pty, &pbinds[i], &qbinds[i], span)
+                                )
+                            })
+                            .collect();
+                        let body = if conj.is_empty() {
+                            "true".to_string()
+                        } else {
+                            conj.join(" && ")
+                        };
+                        arms.push_str(&format!(
+                            "({}, {}) => {}, ",
+                            pat(&pbinds),
+                            pat(&qbinds),
+                            body
+                        ));
+                    }
+                    arms.push_str("_ => false }");
+                    format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || {arms}")
+                }
+                None => format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || *{a} == *{b}"),
+            },
+            STy::Record(fields) => {
+                if fields.is_empty() {
+                    "true".to_string()
+                } else {
+                    format!(
+                        "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({})",
+                        self.fields_eq_expr(fields, a, b, span)
+                    )
+                }
+            }
+            _ => format!("{a} == {b}"),
+        }
     }
-}
 
-fn fields_eq_expr(
-    fields: &[(String, STy)],
-    a: &str,
-    b: &str,
-    enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
-) -> String {
-    // Each conjunct is parenthesized: field comparisons may
-    // be top-level `||` forms, and `&&` binds tighter.
-    fields
-        .iter()
-        .map(|(n, ty)| {
-            format!(
-                "({})",
-                value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}"), enums)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" && ")
+    fn fields_eq_expr(&self, fields: &[(String, STy)], a: &str, b: &str, span: Span) -> String {
+        // Each conjunct is parenthesized: field comparisons may
+        // be top-level `||` forms, and `&&` binds tighter.
+        fields
+            .iter()
+            .map(|(n, ty)| {
+                format!(
+                    "({})",
+                    self.value_eq_expr(ty, &format!("{a}.f_{n}"), &format!("{b}.f_{n}"), span)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
 }
 
 fn unify_ty(a: STy, b: STy) -> Option<STy> {
