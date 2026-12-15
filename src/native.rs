@@ -1916,6 +1916,11 @@ impl<'a> Gen<'a> {
     /// Register a record shape for struct emission (idempotent;
     /// hash-collision with a different shape is a hard error).
     fn register(&self, sty: &STy) -> Result<(), Trap> {
+        // Every emitted shape references its field types'
+        // dispatch enums: register `fn` sigs here so alias-
+        // only shapes (never constructed or displayed) still
+        // emit their `MgFn_<sig>` types.
+        self.register_fn_sigs(sty);
         let STy::Record(fields) = sty else {
             return Ok(());
         };
@@ -2557,7 +2562,7 @@ impl<'a> Gen<'a> {
                         arm.push_str(" }\n");
                         out.push_str(&arm);
                     }
-                    out.push_str("            } } }\n");
+                    out.push_str("                _ => unreachable!(),\n            } } }\n");
                 }
                 STy::Option(inner) => {
                     out.push_str(&format!(
@@ -3034,7 +3039,7 @@ impl<'a> Gen<'a> {
                             "        MgFn_{tag}::Site{site_idx}(mg_cap) => {expr},\n"
                         ));
                     }
-                    out.push_str("    }\n");
+                    out.push_str("        _ => unreachable!(),\n    }\n");
                 }
                 _ => unreachable!("only containers registered"),
             }
@@ -6040,7 +6045,7 @@ impl<'a> FnGen<'a> {
         } else {
             format!(", {}", temps.join(", "))
         };
-        let arms: Vec<String> = self
+        let mut arms: Vec<String> = self
             .g
             .lambda_sites_for_sig(&sig)
             .iter()
@@ -6048,6 +6053,9 @@ impl<'a> FnGen<'a> {
                 format!("MgFn_{tag}::Site{i}(mg_cap) => mgf_lambda_{i}(st, mg_cap{temps_str})")
             })
             .collect();
+        // Dummy sites (registered after this call was
+        // generated) are covered by the unreachable arm.
+        arms.push("_ => unreachable!()".to_string());
         out.push_str(&format!(
             "let mg_r{n} = match &*mg_cl{n} {{ {} }}; st.depth -= 1; mg_r{n}? }}",
             arms.join(", ")

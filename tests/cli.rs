@@ -2755,6 +2755,14 @@ fn native_engine_fn_typed_globals() {
             "42\n",
         ),
         (
+            "alias-only-record",
+            concat!(
+                "type R = { f: fn() -> Int }\n",
+                "fn main() { print(\"hi\") }\n",
+            ),
+            "hi\n",
+        ),
+        (
             "match-on-fn",
             concat!(
                 "fn main() {\n",
