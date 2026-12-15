@@ -145,9 +145,15 @@ principles rather than patches.
   the trusted base must stay small, and a Python async kernel is the
   wrong shape for a sandboxed language runtime. The future seam is
   host-provided effects, not code sharing.
-- **Formatter preserves comments** but may move trailing same-line
-  comments to their own line above the next item (v0.1 limitation).
-  No comment is ever dropped.
+- **Formatter preserves comments** in place: own-line comments
+  keep their line at the following item/statement's indentation,
+  and trailing comments stay trailing their statement or item
+  (the lexer annotates line position; the formatter threads a
+  comment cursor through items and blocks). Comments in
+  unmodeled positions — inside expressions, match arms, enum
+  declarations, on a signature line — relocate to the following
+  statement/block/item boundary. No comment is ever dropped,
+  and formatting stays idempotent.
 
 ## Deliberate non-goals (v0.1)
 

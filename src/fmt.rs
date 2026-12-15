@@ -1,12 +1,72 @@
 //! The canonical Magilingua formatter. Deterministic, total over the AST, and
 //! idempotent by construction: `format(format(x)) == format(x)`.
 //!
-//! Comments are preserved. A comment on its own line stays on its own line
-//! before the following item or statement-ish construct; a trailing comment
-//! after code on the same line is moved to its own line above the next item
-//! (documented v0.1 limitation — formatting never loses a comment).
+//! Comments are preserved. A comment on its own line is emitted on its
+//! own line at the indentation of the following item or statement; a
+//! trailing comment (code before it on the source line) stays trailing
+//! its statement or item. Comments in positions the formatter does not
+//! model — inside expressions, match arms, enum declarations, on a
+//! function signature line — are relocated to the following statement,
+//! block end, or item boundary; formatting never loses a comment and
+//! stays idempotent.
 
 use crate::ast::*;
+use crate::token::Comment;
+
+/// Comment cursor. The formatter walks items and statements in
+/// source order, so pending comments are consumed in source order
+/// at the first modeled boundary that reaches them.
+struct Comments<'a> {
+    list: &'a [Comment],
+    idx: usize,
+}
+
+impl<'a> Comments<'a> {
+    fn new(list: &'a [Comment]) -> Self {
+        Comments { list, idx: 0 }
+    }
+
+    fn peek(&self) -> Option<&'a Comment> {
+        self.list.get(self.idx)
+    }
+
+    /// Emit every pending comment whose span ends at or before
+    /// `limit`, each on its own line at `pad`. Used before an
+    /// item or statement and before a block's closing brace.
+    fn emit_before(&mut self, out: &mut String, limit: usize, pad: &str) {
+        while let Some(comment) = self.peek() {
+            if comment.span.end > limit {
+                break;
+            }
+            out.push_str(pad);
+            out.push_str(&comment.render());
+            out.push('\n');
+            self.idx += 1;
+        }
+    }
+
+    /// Attach the next comment to the construct ending at
+    /// `construct_end` when it truly trails that construct: it is
+    /// flagged trailing, follows the construct, starts on the
+    /// construct's last line (at or after that line's start, which
+    /// lies before the construct's end), and precedes the next
+    /// construct at `next_start` — so a comment trailing the next
+    /// same-line construct is never stolen.
+    fn emit_trailing(&mut self, out: &mut String, construct_end: usize, next_start: usize) {
+        let Some(comment) = self.peek() else {
+            return;
+        };
+        if comment.trailing
+            && comment.span.start >= construct_end
+            && comment.span.start < next_start
+            && comment.line_start < construct_end
+        {
+            out.push_str("  ");
+            out.push_str(&comment.render());
+            self.idx += 1;
+        }
+    }
+}
 
 pub fn format_program(program: &Program) -> String {
     // Host-built deep trees must not recurse here either; render a
@@ -15,27 +75,20 @@ pub fn format_program(program: &Program) -> String {
         return "## nesting depth limit exceeded\n".to_string();
     }
     let mut out = String::new();
-    let mut comment_index = 0;
-    let comments = &program.comments;
+    let mut comments = Comments::new(&program.comments);
 
-    let emit_comments_until = |out: &mut String, limit: usize, idx: &mut usize| {
-        while *idx < comments.len() && comments[*idx].span.end <= limit {
-            out.push_str(&comments[*idx].render());
-            out.push('\n');
-            *idx += 1;
-        }
-    };
-
-    for item in &program.items {
-        emit_comments_until(&mut out, item.span().start, &mut comment_index);
-        out.push_str(&format_item(item));
+    for (index, item) in program.items.iter().enumerate() {
+        comments.emit_before(&mut out, item.span().start, "");
+        out.push_str(&format_item(&mut comments, item));
+        let next_start = program
+            .items
+            .get(index + 1)
+            .map(|next| next.span().start)
+            .unwrap_or(usize::MAX);
+        comments.emit_trailing(&mut out, item.span().end, next_start);
         out.push_str("\n\n");
     }
-    while comment_index < comments.len() {
-        out.push_str(&comments[comment_index].render());
-        out.push('\n');
-        comment_index += 1;
-    }
+    comments.emit_before(&mut out, usize::MAX, "");
     // Collapse trailing blank lines to exactly one final newline.
     while out.ends_with("\n\n") {
         out.pop();
@@ -50,14 +103,14 @@ fn indent(level: usize) -> String {
     "    ".repeat(level)
 }
 
-fn format_item(item: &Item) -> String {
+fn format_item(comments: &mut Comments, item: &Item) -> String {
     match item {
         Item::Import { path, .. } => format!("import \"{}\"", escape_str(path)),
-        Item::Fn(decl) => format_fn(decl),
+        Item::Fn(decl) => format_fn(comments, decl),
         Item::Test(decl) => {
             let mut out = format!("test \"{}\"", escape_str(&decl.name));
             out.push(' ');
-            out.push_str(&format_block(&decl.body, 0));
+            out.push_str(&format_block(comments, &decl.body, 0));
             out
         }
         Item::Enum(decl) => {
@@ -82,13 +135,13 @@ fn format_item(item: &Item) -> String {
                 out.push_str(&format!(": {}", format_type(ty)));
             }
             out.push_str(" = ");
-            out.push_str(&format_expr(&decl.value, 0));
+            out.push_str(&format_expr_l(comments, &decl.value, 0, 0));
             out
         }
     }
 }
 
-fn format_fn(decl: &FnDecl) -> String {
+fn format_fn(comments: &mut Comments, decl: &FnDecl) -> String {
     let mut out = format!("fn {}(", decl.name);
     let params: Vec<String> = decl
         .params
@@ -104,40 +157,63 @@ fn format_fn(decl: &FnDecl) -> String {
         out.push_str(&format!(" effects({})", effects.join(", ")));
     }
     for condition in &decl.requires {
-        out.push_str(&format!("\n    requires {}", format_expr(condition, 0)));
+        out.push_str(&format!(
+            "\n    requires {}",
+            format_expr_l(comments, condition, 0, 0)
+        ));
     }
     for condition in &decl.ensures {
-        out.push_str(&format!("\n    ensures {}", format_expr(condition, 0)));
+        out.push_str(&format!(
+            "\n    ensures {}",
+            format_expr_l(comments, condition, 0, 0)
+        ));
     }
     if decl.requires.is_empty() && decl.ensures.is_empty() {
         out.push(' ');
     } else {
         out.push('\n');
     }
-    out.push_str(&format_block(&decl.body, 0));
+    out.push_str(&format_block(comments, &decl.body, 0));
     out
 }
 
-fn format_block(block: &Block, level: usize) -> String {
-    if block.stmts.is_empty() && block.tail.is_none() {
+fn format_block(comments: &mut Comments, block: &Block, level: usize) -> String {
+    // An otherwise-empty block still expands when a comment lives
+    // inside it, so the comment keeps a line of its own.
+    let has_comment = comments
+        .peek()
+        .is_some_and(|comment| comment.span.start < block.span.end);
+    if block.stmts.is_empty() && block.tail.is_none() && !has_comment {
         return "{}".to_string();
     }
     let mut out = String::from("{\n");
-    for stmt in &block.stmts {
-        out.push_str(&format_stmt(stmt, level + 1));
+    let pad = indent(level + 1);
+    for (index, stmt) in block.stmts.iter().enumerate() {
+        comments.emit_before(&mut out, stmt.span().start, &pad);
+        out.push_str(&format_stmt(comments, stmt, level + 1));
+        let next_start = block
+            .stmts
+            .get(index + 1)
+            .map(|next| next.span().start)
+            .or_else(|| block.tail.as_ref().map(|tail| tail.span.start))
+            .unwrap_or(block.span.end);
+        comments.emit_trailing(&mut out, stmt.span().end, next_start);
         out.push('\n');
     }
     if let Some(tail) = &block.tail {
-        out.push_str(&indent(level + 1));
-        out.push_str(&format_expr_l(tail, 0, level + 1));
+        comments.emit_before(&mut out, tail.span.start, &pad);
+        out.push_str(&pad);
+        out.push_str(&format_expr_l(comments, tail, 0, level + 1));
+        comments.emit_trailing(&mut out, tail.span.end, block.span.end);
         out.push('\n');
     }
+    comments.emit_before(&mut out, block.span.end, &pad);
     out.push_str(&indent(level));
     out.push('}');
     out
 }
 
-fn format_stmt(stmt: &Stmt, level: usize) -> String {
+fn format_stmt(comments: &mut Comments, stmt: &Stmt, level: usize) -> String {
     let pad = indent(level);
     match stmt {
         Stmt::Let {
@@ -156,34 +232,36 @@ fn format_stmt(stmt: &Stmt, level: usize) -> String {
                 out.push_str(&format!(": {}", format_type(ty)));
             }
             out.push_str(" = ");
-            out.push_str(&format_expr_l(value, 0, level));
+            out.push_str(&format_expr_l(comments, value, 0, level));
             out
         }
         Stmt::Assign { target, value, .. } => {
             format!(
                 "{pad}{} = {}",
-                format_expr_l(target, 0, level),
-                format_expr_l(value, 0, level)
+                format_expr_l(comments, target, 0, level),
+                format_expr_l(comments, value, 0, level)
             )
         }
-        Stmt::Expr(expr) => format!("{pad}{}", format_expr_l(expr, 0, level)),
+        Stmt::Expr(expr) => format!("{pad}{}", format_expr_l(comments, expr, 0, level)),
         Stmt::Return { value, .. } => match value {
-            Some(expr) => format!("{pad}return {}", format_expr_l(expr, 0, level)),
+            Some(expr) => {
+                format!("{pad}return {}", format_expr_l(comments, expr, 0, level))
+            }
             None => format!("{pad}return"),
         },
         Stmt::While { cond, body, .. } => {
             format!(
                 "{pad}while {} {}",
-                format_expr_l(cond, 0, level),
-                format_block(body, level)
+                format_expr_l(comments, cond, 0, level),
+                format_block(comments, body, level)
             )
         }
         Stmt::For {
             name, iter, body, ..
         } => format!(
             "{pad}for {name} in {} {}",
-            format_expr_l(iter, 0, level),
-            format_block(body, level)
+            format_expr_l(comments, iter, 0, level),
+            format_block(comments, body, level)
         ),
         Stmt::Break(_) => format!("{pad}break"),
         Stmt::Continue(_) => format!("{pad}continue"),
@@ -215,11 +293,14 @@ fn format_type(ty: &TypeExpr) -> String {
 }
 
 pub fn format_expr(expr: &Expr, parent_prec: u8) -> String {
-    format_expr_l(expr, parent_prec, 0)
+    // Standalone expression formatting carries no comment cursor:
+    // comments only exist in program context (`format_program`).
+    let mut comments = Comments::new(&[]);
+    format_expr_l(&mut comments, expr, parent_prec, 0)
 }
 
-pub fn format_expr_l(expr: &Expr, parent_prec: u8, level: usize) -> String {
-    let (rendered, prec) = format_expr_inner(expr, level);
+fn format_expr_l(comments: &mut Comments, expr: &Expr, parent_prec: u8, level: usize) -> String {
+    let (rendered, prec) = format_expr_inner(comments, expr, level);
     if prec < parent_prec {
         format!("({rendered})")
     } else {
@@ -227,7 +308,7 @@ pub fn format_expr_l(expr: &Expr, parent_prec: u8, level: usize) -> String {
     }
 }
 
-fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
+fn format_expr_inner(comments: &mut Comments, expr: &Expr, level: usize) -> (String, u8) {
     match &expr.kind {
         ExprKind::Int(v) => (v.to_string(), 7),
         ExprKind::Float(v) => (format_float_literal(*v), 7),
@@ -241,7 +322,7 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
                     StrPart::Text(text) => out.push_str(&escape_interp_text(text)),
                     StrPart::Expr(inner) => {
                         out.push('{');
-                        out.push_str(&format_expr_l(inner, 0, level));
+                        out.push_str(&format_expr_l(comments, inner, 0, level));
                         out.push('}');
                     }
                 }
@@ -251,7 +332,10 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
         }
         ExprKind::Path(path) => (path.join("."), 7),
         ExprKind::List(items) => {
-            let rendered: Vec<String> = items.iter().map(|e| format_expr_l(e, 0, level)).collect();
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|e| format_expr_l(comments, e, 0, level))
+                .collect();
             (format!("[{}]", rendered.join(", ")), 7)
         }
         ExprKind::MapLit(entries) => {
@@ -263,22 +347,23 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
                     .map(|(k, v)| {
                         format!(
                             "{}: {}",
-                            format_expr_l(k, 0, level),
-                            format_expr_l(v, 0, level)
+                            format_expr_l(comments, k, 0, level),
+                            format_expr_l(comments, v, 0, level)
                         )
                     })
                     .collect();
                 (format!("[{}]", rendered.join(", ")), 7)
             }
         }
-        ExprKind::Field(base, field, _) => {
-            (format!("{}.{}", format_expr_l(base, 7, level), field), 7)
-        }
+        ExprKind::Field(base, field, _) => (
+            format!("{}.{}", format_expr_l(comments, base, 7, level), field),
+            7,
+        ),
         ExprKind::Index(base, index) => (
             format!(
                 "{}[{}]",
-                format_expr_l(base, 7, level),
-                format_expr_l(index, 0, level)
+                format_expr_l(comments, base, 7, level),
+                format_expr_l(comments, index, 0, level)
             ),
             7,
         ),
@@ -286,14 +371,16 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
             let rendered: Vec<String> = args
                 .iter()
                 .map(|arg| match &arg.name {
-                    Some(name) => format!("{name}: {}", format_expr_l(&arg.value, 0, level)),
-                    None => format_expr_l(&arg.value, 0, level),
+                    Some(name) => {
+                        format!("{name}: {}", format_expr_l(comments, &arg.value, 0, level))
+                    }
+                    None => format_expr_l(comments, &arg.value, 0, level),
                 })
                 .collect();
             (
                 format!(
                     "{}({})",
-                    format_expr_l(callee, 7, level),
+                    format_expr_l(comments, callee, 7, level),
                     rendered.join(", ")
                 ),
                 7,
@@ -304,23 +391,26 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
                 UnOp::Neg => "-",
                 UnOp::Not => "not ",
             };
-            (format!("{}{}", symbol, format_expr_l(operand, 6, level)), 6)
+            (
+                format!("{}{}", symbol, format_expr_l(comments, operand, 6, level)),
+                6,
+            )
         }
         ExprKind::Binary(op, lhs, rhs) => {
             let prec = op.precedence();
             let rendered = format!(
                 "{} {} {}",
-                format_expr_l(lhs, prec, level),
+                format_expr_l(comments, lhs, prec, level),
                 op.symbol(),
-                format_expr_l(rhs, prec + 1, level)
+                format_expr_l(comments, rhs, prec + 1, level)
             );
             (rendered, prec)
         }
         ExprKind::If(cond, then_block, else_block) => {
             let mut out = format!(
                 "if {} {}",
-                format_expr_l(cond, 0, level),
-                format_block(then_block, level)
+                format_expr_l(comments, cond, 0, level),
+                format_block(comments, then_block, level)
             );
             if let Some(block) = else_block {
                 // `else if` was desugared to a block whose tail is the nested
@@ -329,15 +419,21 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
                     && let Some(tail) = &block.tail
                     && matches!(tail.kind, ExprKind::If(..))
                 {
-                    out.push_str(&format!(" else {}", format_expr_l(tail, 0, level)));
+                    out.push_str(&format!(
+                        " else {}",
+                        format_expr_l(comments, tail, 0, level)
+                    ));
                     return (out, 0);
                 }
-                out.push_str(&format!(" else {}", format_block(block, level)));
+                out.push_str(&format!(" else {}", format_block(comments, block, level)));
             }
             (out, 0)
         }
         ExprKind::Match(scrutinee, arms) => {
-            let mut out = format!("match {} {{\n", format_expr_l(scrutinee, 0, level));
+            let mut out = format!(
+                "match {} {{\n",
+                format_expr_l(comments, scrutinee, 0, level)
+            );
             for arm in arms {
                 out.push_str(&format!(
                     "{}    {}",
@@ -345,23 +441,26 @@ fn format_expr_inner(expr: &Expr, level: usize) -> (String, u8) {
                     format_pattern(&arm.pattern)
                 ));
                 if let Some(guard) = &arm.guard {
-                    out.push_str(&format!(" if {}", format_expr_l(guard, 0, level + 1)));
+                    out.push_str(&format!(
+                        " if {}",
+                        format_expr_l(comments, guard, 0, level + 1)
+                    ));
                 }
                 out.push_str(" => ");
-                out.push_str(&format_arm_body_l(&arm.body, level + 1));
+                out.push_str(&format_arm_body_l(comments, &arm.body, level + 1));
                 out.push_str(",\n");
             }
             out.push_str(&indent(level));
             out.push('}');
             (out, 0)
         }
-        ExprKind::Block(block) => (format_block(block, level), 0),
-        ExprKind::Try(inner) => (format!("{}?", format_expr_l(inner, 7, level)), 7),
+        ExprKind::Block(block) => (format_block(comments, block, level), 0),
+        ExprKind::Try(inner) => (format!("{}?", format_expr_l(comments, inner, 7, level)), 7),
     }
 }
 
-fn format_arm_body_l(body: &Expr, level: usize) -> String {
-    format_expr_l(body, 0, level)
+fn format_arm_body_l(comments: &mut Comments, body: &Expr, level: usize) -> String {
+    format_expr_l(comments, body, 0, level)
 }
 
 fn format_pattern(pattern: &Pattern) -> String {

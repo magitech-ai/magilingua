@@ -49,6 +49,17 @@ ease. Nothing here is implied to exist today.
       resulting filesystem snapshots (documented step-tick and
       native-subset boundaries excepted); 2,000-mutant local
       campaigns clean at introduction.
+      Formatter comment placement (2026-12-15): trailing
+      comments stay trailing their statement/item and own-line
+      body comments keep block indentation (lexer-annotated
+      line position + a cursor threaded through item/block
+      formatting); comments in unmodeled positions (inside
+      expressions, match arms, enum declarations, signature
+      lines) relocate to the following boundary — never lost,
+      idempotent. Removes the documented v0.1 trailing-comment
+      limitation; pinned by exact-output CLI tests with
+      counterfactuals (disabling trailing attachment or
+      pre-statement emission relocates comments and fails them).
 - [x] Add independent recursion guards and fuzz probes for public AST
       consumers (`check::check`, formatter, runtime), including caller-built
       ASTs. `ast::depth_excess_span` validates tree depth iteratively
