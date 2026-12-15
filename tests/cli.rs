@@ -2721,6 +2721,71 @@ fn closures_capture_set_and_gate_parity() {
 }
 
 #[test]
+fn native_engine_fn_typed_globals() {
+    // `fn`-typed globals run natively: the startup State
+    // literal takes a registered dummy closure default
+    // (panic-bodied, unreachable before initializers run),
+    // so direct, record-field, and list-element closure
+    // globals initialize and call identically on all engines.
+    let dir = TempDir::new("native-fn-globals");
+    for (tag, src, expected) in [
+        (
+            "direct",
+            concat!(
+                "let g: fn(Int) -> Int = fn(n: Int) -> Int { n + 1 }\n",
+                "fn main() { print(str(g(41))) }\n",
+            ),
+            "42\n",
+        ),
+        (
+            "record-field",
+            concat!(
+                "type R = { f: fn(Int) -> Int }\n",
+                "let r = R(f: fn(n: Int) -> Int { n * 2 })\n",
+                "fn main() { print(str(r)) }\n",
+            ),
+            "{ f: fn }\n",
+        ),
+        (
+            "list-element",
+            concat!(
+                "let fs: List<fn(Int) -> Int> = [fn(n: Int) -> Int { n + 5 }]\n",
+                "fn main() { print(str(fs[0](37))) }\n",
+            ),
+            "42\n",
+        ),
+        (
+            "match-on-fn",
+            concat!(
+                "fn main() {\n",
+                "    let f = fn(n: Int) -> Int { n + 1 }\n",
+                "    let r = match f {\n",
+                "        _ => 7,\n",
+                "    }\n",
+                "    print(str(r))\n",
+                "    print(str(f))\n",
+                "}\n",
+            ),
+            "7\nfn\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), expected, "{tag}/{engine}");
+        }
+    }
+}
+
+#[test]
 fn closures_effect_discipline() {
     // Effects travel with the fn type: impure lambdas cannot
     // hide in pure signatures (E0302 at assignment), declared

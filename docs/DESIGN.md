@@ -108,9 +108,10 @@ principles rather than patches.
   contracts. The native backend represents closures as
   per-signature dispatch enums over per-site capture structs
   with generated body functions per site (effects gated at
-  call sites from the `fn` type); `fn`-typed globals remain
-  fail-closed E0705 (no finite dummy closure exists for the
-  startup State literal).
+  call sites from the `fn` type); `fn`-typed globals take
+  registered dummy-site defaults in the startup State
+  literal (panic-bodied, unreachable before initializers
+  overwrite them).
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists
