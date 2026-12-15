@@ -209,10 +209,16 @@ zero-dependency, sandboxed language toolchain. Coupling the compiler to a
 Python runtime would compromise the security story (the trusted base must
 stay small and auditable) and the distribution story (one static binary).
 
-The honest seam is future work: Magilingua programs as capability-safe guest
-code that a host (potentially Animas-based) runs under policy, with host
-services exposed as *declared effects* rather than ambient imports. No
-such integration ships today, and none is implied by the API.
+The honest seam exists today at the CLI boundary: [magirunes](https://github.com/magitech-ai/magirunes)
+ships `magilingua_check` (bounded source checking, never executes) and —
+on its main branch, pending the next release — `magilingua_run` (bounded
+execution: fixed `io`+`fs` effects confined to a temporary workspace,
+`time`/`rand` denied, pinned step/depth/memory budgets, five-second
+deadline) as Animas components for Magimoire agents, with a live consumer
+probe in Magimoire. The library-level seam
+(`Policy::host_effects`) remains the deeper integration for embedders that
+link the crate directly; neither integration changes the language, its
+effect discipline, or this binary's zero dependencies.
 
 ## Documentation
 
