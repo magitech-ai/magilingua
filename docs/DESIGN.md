@@ -105,10 +105,12 @@ principles rather than patches.
   Named top-level functions and builtins are still not values
   (E0304), calling a non-`fn` value stays E0304, nested named
   `fn` declarations stay E0202, and lambdas carry no
-  contracts. The native backend rejects closure types
-  fail-closed (E0705) in this slice — codegen for `fn` types
-  is the documented follow-up; tree/VM semantics are the
-  reference.
+  contracts. The native backend represents closures as
+  per-signature dispatch enums over per-site capture structs
+  with generated body functions per site (effects gated at
+  call sites from the `fn` type); `fn`-typed globals remain
+  fail-closed E0705 (no finite dummy closure exists for the
+  startup State literal).
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists

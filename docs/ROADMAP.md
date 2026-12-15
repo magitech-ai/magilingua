@@ -179,13 +179,23 @@ ease. Nothing here is implied to exist today.
       gate backstops the documented snapshot approximation
       for variable-mediated transitive effects. Named
       functions/builtins remain non-values (E0304); lambdas
-      have no contracts; the native backend rejects closure
-      types fail-closed E0705 (codegen follow-up). Tree/VM
-      semantics identical (differential-tested), including
-      capture snapshots, nested lambdas, closures in
-      containers, site+value equality, and E0401 runtime
-      denial. Counterfactuals: empty captures and
-      effect-blind lambda types each fail the new suites.
+      have no contracts. Semantics identical on all three
+      engines (differential-tested), including capture
+      snapshots, nested lambdas, closures in containers,
+      site+value equality, and E0401 runtime denial.
+      Counterfactuals: empty captures and effect-blind
+      lambda types each fail the new suites.
+      Native closure codegen (2026-12-15): `fn` types compile
+      to per-signature dispatch enums (`Rc<MgFn_<sig>>`) over
+      per-site capture structs with a generated body function
+      per site (shared `gen_fn_core` with named functions);
+      calls gate by the type's effect set and dispatch by
+      site; equality is site+capture-values; display is the
+      bare `fn` keyword through the budgeted walker. Sites
+      are pre-collected before body generation so walker/eq
+      arms enumerate the final registry. Documented
+      residual: `fn`-typed globals fail closed E0705 (no
+      finite dummy closure for the startup State literal).
 - [x] Host effects seam (filesystem slice): library hosts supply
       `Policy::host_effects` (`HostEffects` trait: `read_file` /
       `write_file`) with in-memory/audited implementations; every

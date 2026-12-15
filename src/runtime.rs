@@ -1740,14 +1740,22 @@ impl<'a> Interpreter<'a> {
                 Ok(value)
             }
             ExprKind::Lambda(decl) => {
-                // Capture every currently visible local by
-                // value (outermost frame first so innermost
-                // bindings win); globals resolve by name at
-                // call time and are not captured.
+                // Capture the lambda's free variables that
+                // resolve to currently visible locals, by
+                // value (innermost binding wins); globals
+                // resolve by name at call time and are not
+                // captured. The free-variable set is shared
+                // with the VM/native compilers so capture
+                // sets, charges, and equality agree on all
+                // engines.
+                let free = crate::ast::lambda_free_vars(decl);
                 let mut captures: BTreeMap<String, Value> = BTreeMap::new();
-                for frame in &self.env {
-                    for (name, value) in frame {
-                        captures.insert(name.clone(), value.clone());
+                for name in &free {
+                    for frame in self.env.iter().rev() {
+                        if let Some(value) = frame.get(name) {
+                            captures.insert(name.clone(), value.clone());
+                            break;
+                        }
                     }
                 }
                 self.charge(closure_charge(&captures), expr.span)?;
