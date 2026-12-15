@@ -2582,6 +2582,145 @@ fn closures_return_and_try_continue_callers() {
 }
 
 #[test]
+fn closures_capture_set_and_gate_parity() {
+    // Capture sets are free-variable-only on every engine
+    // (charges and equality agree even when unreferenced
+    // locals mutate between creations), and native closure
+    // calls do not pre-gate by type effects: argument traps
+    // and declared-but-unused effects surface identically.
+    let dir = TempDir::new("closures-parity");
+    // F1: equality ignores unreferenced captured locals.
+    let eq_file = dir.write(
+        "eq.magilingua",
+        concat!(
+            "fn main() {\n",
+            "    let mut x = 1\n",
+            "    let mut fs: List<fn() -> Int> = []\n",
+            "    let mut i = 0\n",
+            "    while i < 2 {\n",
+            "        let f = fn() -> Int { 42 }\n",
+            "        push(fs, f)\n",
+            "        x = x + 1\n",
+            "        i = i + 1\n",
+            "    }\n",
+            "    print(str(fs[0] == fs[1]))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &["run", eq_file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "eq/{engine}: {}", stdout(&output));
+        assert_eq!(stdout(&output), "true\n", "eq/{engine}");
+    }
+
+    // F2a: argument evaluation traps before any io gate.
+    let arg_file = dir.write(
+        "argtrap.magilingua",
+        concat!(
+            "fn apply(f: fn(Int) -> Int effects(io), x: Int) -> Int { f(x) }\n",
+            "fn boom() -> Int { 1 / 0 }\n",
+            "fn main() {\n",
+            "    let f = fn(n: Int) -> Int effects(io) { n + 1 }\n",
+            "    let r = apply(f, boom())\n",
+            "    panic(\"done\")\n",
+            "}\n",
+        ),
+    );
+    // F2b: declared-but-unused io in the type never gates.
+    let unused_file = dir.write(
+        "unused.magilingua",
+        concat!(
+            "fn main() {\n",
+            "    let f = fn(n: Int) -> Int effects(io) { n + 1 }\n",
+            "    panic(str(f(41)))\n",
+            "}\n",
+        ),
+    );
+    for (tag, file, code) in [
+        ("argtrap", &arg_file, "E0602"),
+        ("unused", &unused_file, "E0605"),
+    ] {
+        let mut shapes = Vec::new();
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &[
+                    "run",
+                    file.to_str().unwrap(),
+                    "--engine",
+                    engine,
+                    "--allow",
+                    "fs",
+                    "--json",
+                ],
+                dir.path(),
+            );
+            let text = stdout(&output);
+            assert!(
+                text.contains(&format!("\"code\":\"{code}\"")),
+                "{tag}/{engine} expected {code}: {text}"
+            );
+            shapes.push(text);
+        }
+        assert_eq!(shapes[0], shapes[1], "{tag}: vm shape diverges");
+        assert_eq!(shapes[0], shapes[2], "{tag}: native shape diverges");
+    }
+
+    // F1 charges: creation-charge boundary identical on
+    // tree/native for a loop capturing the loop variable.
+    let charge_file = dir.write(
+        "charge.magilingua",
+        concat!(
+            "fn main() {\n",
+            "    let mut fs: List<fn() -> Int> = []\n",
+            "    let mut i = 0\n",
+            "    while i < 100 {\n",
+            "        let f = fn() -> Int { i }\n",
+            "        push(fs, f)\n",
+            "        i = i + 1\n",
+            "    }\n",
+            "    print(str(len(fs)))\n",
+            "}\n",
+        ),
+    );
+    let succeeds = |engine: &str, budget: u64| {
+        let budget = budget.to_string();
+        let output = run(
+            &[
+                "run",
+                charge_file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--max-memory",
+                &budget,
+            ],
+            dir.path(),
+        );
+        output.status.success() && stdout(&output).contains("100")
+    };
+    let (mut lo, mut hi) = (1u64, 4_000_000u64);
+    assert!(succeeds("tree", hi));
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if succeeds("tree", mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    assert!(
+        !succeeds("native", lo - 1),
+        "native must trap below the boundary"
+    );
+    assert!(
+        succeeds("native", lo),
+        "native must succeed at the boundary"
+    );
+}
+
+#[test]
 fn closures_effect_discipline() {
     // Effects travel with the fn type: impure lambdas cannot
     // hide in pure signatures (E0302 at assignment), declared

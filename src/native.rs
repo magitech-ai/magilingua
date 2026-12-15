@@ -5877,10 +5877,11 @@ impl<'a> FnGen<'a> {
         let (s, e) = (span.start, span.end);
         let n = self.counter;
         self.counter += 1;
+        // No pre-gate by type effects: the body's own
+        // builtin gates fire at identical spans (tree parity
+        // for argument evaluation order and for declared-
+        // but-unused effects in the type).
         let mut out = format!("{{ mgh_tick(st, {s}, {e})?; ");
-        for effect in effects {
-            out.push_str(&format!("mgh_gate_{effect}(st, {s}, {e})?; "));
-        }
         out.push_str(&format!("let mg_cl{n} = ({callee_code}).clone(); "));
         let mut temps = Vec::new();
         let outer_expect = self.expect.clone();
