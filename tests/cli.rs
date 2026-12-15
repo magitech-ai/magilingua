@@ -2449,7 +2449,7 @@ fn closures_higher_order_captures_and_equality() {
     // Higher-order helpers over closures, capture-by-value
     // snapshots, nested lambdas, closures in lists, display/
     // type labels, and site+value equality — identical on
-    // tree/vm; native fails closed E0705 (documented boundary).
+    // tree/vm/native, identical output.
     let dir = TempDir::new("closures-basic");
     let file = dir.write(
         "prog.magilingua",
@@ -2493,7 +2493,7 @@ fn closures_higher_order_captures_and_equality() {
             "}\n",
         ),
     );
-    for engine in ["tree", "vm"] {
+    for engine in ["tree", "vm", "native"] {
         let output = run(
             &["run", file.to_str().unwrap(), "--engine", engine],
             dir.path(),
@@ -2504,24 +2504,11 @@ fn closures_higher_order_captures_and_equality() {
             "[10, 20, 30]\n10\n101\n1\n15\n101\nFn\nfn\ntrue\nfalse\n",
             "{engine}"
         );
+        assert!(
+            !stdout(&output).contains("rustc failed"),
+            "{engine} leaked a rustc dump"
+        );
     }
-    let output = run(
-        &[
-            "run",
-            file.to_str().unwrap(),
-            "--engine",
-            "native",
-            "--json",
-        ],
-        dir.path(),
-    );
-    assert!(!output.status.success());
-    assert!(
-        stdout(&output).contains("E0705"),
-        "native must fail closed cleanly: {}",
-        stdout(&output)
-    );
-    assert!(!stdout(&output).contains("rustc failed"));
 }
 
 #[test]
@@ -2579,7 +2566,7 @@ fn closures_return_and_try_continue_callers() {
     ];
     for (tag, src, expected) in &cases {
         let file = dir.write(&format!("{tag}.magilingua"), src);
-        for engine in ["tree", "vm"] {
+        for engine in ["tree", "vm", "native"] {
             let output = run(
                 &["run", file.to_str().unwrap(), "--engine", engine],
                 dir.path(),

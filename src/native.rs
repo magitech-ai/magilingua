@@ -99,6 +99,14 @@ enum STy {
     /// `Result<Ok, Err>` with scalar payloads (Never allowed
     /// on either side from unannotated ctor expressions).
     Result(Box<STy>, Box<STy>),
+    /// Closure value: `Rc<MgFn_<sig>>` dispatching to the
+    /// per-site generated functions (see `lambda_text`).
+    /// `effects` travels with the type for call-site gating.
+    Fn {
+        params: Vec<STy>,
+        ret: Box<STy>,
+        effects: std::collections::BTreeSet<Effect>,
+    },
 }
 
 impl STy {
@@ -121,6 +129,7 @@ impl STy {
             STy::Record(fields) => format!("std::rc::Rc<{}>", record_name(fields)),
             STy::Enum(name) => format!("std::rc::Rc<MgEnum_{}>", rust_ident(name)),
             STy::Result(ok, err) => format!("Result<{}, {}>", ok.rust(), err.rust()),
+            STy::Fn { .. } => format!("std::rc::Rc<MgFn_{}>", helper_tag(self)),
         }
     }
     fn default_expr(&self, enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>) -> String {
@@ -161,6 +170,11 @@ impl STy {
                 visiting.remove(name);
                 found
             }
+            // No finite dummy closure exists before any site
+            // of the signature registers, so `fn`-typed
+            // globals are rejected E0705 at codegen (locals,
+            // parameters, and returns are unaffected).
+            STy::Fn { .. } => false,
         }
     }
 
@@ -247,6 +261,9 @@ impl STy {
                 visiting.remove(name);
                 rendered
             }
+            // Typecheck-only fallback; emission rejects
+            // `fn`-typed globals (see has_default).
+            STy::Fn { .. } => "unreachable!()".to_string(),
             STy::Result(ok, err) => {
                 if **ok != STy::Never && ok.has_default(enums, visiting) {
                     format!("Ok({})", ok.default_expr_inner(enums, visiting))
@@ -278,6 +295,7 @@ impl STy {
             STy::Record(_) => "Record",
             STy::Enum(_) => "Enum",
             STy::Result(_, _) => "Result",
+            STy::Fn { .. } => "Fn",
         }
     }
 }
@@ -295,6 +313,7 @@ fn needs_clone_read(ty: &STy) -> bool {
             | STy::Record(_)
             | STy::Enum(_)
             | STy::Result(_, _)
+            | STy::Fn { .. }
     )
 }
 
@@ -333,6 +352,10 @@ fn helper_tag(ty: &STy) -> String {
         STy::Record(f) => format!("rec_{}", record_name(f)),
         STy::Enum(n) => format!("enum_{}", rust_ident(n)),
         STy::Result(o, e) => format!("result_{}{}", helper_tag(o), helper_tag(e)),
+        STy::Fn { params, ret, .. } => {
+            let params: Vec<String> = params.iter().map(helper_tag).collect();
+            format!("fn_{}__{}", params.join("_"), helper_tag(ret))
+        }
     }
 }
 
@@ -427,6 +450,12 @@ fn nested_elem_ok_depth(ty: &STy, depth: usize) -> bool {
             let side = |t: &STy| *t == STy::Never || nested_elem_ok_depth(t, depth + 1);
             side(ok) && side(err)
         }
+        // Closure types nest as contents when their
+        // parameter/result types are themselves admissible.
+        STy::Fn { params, ret, .. } => {
+            params.iter().all(|p| nested_elem_ok_depth(p, depth + 1))
+                && (**ret == STy::Never || nested_elem_ok_depth(ret, depth + 1))
+        }
         _ => false,
     }
 }
@@ -514,6 +543,21 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             Some(e) if nested_elem_ok(&e) => Some(STy::Option(Box::new(e))),
             _ => None,
         },
+        Type::Fn {
+            params,
+            ret,
+            effects,
+        } => {
+            let mut sty_params = Vec::with_capacity(params.len());
+            for param in params {
+                sty_params.push(subset_ty(param)?);
+            }
+            Some(STy::Fn {
+                params: sty_params,
+                ret: Box::new(subset_ty(ret)?),
+                effects: effects.clone(),
+            })
+        }
         _ => None,
     }
 }
@@ -574,10 +618,25 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Some(STy::Record(out))
         }
-        // Closure types are outside the native subset in this
-        // slice (tree/vm only); any program naming one fails
-        // closed E0705 at subset validation.
-        TypeExpr::Fn { .. } => None,
+        TypeExpr::Fn {
+            params,
+            ret,
+            effects,
+            ..
+        } => {
+            let mut sty_params = Vec::with_capacity(params.len());
+            for param in params {
+                sty_params.push(typeexpr_to_sty(param, checked)?);
+            }
+            Some(STy::Fn {
+                params: sty_params,
+                ret: Box::new(typeexpr_to_sty(ret, checked)?),
+                effects: effects
+                    .iter()
+                    .filter_map(|name| Effect::parse(name))
+                    .collect(),
+            })
+        }
     }
 }
 
@@ -908,6 +967,174 @@ fn run_native_source(source: &str) -> RunResult {
 
 // ------------------------------------------------------------------ codegen
 
+/// One lambda literal site: declaration, resolved `fn`
+/// signature (None when a parameter/result type is outside
+/// the subset — creation then fails E0705), and captures
+/// resolved during body generation.
+#[derive(Clone)]
+struct LambdaSite {
+    decl: LambdaDecl,
+    sig: Option<STy>,
+    captures: Option<Vec<(String, STy)>>,
+}
+
+impl LambdaSite {
+    fn captures_list(&self) -> Vec<(String, STy)> {
+        self.captures.clone().unwrap_or_default()
+    }
+}
+
+fn cap_struct_name(site_idx: usize) -> String {
+    format!("MgCap{site_idx}")
+}
+
+/// Pre-collect every lambda literal in the program (stable
+/// site indices in source encounter order), so early
+/// emissions (eq/size walker arms generated mid-body) can
+/// reference later sites by name.
+fn collect_lambda_sites(program: &Program, checked: &Checked) -> Vec<LambdaSite> {
+    fn walk_block(block: &Block, out: &mut Vec<LambdaDecl>) {
+        for stmt in &block.stmts {
+            walk_stmt(stmt, out);
+        }
+        if let Some(tail) = &block.tail {
+            walk_expr(tail, out);
+        }
+    }
+    fn walk_stmt(stmt: &Stmt, out: &mut Vec<LambdaDecl>) {
+        match stmt {
+            Stmt::Let { value, .. } => walk_expr(value, out),
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, out);
+                walk_expr(value, out);
+            }
+            Stmt::Expr(expr) => walk_expr(expr, out),
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    walk_expr(value, out);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, out);
+                walk_block(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                walk_expr(iter, out);
+                walk_block(body, out);
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    fn walk_expr(expr: &Expr, out: &mut Vec<LambdaDecl>) {
+        match &expr.kind {
+            ExprKind::Lambda(decl) => {
+                out.push((**decl).clone());
+                walk_block(&decl.body, out);
+            }
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let StrPart::Expr(inner) = part {
+                        walk_expr(inner, out);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    walk_expr(item, out);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    walk_expr(key, out);
+                    walk_expr(value, out);
+                }
+            }
+            ExprKind::Field(base, ..) => walk_expr(base, out),
+            ExprKind::Index(base, index) => {
+                walk_expr(base, out);
+                walk_expr(index, out);
+            }
+            ExprKind::Call(callee, args) => {
+                walk_expr(callee, out);
+                for arg in args {
+                    walk_expr(&arg.value, out);
+                }
+            }
+            ExprKind::Unary(_, operand) => walk_expr(operand, out),
+            ExprKind::Binary(_, lhs, rhs) => {
+                walk_expr(lhs, out);
+                walk_expr(rhs, out);
+            }
+            ExprKind::If(cond, then_block, else_block) => {
+                walk_expr(cond, out);
+                walk_block(then_block, out);
+                if let Some(block) = else_block {
+                    walk_block(block, out);
+                }
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                walk_expr(scrutinee, out);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        walk_expr(guard, out);
+                    }
+                    walk_expr(&arm.body, out);
+                }
+            }
+            ExprKind::Block(block) => walk_block(block, out),
+            ExprKind::Try(inner) => walk_expr(inner, out),
+            _ => {}
+        }
+    }
+
+    let mut decls: Vec<LambdaDecl> = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(decl) => {
+                for condition in decl.requires.iter().chain(decl.ensures.iter()) {
+                    walk_expr(condition, &mut decls);
+                }
+                walk_block(&decl.body, &mut decls);
+            }
+            Item::Test(decl) => walk_block(&decl.body, &mut decls),
+            Item::Global(decl) => walk_expr(&decl.value, &mut decls),
+            _ => {}
+        }
+    }
+    decls
+        .into_iter()
+        .map(|decl| {
+            let sig = (|| {
+                let mut params = Vec::with_capacity(decl.params.len());
+                for param in &decl.params {
+                    params.push(typeexpr_to_sty(&param.ty, checked)?);
+                }
+                let ret = match &decl.ret {
+                    Some(te) => typeexpr_to_sty(te, checked)?,
+                    None => STy::Nil,
+                };
+                let effects: std::collections::BTreeSet<Effect> = decl
+                    .effects
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|name| Effect::parse(name))
+                    .collect();
+                Some(STy::Fn {
+                    params,
+                    ret: Box::new(ret),
+                    effects,
+                })
+            })();
+            LambdaSite {
+                decl,
+                sig,
+                captures: None,
+            }
+        })
+        .collect()
+}
+
 struct Gen<'a> {
     checked: &'a Checked,
     globals_ty: BTreeMap<String, STy>,
@@ -929,6 +1156,13 @@ struct Gen<'a> {
     /// and the walker node universe (variant name -> type).
     /// `None` until first computed; empty when no cycle exists.
     walker_adaptors: std::cell::RefCell<Option<BTreeSet<STy>>>,
+    /// Lambda sites pre-collected from the AST (stable
+    /// indices for `Site<i>` variants; captures/resolution
+    /// filled during body generation).
+    lambda_sites: std::cell::RefCell<Vec<LambdaSite>>,
+    /// Every `fn` signature type mentioned anywhere
+    /// (for `MgFn_<sig>` enum emission, incl. zero-site sigs).
+    fn_sigs: std::cell::RefCell<BTreeSet<STy>>,
     /// Container types whose display routes through
     /// `mgh_disp_walk` (registered by `str_helper_for`):
     /// seeds for the walker node universe at emission time.
@@ -1075,6 +1309,8 @@ fn compile_to_rust(
         widenings: std::cell::RefCell::new(BTreeMap::new()),
         walker_adaptors: std::cell::RefCell::new(None),
         display_roots: std::cell::RefCell::new(BTreeSet::new()),
+        lambda_sites: std::cell::RefCell::new(collect_lambda_sites(program, checked)),
+        fn_sigs: std::cell::RefCell::new(BTreeSet::new()),
     };
     for variants in codegen.enums.values() {
         for (_, payload) in variants {
@@ -1871,6 +2107,12 @@ impl<'a> Gen<'a> {
                 self.need_size(ok);
                 self.need_size(err);
             }
+            STy::Fn { params, ret, .. } => {
+                for param in params {
+                    self.need_size(param);
+                }
+                self.need_size(ret);
+            }
             _ => {}
         }
     }
@@ -1883,6 +2125,11 @@ impl<'a> Gen<'a> {
             STy::Map(k, v) => vec![(**k).clone(), (**v).clone()],
             STy::Record(fields) => fields.iter().map(|(_, t)| t.clone()).collect(),
             STy::Result(o, e) => vec![(**o).clone(), (**e).clone()],
+            STy::Fn { params, ret, .. } => {
+                let mut children: Vec<STy> = params.clone();
+                children.push((**ret).clone());
+                children
+            }
             STy::Enum(name) => self
                 .enums
                 .get(name)
@@ -2026,6 +2273,7 @@ impl<'a> Gen<'a> {
                     | STy::Enum(_)
                     | STy::Option(_)
                     | STy::Result(_, _)
+                    | STy::Fn { .. }
             ) {
                 universe.insert(node.clone());
             }
@@ -2209,6 +2457,26 @@ impl<'a> Gen<'a> {
                     }
                     out.push_str("            } }\n");
                 }
+                STy::Fn { .. } => {
+                    let tag = helper_tag(ty);
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ let mg_first = mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize); mg_total += 16; if mg_first {{ match &*mg_r {{\n"
+                    ));
+                    for site_idx in self.lambda_sites_for_sig(ty) {
+                        let site = self.lambda_sites.borrow()[site_idx].clone();
+                        let mut arm =
+                            format!("                MgFn_{tag}::Site{site_idx}(mg_cap) => {{");
+                        for (cname, cty) in site.captures_list() {
+                            arm.push_str(&format!(
+                                " mg_stack.push({});",
+                                self.node_expr(&cty, &format!("&mg_cap.f_{cname}"))
+                            ));
+                        }
+                        arm.push_str(" }\n");
+                        out.push_str(&arm);
+                    }
+                    out.push_str("            }} }}\n");
+                }
                 STy::Option(inner) => {
                     out.push_str(&format!(
                         "            MgNode::{name}(mg_r) => {{ mg_total += 16; if let Some(mg_x) = &mg_r {{ mg_stack.push({}); }} }}\n",
@@ -2309,6 +2577,11 @@ impl<'a> Gen<'a> {
                         out.push_str("                        _ => unreachable!(),\n");
                     }
                     out.push_str("                    } }\n");
+                }
+                STy::Fn { .. } => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ let _ = &mg_r; mg_out.push_str(\"fn\"); }}\n"
+                    ));
                 }
                 STy::Option(inner) => {
                     out.push_str(&format!(
@@ -2427,6 +2700,41 @@ impl<'a> Gen<'a> {
                     }
                     out.push_str("                    _ => { return Ok(false); }\n");
                     out.push_str("                } } }\n");
+                }
+                STy::Fn { .. } => {
+                    let tag = helper_tag(ty);
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ match (&*mg_x, &*mg_y) {{\n"
+                    ));
+                    for site_idx in self.lambda_sites_for_sig(ty) {
+                        let site = self.lambda_sites.borrow()[site_idx].clone();
+                        let mut arm = format!(
+                            "                    (MgFn_{tag}::Site{site_idx}(mg_ca), MgFn_{tag}::Site{site_idx}(mg_cb)) => {{"
+                        );
+                        if site.captures_list().is_empty() {
+                            arm.push_str("}}\n");
+                        } else {
+                            let pairs: Vec<String> = site
+                                .captures_list()
+                                .iter()
+                                .map(|(cname, cty)| {
+                                    format!(
+                                        "({}, {})",
+                                        self.node_expr(cty, &format!("&mg_ca.f_{cname}")),
+                                        self.node_expr(cty, &format!("&mg_cb.f_{cname}"))
+                                    )
+                                })
+                                .collect();
+                            arm.push_str(&format!(
+                                " let mg_pairs: Vec<(MgNode, MgNode)> = vec![{}]; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }}\n",
+                                pairs.join(", ")
+                            ));
+                        }
+                        out.push_str(&arm);
+                    }
+                    out.push_str(
+                        "                    _ => { return Ok(false); }\n                }} }}\n",
+                    );
                 }
                 STy::Option(inner) => {
                     out.push_str(&format!(
@@ -2618,6 +2926,34 @@ impl<'a> Gen<'a> {
                         "    16 + match v {{ Ok(x) => {osize}, Err(e) => {esize} }}\n"
                     ));
                 }
+                STy::Fn { .. } => {
+                    // Closure charges: header per occurrence,
+                    // captures on first encounter of this
+                    // closure value (tree `charged_size` parity).
+                    let tag = helper_tag(ty);
+                    out.push_str(
+                        "    let mg_first = mg_seen.insert(std::rc::Rc::as_ptr(v) as usize);\n    match &**v {\n",
+                    );
+                    for site_idx in self.lambda_sites_for_sig(ty) {
+                        let site = self.lambda_sites.borrow()[site_idx].clone();
+                        let sizes: Vec<String> = site
+                            .captures_list()
+                            .iter()
+                            .map(|(cname, cty)| {
+                                self.size_of_expr(cty, &format!("&mg_cap.f_{cname}"))
+                            })
+                            .collect();
+                        let expr = if sizes.is_empty() {
+                            "16".to_string()
+                        } else {
+                            format!("16 + if mg_first {{ {} }} else {{ 0 }}", sizes.join(" + "))
+                        };
+                        out.push_str(&format!(
+                            "        MgFn_{tag}::Site{site_idx}(mg_cap) => {expr},\n"
+                        ));
+                    }
+                    out.push_str("    }\n");
+                }
                 _ => unreachable!("only containers registered"),
             }
             out.push_str("}\n");
@@ -2640,6 +2976,13 @@ impl<'a> Gen<'a> {
             STy::Result(o, e) => {
                 self.register_sty(o)?;
                 self.register_sty(e)
+            }
+            STy::Fn { params, ret, .. } => {
+                self.register_fn_sigs(sty);
+                for param in params {
+                    self.register_sty(param)?;
+                }
+                self.register_sty(ret)
             }
             _ => Ok(()),
         }
@@ -3096,11 +3439,11 @@ impl<'a> Gen<'a> {
                     }
                 }
                 ExprKind::Block(b) => collect_block(b, calls, has_try),
-                // Lambda bodies are walked for completeness;
-                // programs containing them are rejected at
-                // codegen (closures are tree/vm-only in this
-                // slice), so this only feeds the static check.
-                ExprKind::Lambda(decl) => collect_block(&decl.body, calls, has_try),
+                // Lambda bodies are escape boundaries (like
+                // named functions): calls and `?` inside them
+                // are consumed at the lambda's own landing,
+                // not attributed to the enclosing function.
+                ExprKind::Lambda(_) => {}
                 ExprKind::Int(_)
                 | ExprKind::Float(_)
                 | ExprKind::Bool(_)
@@ -3401,6 +3744,7 @@ impl<'a> Gen<'a> {
         out.push_str(&self.structs_text());
         out.push_str(&self.enums_text());
         out.push_str(&self.helpers_text());
+        out.push_str(&self.lambda_text()?);
         out.push_str(&self.sizes_text());
         out.push_str(&self.widenings_text());
         // main(): state init, run, protocol report.
@@ -3525,6 +3869,49 @@ impl<'a> Gen<'a> {
             )
         })?;
         let ret = subset_ty(&sig.ret).expect("validated above");
+        let params: Vec<(String, STy)> = sig
+            .params
+            .iter()
+            .map(|(pname, pty, _)| (pname.clone(), subset_ty(pty).expect("validated above")))
+            .collect();
+        self.gen_fn_core(
+            &format!("mgf_{}", rust_ident(&decl.name)),
+            &decl.name,
+            &params,
+            &ret,
+            &decl.requires,
+            &decl.ensures,
+            &decl.body,
+            None,
+            &[],
+            &[],
+        )
+    }
+
+    /// Shared body generation for named functions and
+    /// lambda sites: params string from `params`,
+    /// `prelude_binds` bound before them in scope 0,
+    /// `extra_first` an optional leading parameter (the
+    /// capture struct for lambdas), `prelude_lets` emitted
+    /// verbatim after the signature line.
+    #[allow(clippy::too_many_arguments)]
+    fn gen_fn_core(
+        &self,
+        rust_name: &str,
+        display_name: &str,
+        params: &[(String, STy)],
+        ret: &STy,
+        requires: &[Expr],
+        ensures: &[Expr],
+        body: &Block,
+        extra_first: Option<&str>,
+        prelude_binds: &[(String, STy)],
+        prelude_lets: &[String],
+    ) -> Result<String, Trap> {
+        for (_, sty) in params {
+            self.register_fn_sigs(sty);
+        }
+        self.register_fn_sigs(ret);
         let mut fg = FnGen {
             g: self,
             scopes: vec![BTreeMap::new()],
@@ -3534,20 +3921,23 @@ impl<'a> Gen<'a> {
             counter: 0,
             str_pat_guards: Vec::new(),
         };
-        let mut params = String::from("st: &mut State");
-        for (pname, pty, _) in &sig.params {
-            let sty = subset_ty(pty).expect("validated above");
-            fg.bind(pname, sty.clone());
-            params.push_str(&format!(", v_{pname}: {}", sty.rust()));
+        for (bname, bty) in prelude_binds {
+            fg.bind(bname, bty.clone());
         }
-        let mut out = format!(
-            "fn mgf_{}( {} ) -> R<{}> {{\n",
-            rust_ident(&decl.name),
-            params,
-            ret.rust()
-        );
+        let mut params_str = String::from("st: &mut State");
+        if let Some(extra) = extra_first {
+            params_str.push_str(&format!(", {extra}"));
+        }
+        for (pname, sty) in params {
+            fg.bind(pname, sty.clone());
+            params_str.push_str(&format!(", v_{pname}: {}", sty.rust()));
+        }
+        let mut out = format!("fn {rust_name}( {} ) -> R<{}> {{\n", params_str, ret.rust());
+        for line in prelude_lets {
+            out.push_str(line);
+        }
         // Requires (before body; scopes[0] holds params).
-        for condition in &decl.requires {
+        for condition in requires {
             let (cond, ty) = fg.gen_expr(
                 condition,
                 Ctx {
@@ -3566,7 +3956,7 @@ impl<'a> Gen<'a> {
                 "    if !({cond}) {{ return Err(MgTrap::coded({E0501:?}, {msg:?}, {}, {}, None)); }}\n",
                 condition.span.start,
                 condition.span.end,
-                msg = format!("`requires` of `{}` evaluated to false", decl.name),
+                msg = format!("`requires` of `{}` evaluated to false", display_name),
             ));
         }
         // Body as an immediately-invoked closure returning
@@ -3578,7 +3968,7 @@ impl<'a> Gen<'a> {
         // generated before the scope pops).
         fg.scopes.push(BTreeMap::new());
         let mut body_stmts = String::new();
-        for stmt in &decl.body.stmts {
+        for stmt in &body.stmts {
             body_stmts.push_str(&fg.gen_stmt(
                 stmt,
                 Ctx {
@@ -3594,7 +3984,7 @@ impl<'a> Gen<'a> {
             ret.rust()
         ));
         out.push_str(&body_stmts);
-        match &decl.body.tail {
+        match &body.tail {
             Some(tail) => {
                 fg.expect = Some(ret.clone());
                 let (e, ty) = fg.gen_expr(
@@ -3605,11 +3995,11 @@ impl<'a> Gen<'a> {
                         in_contract: false,
                     },
                 )?;
-                if ty != ret && ty != STy::Never {
+                if ty != *ret && ty != STy::Never {
                     return Err(e0705(
                         format!(
                             "native backend: body of `{}` does not produce its declared type",
-                            decl.name
+                            display_name
                         ),
                         tail.span,
                     ));
@@ -3617,7 +4007,7 @@ impl<'a> Gen<'a> {
                 out.push_str(&format!("    Ok({e})\n"));
             }
             None => {
-                if ret == STy::Nil {
+                if *ret == STy::Nil {
                     out.push_str("    Ok(())\n");
                 } else {
                     out.push_str(
@@ -3632,12 +4022,12 @@ impl<'a> Gen<'a> {
             "    let v_result = match mg_result {{ Ok(mg_v) => mg_v, Err(mg_t) => {{ if let Some(mg_e) = mg_t.esc {{ match mg_e.downcast::<{}>() {{ Ok(mg_b) => *mg_b, Err(mg_e2) => return Err(MgTrap {{ code: mg_t.code, message: mg_t.message, start: mg_t.start, end: mg_t.end, help: mg_t.help, esc: Some(mg_e2) }}) }} }} else {{ return Err(mg_t); }} }} }};\n",
             ret.rust()
         ));
-        if decl.ensures.is_empty() {
+        if ensures.is_empty() {
             out.push_str("    Ok(v_result)\n");
         } else {
             fg.scopes.push(BTreeMap::new());
-            fg.bind("result", ret);
-            for condition in &decl.ensures {
+            fg.bind("result", ret.clone());
+            for condition in ensures {
                 let (cond, ty) = fg.gen_expr(
                     condition,
                     Ctx {
@@ -3656,13 +4046,176 @@ impl<'a> Gen<'a> {
                     "    if !({cond}) {{ return Err(MgTrap::coded({E0502:?}, {msg:?}, {}, {}, None)); }}\n",
                     condition.span.start,
                     condition.span.end,
-                    msg = format!("`ensures` of `{}` evaluated to false", decl.name),
+                    msg = format!("`ensures` of `{}` evaluated to false", display_name),
                 ));
             }
             fg.scopes.pop();
             out.push_str("    Ok(v_result)\n");
         }
         out.push_str("}\n");
+        Ok(out)
+    }
+
+    /// Record every `fn` signature type inside `ty` (for
+    /// `MgFn_<sig>` enum emission, including zero-site sigs
+    /// that appear only in annotations).
+    fn register_fn_sigs(&self, ty: &STy) {
+        fn walk(ty: &STy, acc: &mut BTreeSet<STy>) {
+            match ty {
+                STy::Fn { params, ret, .. } => {
+                    acc.insert(ty.clone());
+                    for param in params {
+                        walk(param, acc);
+                    }
+                    walk(ret, acc);
+                }
+                STy::List(e) | STy::Option(e) => walk(e, acc),
+                STy::Map(k, v) => {
+                    walk(k, acc);
+                    walk(v, acc);
+                }
+                STy::Record(fields) => {
+                    for (_, f) in fields {
+                        walk(f, acc);
+                    }
+                }
+                STy::Result(o, e) => {
+                    walk(o, acc);
+                    walk(e, acc);
+                }
+                _ => {}
+            }
+        }
+        let mut acc = BTreeSet::new();
+        walk(ty, &mut acc);
+        self.fn_sigs.borrow_mut().extend(acc);
+    }
+
+    /// Site indices whose signature matches `sig` on
+    /// parameters+result (effects do not affect dispatch).
+    fn lambda_sites_for_sig(&self, sig: &STy) -> Vec<usize> {
+        let (params, ret) = match sig {
+            STy::Fn { params, ret, .. } => (params, ret),
+            _ => return Vec::new(),
+        };
+        self.lambda_sites
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| match &site.sig {
+                Some(STy::Fn {
+                    params: sp,
+                    ret: sr,
+                    ..
+                }) => sp == params && sr == ret,
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn gen_lambda_fn(&self, site_idx: usize, site: &LambdaSite) -> Result<String, Trap> {
+        let Some(STy::Fn {
+            params: param_tys,
+            ret,
+            ..
+        }) = &site.sig
+        else {
+            return Err(e0705(
+                "native backend: lambda type outside the native subset".to_string(),
+                site.decl.span,
+            ));
+        };
+        let sig_params: Vec<(String, STy)> = site
+            .decl
+            .params
+            .iter()
+            .zip(param_tys.iter())
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect();
+        let captures = site.captures_list();
+        let prelude_lets: Vec<String> = captures
+            .iter()
+            .map(|(name, _)| format!("    let mut v_{name} = mg_cap.f_{name}.clone();\n"))
+            .collect();
+        self.gen_fn_core(
+            &format!("mgf_lambda_{site_idx}"),
+            "lambda",
+            &sig_params,
+            ret,
+            &[],
+            &[],
+            &site.decl.body,
+            Some(&format!("mg_cap: &{}", cap_struct_name(site_idx))),
+            &captures,
+            &prelude_lets,
+        )
+    }
+
+    /// Capture structs, per-signature dispatch enums, and
+    /// per-site body functions for every lambda site.
+    /// Emitted before `sizes_text` so walker arms enumerate
+    /// the final site registry.
+    fn lambda_text(&self) -> Result<String, Trap> {
+        // Generate site bodies first (re-reading each site
+        // fresh: nested sites' captures fill during their
+        // enclosing site's generation), then emit capture
+        // structs and dispatch enums from the final registry.
+        let mut site_fns: Vec<String> = Vec::new();
+        let mut index = 0;
+        while index < self.lambda_sites.borrow().len() {
+            let site = self.lambda_sites.borrow()[index].clone();
+            site_fns.push(self.gen_lambda_fn(index, &site)?);
+            index += 1;
+        }
+        let sites: Vec<LambdaSite> = self.lambda_sites.borrow().clone();
+        let sigs: BTreeSet<STy> = self.fn_sigs.borrow().clone();
+        if sites.is_empty() && sigs.is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = String::new();
+        for (index, site) in sites.iter().enumerate() {
+            let fields: Vec<String> = site
+                .captures_list()
+                .iter()
+                .map(|(name, ty)| format!("f_{name}: {}", ty.rust()))
+                .collect();
+            out.push_str(&format!(
+                "struct {} {{ {} }}\n",
+                cap_struct_name(index),
+                fields.join(", ")
+            ));
+        }
+        for sig in &sigs {
+            let tag = helper_tag(sig);
+            let variants: Vec<String> = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| match &site.sig {
+                    Some(STy::Fn {
+                        params: sp,
+                        ret: sr,
+                        ..
+                    }) => match sig {
+                        STy::Fn {
+                            params: gp,
+                            ret: gr,
+                            ..
+                        } => sp == gp && sr == gr,
+                        _ => false,
+                    },
+                    _ => false,
+                })
+                .map(|(index, _)| format!("Site{index}(std::rc::Rc<{}>)", cap_struct_name(index)))
+                .collect();
+            out.push_str(&format!(
+                "#[derive(Clone)]\nenum MgFn_{tag} {{ {} }}\n",
+                variants.join(", ")
+            ));
+        }
+        for site_fn in &site_fns {
+            out.push_str(site_fn);
+        }
         Ok(out)
     }
 
@@ -4205,10 +4758,7 @@ impl<'a> FnGen<'a> {
                 STy::Str,
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
-            ExprKind::Lambda(_) => Err(self.unsupported(
-                "lambda expressions (closures run on tree/vm; native codegen is a follow-up slice)",
-                expr.span,
-            )),
+            ExprKind::Lambda(decl) => self.gen_lambda_creation(decl, expr.span),
             ExprKind::MapLit(entries) => {
                 // Unify pass over value types (codegen only;
                 // the main pass regenerates guided by the
@@ -5080,6 +5630,7 @@ impl<'a> FnGen<'a> {
                         | STy::Record(_)
                         | STy::Enum(_)
                         | STy::Result(_, _)
+                        | STy::Fn { .. }
                 ) && lt == rt
                 {
                     // Borrow-compare through the cells (Rc eq is
@@ -5104,6 +5655,7 @@ impl<'a> FnGen<'a> {
                             STy::Map(_, _) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
                             STy::Enum(_) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
                             STy::Result(_, _) => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
+                            STy::Fn { .. } => self.g.value_eq_expr(&lt, &lt2, &rt2, span),
                             STy::Record(fields) => {
                                 if fields.is_empty() {
                                     "true".to_string()
@@ -5124,6 +5676,7 @@ impl<'a> FnGen<'a> {
                             | STy::Record(_)
                             | STy::Enum(_)
                             | STy::Result(_, _)
+                            | STy::Fn { .. }
                     ) || walker)
                         && op == BinOp::Ne
                     {
@@ -5250,6 +5803,129 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// Generate a closure value: capture struct from the
+    /// currently visible locals (by-value clones), charged
+    /// exactly like the tree walker's creation charge.
+    fn gen_lambda_creation(
+        &mut self,
+        decl: &LambdaDecl,
+        span: Span,
+    ) -> Result<(String, STy), Trap> {
+        let site_idx = self
+            .g
+            .lambda_sites
+            .borrow()
+            .iter()
+            .position(|site| site.decl.span == decl.span)
+            .ok_or_else(|| self.unsupported("a lambda outside the collected sites", span))?;
+        let sig = self.g.lambda_sites.borrow()[site_idx]
+            .sig
+            .clone()
+            .ok_or_else(|| self.unsupported("a lambda type outside the native subset", span))?;
+        let free = lambda_free_vars(decl);
+        let mut captures: Vec<(String, STy)> = Vec::new();
+        for name in &free {
+            if let Some(ty) = self.lookup(name) {
+                captures.push((name.clone(), ty));
+            }
+        }
+        self.g.lambda_sites.borrow_mut()[site_idx].captures = Some(captures.clone());
+        self.g.register_fn_sigs(&sig);
+        let (s, e) = (span.start, span.end);
+        let mut charge = "16".to_string();
+        for (name, ty) in &captures {
+            charge.push_str(&format!(
+                " + {}",
+                self.g.size_call(ty, &format!("v_{name}"))
+            ));
+        }
+        let fields: Vec<String> = captures
+            .iter()
+            .map(|(name, _)| format!("f_{name}: (v_{name}).clone()"))
+            .collect();
+        let tag = helper_tag(&sig);
+        let code = format!(
+            "{{ mgh_charge(st, {charge}, {s}, {e})?; std::rc::Rc::new(MgFn_{tag}::Site{site_idx}(std::rc::Rc::new({} {{ {} }}))) }}",
+            cap_struct_name(site_idx),
+            fields.join(", ")
+        );
+        Ok((code, sig))
+    }
+
+    /// Call through an `fn`-typed callee value: tick, gate
+    /// per effect in the type's set, evaluate arguments,
+    /// enter depth, dispatch on the closure site.
+    fn gen_closure_call(
+        &mut self,
+        callee_code: String,
+        ty: &STy,
+        args: &[Arg],
+        span: Span,
+        operand_ctx: Ctx,
+    ) -> Result<(String, STy), Trap> {
+        let STy::Fn {
+            params,
+            ret,
+            effects,
+        } = ty
+        else {
+            return Err(self.unsupported("calling a non-closure value", span));
+        };
+        if args.len() != params.len() {
+            return Err(self.unsupported("calling a closure with the wrong argument count", span));
+        }
+        let (s, e) = (span.start, span.end);
+        let n = self.counter;
+        self.counter += 1;
+        let mut out = format!("{{ mgh_tick(st, {s}, {e})?; ");
+        for effect in effects {
+            out.push_str(&format!("mgh_gate_{effect}(st, {s}, {e})?; "));
+        }
+        out.push_str(&format!("let mg_cl{n} = ({callee_code}).clone(); "));
+        let mut temps = Vec::new();
+        let outer_expect = self.expect.clone();
+        for (i, arg) in args.iter().enumerate() {
+            self.expect = Some(params[i].clone());
+            let guided = self.gen_expr(&arg.value, operand_ctx);
+            self.expect = outer_expect.clone();
+            let (ae, aty) = guided?;
+            if aty != params[i] && aty != STy::Never {
+                return Err(self.unsupported(
+                    "argument of a mismatched/outside-subset type",
+                    arg.value.span,
+                ));
+            }
+            out.push_str(&format!("let mg_a{n}_{i} = {ae}; "));
+            temps.push(format!("mg_a{n}_{i}"));
+        }
+        out.push_str(&format!("mgh_enter(st, {s}, {e})?; "));
+        let sig = STy::Fn {
+            params: params.to_vec(),
+            ret: ret.clone(),
+            effects: effects.clone(),
+        };
+        self.g.register_fn_sigs(&sig);
+        let tag = helper_tag(&sig);
+        let temps_str = if temps.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", temps.join(", "))
+        };
+        let arms: Vec<String> = self
+            .g
+            .lambda_sites_for_sig(&sig)
+            .iter()
+            .map(|i| {
+                format!("MgFn_{tag}::Site{i}(mg_cap) => mgf_lambda_{i}(st, mg_cap{temps_str})")
+            })
+            .collect();
+        out.push_str(&format!(
+            "let mg_r{n} = match &*mg_cl{n} {{ {} }}; st.depth -= 1; mg_r{n}? }}",
+            arms.join(", ")
+        ));
+        Ok((out, (**ret).clone()))
+    }
+
     fn gen_call(
         &mut self,
         callee: &Expr,
@@ -5258,7 +5934,11 @@ impl<'a> FnGen<'a> {
         operand_ctx: Ctx,
     ) -> Result<(String, STy), Trap> {
         let ExprKind::Path(path) = &callee.kind else {
-            return Err(self.unsupported("calling a computed expression", callee.span));
+            let (code, ty) = self.gen_expr(callee, operand_ctx)?;
+            if !matches!(ty, STy::Fn { .. }) {
+                return Err(self.unsupported("calling a computed expression", callee.span));
+            }
+            return self.gen_closure_call(code, &ty, args, span, operand_ctx);
         };
         if path.len() == 2 {
             let (ns, member) = (path[0].as_str(), path[1].as_str());
@@ -5297,6 +5977,17 @@ impl<'a> FnGen<'a> {
             && let Some(Type::Record(fields_map)) = self.g.checked.aliases.get(name)
         {
             return self.gen_record_ctor(name, fields_map, args, span, operand_ctx);
+        }
+        // Closure variables (checker admits only `fn`-typed
+        // callees; named functions win above, mirroring it).
+        if !self.g.checked.functions.contains_key(name)
+            && let Some(ty) = self
+                .lookup(name)
+                .or_else(|| self.g.globals_ty.get(name).cloned())
+            && matches!(ty, STy::Fn { .. })
+        {
+            let (code, _) = self.gen_expr(callee, operand_ctx)?;
+            return self.gen_closure_call(code, &ty, args, span, operand_ctx);
         }
         let Some(sig) = self.g.checked.functions.get(name).cloned() else {
             return Err(self.unsupported(&format!("calling `{name}`"), span));
@@ -5616,6 +6307,7 @@ impl<'a> FnGen<'a> {
                         "\"Option.None\".to_string()".to_string()
                     }
                     STy::Str => format!("{at}.to_string()"),
+                    STy::Fn { .. } => "\"fn\".to_string()".to_string(),
                     STy::List(_)
                     | STy::Option(_)
                     | STy::Map(_, _)
@@ -5774,7 +6466,11 @@ impl<'a> FnGen<'a> {
                     }
                 } else if matches!(
                     lt,
-                    STy::List(_) | STy::Map(_, _) | STy::Result(_, _) | STy::Enum(_)
+                    STy::List(_)
+                        | STy::Map(_, _)
+                        | STy::Result(_, _)
+                        | STy::Enum(_)
+                        | STy::Fn { .. }
                 ) {
                     format!("!({})", self.g.value_eq_expr(&lt, "mg_a", "mg_b", span))
                 } else {
@@ -6393,6 +7089,13 @@ impl<'a> FnGen<'a> {
         if from == to || *from == STy::Never {
             return Ok(expr.to_string());
         }
+        // Widening conversions do not rebuild closure
+        // values (site identity would be lost); unequal `fn`
+        // types fail closed at escaping sites and convert
+        // only via the identity path above.
+        if matches!(from, STy::Fn { .. }) || matches!(to, STy::Fn { .. }) {
+            return Err(self.unsupported(msg, span));
+        }
         if preserve_rc && !widen_preserves_rc(from, to) {
             return Err(self.unsupported(msg, span));
         }
@@ -6858,6 +7561,31 @@ impl<'a> Gen<'a> {
                         self.fields_eq_expr(fields, a, b, span)
                     )
                 }
+            }
+            STy::Fn { .. } => {
+                // Site identity + capture values (tree
+                // parity): same-site closures compare capture
+                // fields with the shared-captures ptr
+                // shortcut; different sites are unequal.
+                let tag = helper_tag(ty);
+                let mut arms = format!("match (&*{a}, &*{b}) {{ ");
+                for site_idx in self.lambda_sites_for_sig(ty) {
+                    let site = self.lambda_sites.borrow()[site_idx].clone();
+                    let fields: Vec<(String, STy)> = site.captures_list();
+                    let body = if fields.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!(
+                            "std::rc::Rc::ptr_eq(mg_ca, mg_cb) || ({})",
+                            self.fields_eq_expr(&fields, "mg_ca", "mg_cb", span)
+                        )
+                    };
+                    arms.push_str(&format!(
+                        "(MgFn_{tag}::Site{site_idx}(mg_ca), MgFn_{tag}::Site{site_idx}(mg_cb)) => {body}, "
+                    ));
+                }
+                arms.push_str("_ => false }");
+                format!("std::rc::Rc::ptr_eq(&{a}, &{b}) || {arms}")
             }
             _ => format!("{a} == {b}"),
         }
