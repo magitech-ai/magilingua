@@ -983,19 +983,23 @@ impl<'a> FnCompiler<'a> {
         }
         inner.result_slot = inner.next_slot;
         inner.next_slot += 1;
-        let skip_body = inner.emit(Op::Jump(usize::MAX), decl.body.span);
-        let propagate_pc = inner.pc();
-        inner.emit(Op::ReturnEscape, decl.body.span);
-        inner.patch(skip_body, inner.pc());
         inner.compile_block_value(&decl.body)?;
+        // Body escapes (`return`, `?`, callee escapes) land
+        // on this lambda's own result landing — the value
+        // becomes the lambda's return value and the caller
+        // continues, mirroring the tree walker's fn-boundary
+        // consumption and named functions' ensure landing.
+        // (Lambdas have no contracts, so no ReturnEscape
+        // trampoline is reachable in a lambda frame.)
+        let landing_pc = inner.pc();
         for jump in std::mem::take(&mut inner.return_jumps) {
-            inner.patch(jump, propagate_pc);
+            inner.patch(jump, landing_pc);
         }
         for jump in std::mem::take(&mut inner.try_jumps) {
-            inner.patch(jump, propagate_pc);
+            inner.patch(jump, landing_pc);
         }
         for site in std::mem::take(&mut inner.call_sites) {
-            inner.patch(site, propagate_pc);
+            inner.patch(site, landing_pc);
         }
         inner.emit(Op::StoreLocal(inner.result_slot), decl.body.span);
         inner.emit(Op::LoadLocal(inner.result_slot), decl.body.span);

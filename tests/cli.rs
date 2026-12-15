@@ -2525,6 +2525,76 @@ fn closures_higher_order_captures_and_equality() {
 }
 
 #[test]
+fn closures_return_and_try_continue_callers() {
+    // `return` and `?` inside a lambda return from the
+    // lambda only: the caller continues on both engines.
+    // (VM regression: escapes once landed on the caller's
+    // escape target, skipping the continuation entirely.)
+    let dir = TempDir::new("closures-continuation");
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "explicit-return",
+            concat!(
+                "fn outer() -> Int {\n",
+                "    let f = fn() -> Int { return 42 }\n",
+                "    let r = f()\n",
+                "    print(\"continued\")\n",
+                "    r\n",
+                "}\n",
+                "fn main() { print(str(outer())) }\n",
+            )
+            .to_string(),
+            "continued\n42\n",
+        ),
+        (
+            "try-escape",
+            concat!(
+                "fn may(n: Int) -> Result<Int, Str> { if n < 0 { Err(\"neg\") } else { Ok(n) } }\n",
+                "fn main() {\n",
+                "    let f = fn() -> Result<Int, Str> { Ok(may(-1)?) }\n",
+                "    let r = f()\n",
+                "    print(\"continued\")\n",
+                "    print(str(r))\n",
+                "}\n",
+            )
+            .to_string(),
+            "continued\nResult.Err(\"neg\")\n",
+        ),
+        (
+            "nested-return",
+            concat!(
+                "fn main() {\n",
+                "    let outer = fn() -> Int {\n",
+                "        let inner = fn() -> Int { return 7 }\n",
+                "        inner() + 1\n",
+                "    }\n",
+                "    let r = outer()\n",
+                "    print(\"continued\")\n",
+                "    print(str(r))\n",
+                "}\n",
+            )
+            .to_string(),
+            "continued\n8\n",
+        ),
+    ];
+    for (tag, src, expected) in &cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), *expected, "{tag}/{engine}");
+        }
+    }
+}
+
+#[test]
 fn closures_effect_discipline() {
     // Effects travel with the fn type: impure lambdas cannot
     // hide in pure signatures (E0302 at assignment), declared
