@@ -295,6 +295,19 @@ fn format_type(ty: &TypeExpr) -> String {
                 format!("{{ {} }}", rendered.join(", "))
             }
         }
+        TypeExpr::Fn {
+            params,
+            ret,
+            effects,
+            ..
+        } => {
+            let params: Vec<String> = params.iter().map(format_type).collect();
+            let mut out = format!("fn({}) -> {}", params.join(", "), format_type(ret));
+            if !effects.is_empty() {
+                out.push_str(&format!(" effects({})", effects.join(", ")));
+            }
+            out
+        }
     }
 }
 
@@ -411,6 +424,23 @@ fn format_expr_inner(comments: &mut Comments, expr: &Expr, level: usize) -> (Str
                 format_expr_l(comments, rhs, prec + 1, level)
             );
             (rendered, prec)
+        }
+        ExprKind::Lambda(decl) => {
+            let params: Vec<String> = decl
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, format_type(&p.ty)))
+                .collect();
+            let mut out = format!("fn({})", params.join(", "));
+            if let Some(ret) = &decl.ret {
+                out.push_str(&format!(" -> {}", format_type(ret)));
+            }
+            if let Some(effects) = &decl.effects {
+                out.push_str(&format!(" effects({})", effects.join(", ")));
+            }
+            out.push(' ');
+            out.push_str(&format_block(comments, &decl.body, level));
+            (out, 0)
         }
         ExprKind::If(cond, then_block, else_block) => {
             let mut out = format!(

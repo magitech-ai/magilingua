@@ -28,9 +28,15 @@ and protecting secrets the operator deliberately placed inside
 3. **Capability policy.** The only effects are `io`, `fs`, `time`, `rand`.
    The checker infers them transitively through the call graph; declared
    `effects(...)` lists are verified against inference (`E0403`).
+   Closure (`fn`-typed) values carry their effect sets in their type:
+   assigning an impure lambda where a pure `fn` type is expected is a
+   type error, and calls through `fn` values add the type's set to the
+   caller's inference (declared lambda effects verify post-inference;
+   variable-mediated transitive effects use the type's recorded set —
+   the runtime gate below remains authoritative regardless).
    Independently, the runtime re-checks every effectful builtin against
    the run policy (`E0401`) — a checker bypass still cannot print, read,
-   or sample randomness without a grant.
+   or sample randomness without a grant, including through closures.
 4. **Filesystem sandbox.** Every `fs` path is lexically normalized and
    must stay under `--fs-root`. On Linux, opens are race-free: the path
    is walked component by component anchored to already-open directory

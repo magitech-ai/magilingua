@@ -238,6 +238,19 @@ pub enum Value {
         variant: Rc<str>,
         payload: Rc<Vec<Value>>,
     },
+    /// A closure value: the lambda declaration, the locals
+    /// captured by value at creation (innermost binding per
+    /// name; globals are resolved by name at call time and
+    /// are not captured), and — for VM-created closures —
+    /// the compiled lambda index (`vm_index`; unused by the
+    /// tree walker). Identity for equality is the
+    /// declaration span (the creation site) plus capture
+    /// values.
+    Fn {
+        decl: Rc<LambdaDecl>,
+        captures: Rc<BTreeMap<String, Value>>,
+        vm_index: usize,
+    },
 }
 
 impl Value {
@@ -262,6 +275,7 @@ impl Value {
             Value::Option(_) => "Option",
             Value::Result(_, _) => "Result",
             Value::Enum { .. } => "Enum",
+            Value::Fn { .. } => "Fn",
         }
     }
 
@@ -389,6 +403,9 @@ impl Value {
                         format!("{enum_name}.{variant}({})", rendered.join(", "))
                     }
                 }
+                // Closures render as the bare keyword: their
+                // code and captures are not program output.
+                Value::Fn { .. } => "fn".to_string(),
             }
         }
         go(self, quoted, 0, &mut Vec::new(), &mut 0)
@@ -467,7 +484,25 @@ pub(crate) fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
                     stack.extend(payload.iter().cloned());
                 }
             }
+            Value::Fn { captures, .. } => {
+                total += 16;
+                if seen.insert(Rc::as_ptr(captures) as usize) {
+                    stack.extend(captures.values().cloned());
+                }
+            }
         }
+    }
+    total
+}
+
+/// Creation charge for a closure value: header plus each
+/// captured value's charged size (fresh seen set per
+/// capture, mirroring per-value creation charges). Shared
+/// by the tree walker and the VM so creation charges agree.
+pub(crate) fn closure_charge(captures: &BTreeMap<String, Value>) -> u64 {
+    let mut total: u64 = 16;
+    for value in captures.values() {
+        total += charged_size(value, &mut HashSet::new());
     }
     total
 }
@@ -505,6 +540,12 @@ pub(crate) fn teardown_owned_values(roots: Vec<Value>) {
                     stack.extend(values);
                 }
             }
+            Value::Fn { captures, .. } => {
+                let taken = std::mem::replace(captures, Rc::new(BTreeMap::new()));
+                if let Ok(map) = Rc::try_unwrap(taken) {
+                    stack.extend(map.into_values());
+                }
+            }
             Value::Option(Some(inner)) => {
                 stack.push(std::mem::replace(&mut **inner, Value::Nil));
             }
@@ -538,6 +579,7 @@ impl Drop for Value {
             Value::Map(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
             Value::Record(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
             Value::Enum { payload, .. } => payload.is_empty(),
+            Value::Fn { captures, .. } => captures.is_empty(),
             Value::Option(None) => true,
             Value::Option(Some(inner)) => matches!(&**inner, Value::Nil),
             Value::Result(_, inner) => matches!(&**inner, Value::Nil),
@@ -653,8 +695,53 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
             }
             Ok(true)
         }
+        (
+            Value::Fn {
+                decl: da,
+                captures: ca,
+                ..
+            },
+            Value::Fn {
+                decl: db,
+                captures: cb,
+                ..
+            },
+        ) => closures_equal(da, ca, db, cb, depth, span),
         _ => Ok(false),
     }
+}
+
+/// Closure equality: identity is the creation site
+/// (declaration span); captures compare value-wise.
+/// `#[inline(never)]` keeps this arm's frame out of the
+/// recursive `values_equal_at` frame, whose depth is
+/// bounded by the 512 trap but whose per-level frame must
+/// stay small on small-stack threads.
+#[inline(never)]
+fn closures_equal(
+    da: &LambdaDecl,
+    ca: &Rc<BTreeMap<String, Value>>,
+    db: &LambdaDecl,
+    cb: &Rc<BTreeMap<String, Value>>,
+    depth: usize,
+    span: Span,
+) -> Result<bool, Control> {
+    if da.span != db.span {
+        return Ok(false);
+    }
+    if Rc::ptr_eq(ca, cb) {
+        return Ok(true);
+    }
+    if ca.len() != cb.len() {
+        return Ok(false);
+    }
+    for (name, va) in ca.iter() {
+        match cb.get(name) {
+            Some(vb) if values_equal_at(va, vb, depth + 1, span)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn values_equal(a: &Value, b: &Value, span: Span) -> Result<bool, Control> {
@@ -1652,6 +1739,24 @@ impl<'a> Interpreter<'a> {
                 self.charge_for(&value, expr.span)?;
                 Ok(value)
             }
+            ExprKind::Lambda(decl) => {
+                // Capture every currently visible local by
+                // value (outermost frame first so innermost
+                // bindings win); globals resolve by name at
+                // call time and are not captured.
+                let mut captures: BTreeMap<String, Value> = BTreeMap::new();
+                for frame in &self.env {
+                    for (name, value) in frame {
+                        captures.insert(name.clone(), value.clone());
+                    }
+                }
+                self.charge(closure_charge(&captures), expr.span)?;
+                Ok(Value::Fn {
+                    decl: Rc::new((**decl).clone()),
+                    captures: Rc::new(captures),
+                    vm_index: 0,
+                })
+            }
             ExprKind::Path(path) => self.eval_path(path, expr.span),
             ExprKind::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
@@ -2008,11 +2113,25 @@ impl<'a> Interpreter<'a> {
 
     fn eval_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> EvalResult {
         let ExprKind::Path(path) = &callee.kind else {
-            return Err(Control::Trap(Trap::new(
-                E0606,
-                "expression is not callable at runtime",
-                callee.span,
-            )));
+            // Non-path callees are closure calls (the checker
+            // admits only `fn`-typed callees here).
+            let callee_value = self.eval(callee)?;
+            return match &callee_value {
+                Value::Fn { decl, captures, .. } => {
+                    let decl = Rc::clone(decl);
+                    let captures = Rc::clone(captures);
+                    let mut values = Vec::with_capacity(args.len());
+                    for arg in args {
+                        values.push(self.eval(&arg.value)?);
+                    }
+                    self.call_closure(&decl, &captures, values, span)
+                }
+                _ => Err(Control::Trap(Trap::new(
+                    E0606,
+                    "expression is not callable at runtime",
+                    callee.span,
+                ))),
+            };
         };
         if matches!(classify_path(path), PathClass::Single(_)) {
             let name = path[0].clone();
@@ -2060,6 +2179,18 @@ impl<'a> Interpreter<'a> {
                 }
                 self.charge(16 + 32 * fields.len() as u64, span)?;
                 return Ok(Value::Record(Rc::new(RefCell::new(fields))));
+            }
+            // A local/global of `fn` type called by name.
+            if let Ok(value) = self.eval_path(path, span)
+                && let Value::Fn { decl, captures, .. } = &value
+            {
+                let decl = Rc::clone(decl);
+                let captures = Rc::clone(captures);
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    values.push(self.eval(&arg.value)?);
+                }
+                return self.call_closure(&decl, &captures, values, span);
             }
             return Err(Control::Trap(Trap::new(
                 E0612,
@@ -2208,6 +2339,72 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        self.pop_scope();
+        Ok(value)
+    }
+
+    /// Call a closure value: depth accounting mirrors named
+    /// calls (E0702 past `max_depth`).
+    fn call_closure(
+        &mut self,
+        decl: &LambdaDecl,
+        captures: &BTreeMap<String, Value>,
+        arg_values: Vec<Value>,
+        span: Span,
+    ) -> EvalResult {
+        if self.depth >= self.policy.max_depth {
+            return Err(Control::Trap(Trap::new(
+                E0702,
+                format!("maximum call depth ({}) exceeded", self.policy.max_depth),
+                span,
+            )));
+        }
+        self.depth += 1;
+        let result = self.call_closure_inner(decl, captures, arg_values, span);
+        self.depth -= 1;
+        result
+    }
+
+    /// Closure body execution mirrors `call_function_inner`
+    /// minus contracts (lambdas have none): captures frame
+    /// below the parameter frame, `return`/`?` escapes are
+    /// consumed at this boundary, loop-control escapes trap
+    /// E0608.
+    fn call_closure_inner(
+        &mut self,
+        decl: &LambdaDecl,
+        captures: &BTreeMap<String, Value>,
+        arg_values: Vec<Value>,
+        span: Span,
+    ) -> EvalResult {
+        self.push_scope();
+        for (name, value) in captures {
+            self.bind(name, value.clone());
+        }
+        self.push_scope();
+        for (param, value) in decl.params.iter().zip(arg_values) {
+            self.bind(&param.name, value);
+        }
+        let body_result = self.exec_block(&decl.body, false);
+        let value = match body_result {
+            Ok(value) => value,
+            Err(Control::Return(value)) => value,
+            Err(Control::Break) | Err(Control::Continue) => {
+                self.pop_scope();
+                self.pop_scope();
+                return Err(Control::Trap(Trap::new(
+                    E0608,
+                    "loop control escaped its function",
+                    span,
+                )));
+            }
+            Err(control) => {
+                self.pop_scope();
+                self.pop_scope();
+                return Err(control);
+            }
+        };
+        self.pop_scope();
         self.pop_scope();
         Ok(value)
     }

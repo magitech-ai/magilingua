@@ -166,6 +166,26 @@ ease. Nothing here is implied to exist today.
       DESIGN.md. Implementing closures waits for that consumer —
       it needs fn types with effect sets and capture semantics
       designed against the name-based describe/hash surface.
+      Closures implemented (2026-12-15), superseding the
+      rejection: the named consumer is higher-order helpers
+      written in Magilingua (map/fold/sort comparators/retry
+      handlers as values). Lambda literals capture enclosing
+      locals by value at creation (globals resolve by name at
+      call time); `fn` types carry effect sets (declared, or
+      the body's recorded snapshot) — literal-callee calls
+      propagate exactly through the effect fixed-point,
+      variable callees record their type set, declared lambda
+      effects verify post-inference (E0403), and the runtime
+      gate backstops the documented snapshot approximation
+      for variable-mediated transitive effects. Named
+      functions/builtins remain non-values (E0304); lambdas
+      have no contracts; the native backend rejects closure
+      types fail-closed E0705 (codegen follow-up). Tree/VM
+      semantics identical (differential-tested), including
+      capture snapshots, nested lambdas, closures in
+      containers, site+value equality, and E0401 runtime
+      denial. Counterfactuals: empty captures and
+      effect-blind lambda types each fail the new suites.
 - [x] Host effects seam (filesystem slice): library hosts supply
       `Policy::host_effects` (`HostEffects` trait: `read_file` /
       `write_file`) with in-memory/audited implementations; every

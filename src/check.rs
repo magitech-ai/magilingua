@@ -132,6 +132,10 @@ struct Checker<'a> {
     startup_effects: BTreeSet<Effect>,
     startup_calls: BTreeSet<String>,
     contract_calls: Vec<(String, Span, String)>,
+    /// Lambda sites with declared effects, verified against
+    /// the fixed-point inference after checking (keyed by
+    /// synthetic lambda name, like `direct_effects` keys).
+    lambda_decls: Vec<(String, BTreeSet<Effect>, Span)>,
     segments: Vec<(usize, usize)>,
     resolving_aliases: BTreeSet<String>,
     resolved_aliases: BTreeMap<String, Type>,
@@ -159,6 +163,7 @@ impl<'a> Checker<'a> {
             startup_effects: BTreeSet::new(),
             startup_calls: BTreeSet::new(),
             contract_calls: Vec::new(),
+            lambda_decls: Vec::new(),
             segments: vec![(0, usize::MAX)],
             resolving_aliases: BTreeSet::new(),
             resolved_aliases: BTreeMap::new(),
@@ -207,7 +212,15 @@ impl<'a> Checker<'a> {
             globals: self.globals.clone(),
             tests: self.tests.clone(),
             docs: self.docs.clone(),
-            effects: self.effects.clone(),
+            // Synthetic lambda keys are checking-internal
+            // (effect propagation); the published interface
+            // lists named functions only.
+            effects: self
+                .effects
+                .iter()
+                .filter(|(name, _)| !name.starts_with('\0'))
+                .map(|(name, set)| (name.clone(), set.clone()))
+                .collect(),
             startup_effects: self.startup_effects.clone(),
             main_effects: self.main_effects.clone(),
         }
@@ -576,7 +589,55 @@ impl<'a> Checker<'a> {
                 }
                 Type::Record(out)
             }
+            TypeExpr::Fn {
+                params,
+                ret,
+                effects,
+                effect_spans,
+                span,
+            } => {
+                let params: Vec<Type> = params.iter().map(|p| self.resolve_type(p)).collect();
+                let ret = self.resolve_type(ret);
+                let effects = self.parse_effect_set(effects, effect_spans, *span);
+                Type::Fn {
+                    params,
+                    ret: Box::new(ret),
+                    effects,
+                }
+            }
         }
+    }
+
+    /// Parse a declared `effects(...)` name list (unknown
+    /// names are E0404, duplicates E0204), shared by function
+    /// declarations, lambda literals, and `fn` types.
+    fn parse_effect_set(
+        &mut self,
+        effects: &[String],
+        spans: &[Span],
+        fallback: Span,
+    ) -> BTreeSet<Effect> {
+        let mut set = BTreeSet::new();
+        for (i, name) in effects.iter().enumerate() {
+            let span = spans.get(i).copied().unwrap_or(fallback);
+            let Some(effect) = Effect::parse(name) else {
+                self.error_help(
+                    E0404,
+                    format!("unknown effect `{name}`"),
+                    span,
+                    format!("Known effects: {}.", Effect::list(Effect::ALL)),
+                );
+                continue;
+            };
+            if !set.insert(effect) {
+                self.error(
+                    E0204,
+                    format!("effect `{name}` is listed more than once"),
+                    span,
+                );
+            }
+        }
+        set
     }
 
     fn collect_functions(&mut self) {
@@ -604,31 +665,10 @@ impl<'a> Checker<'a> {
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(Type::Nil);
 
-            let mut declared_effects = None;
-            if let Some(effects) = &decl.effects {
-                let mut set = BTreeSet::new();
-                for (i, name) in effects.iter().enumerate() {
-                    let Some(effect) = Effect::parse(name) else {
-                        let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
-                        self.error_help(
-                            E0404,
-                            format!("unknown effect `{name}`"),
-                            span,
-                            format!("Known effects: {}.", Effect::list(Effect::ALL)),
-                        );
-                        continue;
-                    };
-                    if !set.insert(effect) {
-                        let span = decl.effect_spans.get(i).copied().unwrap_or(decl.name_span);
-                        self.error(
-                            E0204,
-                            format!("effect `{name}` is listed more than once"),
-                            span,
-                        );
-                    }
-                }
-                declared_effects = Some(set);
-            }
+            let declared_effects = decl
+                .effects
+                .as_ref()
+                .map(|effects| self.parse_effect_set(effects, &decl.effect_spans, decl.name_span));
 
             let sig = FnSig {
                 name: decl.name.clone(),
@@ -877,6 +917,26 @@ impl<'a> Checker<'a> {
                         sig.name_span,
                     );
                 }
+            }
+        }
+        // Lambdas with declared effects verify against the
+        // fixed-point inference (their synthetic keys carry
+        // direct effects + call edges like named functions).
+        let lambda_decls = self.lambda_decls.clone();
+        for (key, declared, span) in lambda_decls {
+            let inferred = effects.get(&key).cloned().unwrap_or_default();
+            let missing = Effect::list(inferred.difference(&declared));
+            if !missing.is_empty() {
+                self.error_help(
+                    E0403,
+                    format!(
+                        "lambda declares effects({}) but also performs: {}",
+                        Effect::list(&declared),
+                        missing
+                    ),
+                    span,
+                    "Either declare the missing effects or remove the effectful calls.",
+                );
             }
         }
     }
@@ -1311,6 +1371,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Match(scrutinee, arms) => self.infer_match(scrutinee, arms, expr.span),
+            ExprKind::Lambda(decl) => self.infer_lambda(decl, expr.span),
             ExprKind::Block(block) => self.check_block(block),
             ExprKind::Try(inner) => {
                 let inner_ty = self.infer_expr(inner);
@@ -1747,7 +1808,8 @@ impl<'a> Checker<'a> {
             | Type::Str
             | Type::List(_)
             | Type::Map(_, _)
-            | Type::Record(_) => {
+            | Type::Record(_)
+            | Type::Fn { .. } => {
                 // Literal patterns cannot exhaust these; require `_`.
                 vec!["_".into()]
             }
@@ -1964,13 +2026,203 @@ impl<'a> Checker<'a> {
 
     // ------------------------------------------------------------------ calls
 
+    /// Synthetic checking key for a lambda site. NUL-prefixed
+    /// so it can never collide with a source identifier;
+    /// filtered out of the published interface in `finish`.
+    fn lambda_key(span: Span) -> String {
+        format!("\0lambda:{}:{}", span.start, span.end)
+    }
+
+    /// Infer a lambda literal's `fn` type. The body is
+    /// checked in its own function phase (synthetic key) so
+    /// its direct effects and call edges attribute to the
+    /// lambda site, not the enclosing function; the enclosing
+    /// phase is restored afterwards. The resulting effect
+    /// set is the declared set when present, else a snapshot
+    /// of what the body recorded directly (builtins, closure
+    /// calls through annotated types, declared sets of named
+    /// callees). Exact transitive verification of declared
+    /// lambda effects happens post-fixed-point in
+    /// `check_declared_effects`; the runtime gate remains
+    /// the authority for enforcement.
+    fn infer_lambda(&mut self, decl: &LambdaDecl, span: Span) -> Type {
+        let mut params: Vec<Type> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for param in &decl.params {
+            if !seen.insert(param.name.clone()) {
+                self.error(
+                    E0204,
+                    format!("parameter `{}` is declared more than once", param.name),
+                    param.name_span,
+                );
+            }
+            params.push(self.resolve_type(&param.ty));
+        }
+        let declared = decl
+            .effects
+            .as_ref()
+            .map(|effects| self.parse_effect_set(effects, &decl.effect_spans, span));
+        let ret = decl
+            .ret
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(Type::Nil);
+        let key = Self::lambda_key(span);
+        if let Some(declared_set) = &declared {
+            self.lambda_decls
+                .push((key.clone(), declared_set.clone(), span));
+        }
+        let saved_phase = std::mem::replace(
+            &mut self.phase,
+            PhaseCtx {
+                context: Context::Function,
+                current_fn: Some(key.clone()),
+                current_ret: Some(ret.clone()),
+                in_contract: false,
+                loop_depth: 0,
+            },
+        );
+        self.enter_scope(false);
+        for (param, ty) in decl.params.iter().zip(params.iter()) {
+            self.bind(&param.name, ty.clone(), false, param.name_span, false);
+        }
+        let body_ty = self.check_block(&decl.body);
+        self.exit_scope();
+        self.phase = saved_phase;
+        if !compatible(&body_ty, &ret) {
+            self.error_help(
+                E0308,
+                format!(
+                    "lambda returns `{}` but its body produces `{}`",
+                    ret.render(),
+                    body_ty.render()
+                ),
+                decl.body.span,
+                "Every path through the body must produce the declared return type.",
+            );
+        }
+        let effects = match declared {
+            Some(set) => set,
+            None => {
+                let mut set = self.direct_effects.get(&key).cloned().unwrap_or_default();
+                if let Some(callees) = self.call_edges.get(&key).cloned() {
+                    for callee in callees {
+                        if let Some(sig) = self.functions.get(&callee)
+                            && let Some(d) = &sig.declared_effects
+                        {
+                            set.extend(d.iter().copied());
+                        }
+                    }
+                }
+                set
+            }
+        };
+        Type::Fn {
+            params,
+            ret: Box::new(ret),
+            effects,
+        }
+    }
+
+    /// Check a call through an `fn`-typed callee. `site` is
+    /// the synthetic lambda key when the callee is a lambda
+    /// literal (exact edge to the fixed-point graph);
+    /// variable callees record their type's effect set
+    /// directly (the snapshot approximation documented on
+    /// `infer_lambda`).
+    fn check_closure_call(
+        &mut self,
+        params: &[Type],
+        ret: &Type,
+        effects: &BTreeSet<Effect>,
+        site: Option<String>,
+        args: &[Arg],
+        span: Span,
+    ) -> Type {
+        if args.len() != params.len() {
+            self.error(
+                E0303,
+                format!(
+                    "closure expects {} argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return ret.clone();
+        }
+        for (arg, expected) in args.iter().zip(params.iter()) {
+            self.reject_named(arg, "closures");
+            self.check_expr_against(&arg.value, expected);
+        }
+        if self.phase.in_contract {
+            match &site {
+                Some(key) => {
+                    if let Some(current) = &self.phase.current_fn {
+                        self.contract_calls
+                            .push((current.clone(), span, key.clone()));
+                    }
+                }
+                None if !effects.is_empty() => {
+                    self.error(
+                        E0402,
+                        format!(
+                            "contracts cannot call effectful closures (effects: {})",
+                            Effect::list(effects)
+                        ),
+                        span,
+                    );
+                }
+                None => {}
+            }
+        } else if let Some(current) = &self.phase.current_fn {
+            match &site {
+                Some(key) => {
+                    self.call_edges
+                        .entry(current.clone())
+                        .or_default()
+                        .insert(key.clone());
+                }
+                None => {
+                    self.direct_effects
+                        .entry(current.clone())
+                        .or_default()
+                        .extend(effects.iter().copied());
+                }
+            }
+        } else if self.phase.context == Context::Global {
+            match &site {
+                Some(key) => {
+                    self.startup_calls.insert(key.clone());
+                }
+                None => {
+                    self.startup_effects.extend(effects.iter().copied());
+                }
+            }
+        }
+        ret.clone()
+    }
+
     fn infer_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
         let ExprKind::Path(path) = &callee.kind else {
+            let ty = self.infer_expr(callee);
+            if let Type::Fn {
+                params,
+                ret,
+                effects,
+            } = ty
+            {
+                let site = match &callee.kind {
+                    ExprKind::Lambda(_) => Some(Self::lambda_key(callee.span)),
+                    _ => None,
+                };
+                return self.check_closure_call(&params, &ret, &effects, site, args, span);
+            }
             self.error_help(
                 E0304,
                 "this expression is not callable",
                 callee.span,
-                "Magilingua v0.1 has no function values or methods; call a top-level function.",
+                "Call a top-level function or a closure value.",
             );
             return Type::Never;
         };
@@ -2039,11 +2291,19 @@ impl<'a> Checker<'a> {
                 None => self.globals.get(name).cloned(),
             };
             if let Some(ty) = value_ty {
+                if let Type::Fn {
+                    params,
+                    ret,
+                    effects,
+                } = ty
+                {
+                    return self.check_closure_call(&params, &ret, &effects, None, args, span);
+                }
                 self.error_help(
                     E0304,
                     format!("`{name}` has type {}, not a function", ty.render()),
                     span,
-                    "Magilingua has no function values; call a top-level function by name.",
+                    "Magilingua has no function values for named functions; call a top-level function by name or a closure value.",
                 );
                 return Type::Never;
             }

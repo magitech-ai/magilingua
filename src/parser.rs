@@ -266,25 +266,7 @@ impl Parser {
             None
         };
         self.skip_newlines();
-        let mut effects = None;
-        let mut effect_spans = Vec::new();
-        if self.eat(&TokenKind::Effects) {
-            self.expect(&TokenKind::LParen, "`(` after `effects`")?;
-            let mut names = Vec::new();
-            self.skip_newlines();
-            while !self.at(&TokenKind::RParen) {
-                let (effect, span) = self.expect_ident("an effect name")?;
-                names.push(effect);
-                effect_spans.push(span);
-                self.skip_newlines();
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-                self.skip_newlines();
-            }
-            self.expect(&TokenKind::RParen, "`)` after effect names")?;
-            effects = Some(names);
-        }
+        let (effects, effect_spans) = self.parse_effects_clause()?;
         self.skip_newlines();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
@@ -314,6 +296,62 @@ impl Parser {
             body,
             span,
         })
+    }
+
+    /// Optional `effects(a, b)` clause shared by function
+    /// declarations, lambda literals, and `fn` types.
+    fn parse_effects_clause(&mut self) -> Result<(Option<Vec<String>>, Vec<Span>), ()> {
+        let mut effects = None;
+        let mut effect_spans = Vec::new();
+        if self.eat(&TokenKind::Effects) {
+            self.expect(&TokenKind::LParen, "`(` after `effects`")?;
+            let mut names = Vec::new();
+            self.skip_newlines();
+            while !self.at(&TokenKind::RParen) {
+                let (effect, span) = self.expect_ident("an effect name")?;
+                names.push(effect);
+                effect_spans.push(span);
+                self.skip_newlines();
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                self.skip_newlines();
+            }
+            self.expect(&TokenKind::RParen, "`)` after effect names")?;
+            effects = Some(names);
+        }
+        Ok((effects, effect_spans))
+    }
+
+    /// Lambda literal in expression position:
+    /// `fn(x: Int) -> Int effects(io) { ... }` (no name, no
+    /// contracts — those stay named-function-only).
+    fn parse_lambda(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(&TokenKind::Fn, "`fn`")?.span.start;
+        self.expect(&TokenKind::LParen, "`(` after `fn`")?;
+        let params = self.parse_params()?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            self.skip_newlines();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        let (effects, effect_spans) = self.parse_effects_clause()?;
+        self.skip_newlines();
+        let body = self.parse_block()?;
+        let span = Span::new(start, body.span.end);
+        Ok(Expr::new(
+            ExprKind::Lambda(Box::new(LambdaDecl {
+                params,
+                ret,
+                effects,
+                effect_spans,
+                body,
+                span,
+            })),
+            span,
+        ))
     }
 
     fn parse_params(&mut self) -> Result<Vec<Param>, ()> {
@@ -931,14 +969,7 @@ impl Parser {
                 let span = block.span;
                 Ok(Expr::new(ExprKind::Block(block), span))
             }
-            TokenKind::Fn => {
-                self.error(
-                    E0203,
-                    "expected an expression, found `fn` (anonymous functions are not supported; declare a named top-level function)",
-                    token.span,
-                );
-                Err(())
-            }
+            TokenKind::Fn => self.parse_lambda(),
             other => {
                 self.error(
                     E0203,
@@ -1148,6 +1179,40 @@ impl Parser {
     fn parse_type_inner(&mut self) -> Result<TypeExpr, ()> {
         let token = self.tokens[self.pos.min(self.tokens.len() - 1)].clone();
         match token.kind {
+            TokenKind::Fn => {
+                // `fn(T1, T2) -> R effects(a, b)` function type.
+                let start = token.span.start;
+                self.advance();
+                self.expect(&TokenKind::LParen, "`(` after `fn` in a function type")?;
+                let mut params = Vec::new();
+                self.skip_newlines();
+                while !self.at(&TokenKind::RParen) {
+                    params.push(self.parse_type()?);
+                    self.skip_newlines();
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    self.skip_newlines();
+                }
+                self.expect(&TokenKind::RParen, "`)` after function type parameters")?;
+                self.expect(&TokenKind::Arrow, "`->` before the function type result")?;
+                self.skip_newlines();
+                let ret = self.parse_type()?;
+                self.skip_newlines();
+                let (effects, effect_spans) = self.parse_effects_clause()?;
+                let end = if let Some(spans) = effect_spans.last() {
+                    spans.end
+                } else {
+                    ty_span(&ret).end
+                };
+                Ok(TypeExpr::Fn {
+                    params,
+                    ret: Box::new(ret),
+                    effects: effects.unwrap_or_default(),
+                    effect_spans,
+                    span: Span::new(start, end),
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 // Dotted type names (`lib.Point`) parse as one
@@ -1226,6 +1291,8 @@ impl Parser {
 
 fn ty_span(ty: &TypeExpr) -> Span {
     match ty {
-        TypeExpr::Named { span, .. } | TypeExpr::Record { span, .. } => *span,
+        TypeExpr::Named { span, .. }
+        | TypeExpr::Record { span, .. }
+        | TypeExpr::Fn { span, .. } => *span,
     }
 }
