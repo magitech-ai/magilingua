@@ -5252,6 +5252,61 @@ fn native_display_budget_matches_tree() {
 }
 
 #[test]
+fn native_display_late_record_shape_no_renumber() {
+    // Walker node indices are positional in the final
+    // universe; emissions before late registrations must not
+    // bake them in. An adaptor record (cycle-reaching field)
+    // displayed alongside a second registered record shape
+    // (whose field types register display roots during
+    // emission) must not renumber the first record's node.
+    let dir = TempDir::new("native-display-renumber");
+    for (tag, src) in [
+        (
+            "adaptor-first",
+            concat!(
+                "enum E { V(E), N }\n",
+                "type R1 = { e: E }\n",
+                "type R2 = { xs: List<Int> }\n",
+                "fn main() {\n",
+                "    let r = R1(e: E.V(E.N))\n",
+                "    print(str(r))\n",
+                "}\n",
+            ),
+        ),
+        (
+            "adaptor-second",
+            concat!(
+                "enum E { V(E), N }\n",
+                "type R2 = { xs: List<Int> }\n",
+                "type R1 = { e: E }\n",
+                "fn main() {\n",
+                "    let r = R1(e: E.V(E.N))\n",
+                "    print(str(r))\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), "{ e: E.V(E.N) }\n", "{tag}/{engine}");
+            assert!(
+                !stdout(&output).contains("rustc failed"),
+                "{tag}/{engine} leaked a rustc dump"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_engine_deep_lists_and_none_singleton() {
     // Fully recursive list nesting up to the depth cap, and
     // [None] singleton literals (Option<Never> elements).

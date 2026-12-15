@@ -2032,14 +2032,6 @@ impl<'a> Gen<'a> {
         self.compute_walker_sets().1
     }
 
-    fn node_variant(&self, ty: &STy) -> String {
-        self.walker_nodes()
-            .iter()
-            .find(|(_, t)| *t == ty)
-            .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| panic!("walker node missing for {ty:?}"))
-    }
-
     /// Expression converting a place of type `ty` into the
     /// walkers' `MgNode` (placed values are references or
     /// owned clones — `({place}).clone()` covers both).
@@ -2050,7 +2042,15 @@ impl<'a> Gen<'a> {
             STy::Float => format!("MgNode::Float(*{place})"),
             STy::Str => format!("MgNode::Str(({place}).clone())"),
             STy::Nil | STy::Never => "MgNode::Nil".to_string(),
-            _ => format!("MgNode::{}(({place}).clone())", self.node_variant(ty)),
+            // Container places convert through a per-type
+            // converter (`mgh_nodew_*`, emitted in
+            // `walker_text`): variant indices are positional
+            // in the final universe, but this expression is
+            // baked into generated bodies during generation
+            // (registries still growing) — a stable converter
+            // name is the only reference that cannot renumber.
+            // Scalar variants above have fixed names.
+            _ => format!("mgh_nodew_{}(({place}).clone())", helper_tag(ty)),
         }
     }
 
@@ -2080,6 +2080,16 @@ impl<'a> Gen<'a> {
             out.push_str(&format!(", {name}({})", ty.rust()));
         }
         out.push_str(" }\n");
+        // Per-type converters: the only place variant indices
+        // are materialized (final universe, computed here);
+        // every other emission references these stable names.
+        for (name, ty) in &nodes {
+            out.push_str(&format!(
+                "fn mgh_nodew_{}(v: {}) -> MgNode {{ MgNode::{name}(v) }}\n",
+                helper_tag(ty),
+                ty.rust()
+            ));
+        }
         out.push_str(&self.size_walk_text(&nodes));
         out.push_str(&self.disp_walk_text(&nodes));
         out.push_str(&self.eq_walk_text(&nodes));
