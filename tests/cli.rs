@@ -913,6 +913,93 @@ fn fmt_is_idempotent_and_checkable() {
 }
 
 #[test]
+fn fmt_keeps_trailing_and_body_comments_in_place() {
+    // Own-line comments stay on their own line at the following
+    // construct's indentation (including inside bodies); a
+    // trailing comment stays trailing its statement or item.
+    // (The `fn main() { # ...` comment trails the brace line the
+    // formatter does not model, so it lands as an own-line
+    // comment before the first statement — preserved, never lost.)
+    let dir = TempDir::new("fmt-comments");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "# header comment\n",
+            "fn main() { # fn line\n",
+            "    # explain next line\n",
+            "    print(\"hi\") # trailing stmt\n",
+            "    # trailing body comment\n",
+            "}\n",
+            "fn helper() { } # after helper\n",
+        ),
+    );
+    let output = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    let formatted = stdout(&output);
+    let expected = concat!(
+        "# header comment\n",
+        "fn main() {\n",
+        "    # fn line\n",
+        "    # explain next line\n",
+        "    print(\"hi\")  # trailing stmt\n",
+        "    # trailing body comment\n",
+        "}\n",
+        "\n",
+        "fn helper() {}  # after helper\n",
+    );
+    assert_eq!(formatted, expected);
+    // Idempotent: formatting the output changes nothing.
+    let again = dir.write("prog2.magilingua", &formatted);
+    let output2 = run(&["fmt", again.to_str().unwrap()], dir.path());
+    assert_eq!(formatted, stdout(&output2));
+}
+
+#[test]
+fn fmt_keeps_nested_tail_and_empty_block_comments() {
+    let dir = TempDir::new("fmt-comments-nested");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn f(n: Int) -> Int {\n",
+            "    if n > 0 { # inner\n",
+            "        return 1 # one\n",
+            "    }\n",
+            "    # before tail\n",
+            "    n # tail comment\n",
+            "}\n",
+            "fn e() { # c in empty\n",
+            "}\n",
+            "fn main() { print(str(f(1))) }\n",
+        ),
+    );
+    let output = run(&["fmt", file.to_str().unwrap()], dir.path());
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    let formatted = stdout(&output);
+    let expected = concat!(
+        "fn f(n: Int) -> Int {\n",
+        "    if n > 0 {\n",
+        "        # inner\n",
+        "        return 1  # one\n",
+        "    }\n",
+        "    # before tail\n",
+        "    n  # tail comment\n",
+        "}\n",
+        "\n",
+        "fn e() {\n",
+        "    # c in empty\n",
+        "}\n",
+        "\n",
+        "fn main() {\n",
+        "    print(str(f(1)))\n",
+        "}\n",
+    );
+    assert_eq!(formatted, expected);
+    let again = dir.write("prog2.magilingua", &formatted);
+    let output2 = run(&["fmt", again.to_str().unwrap()], dir.path());
+    assert_eq!(formatted, stdout(&output2));
+}
+
+#[test]
 fn records_via_alias_work() {
     let (_dir, output) = run_src(
         "records",

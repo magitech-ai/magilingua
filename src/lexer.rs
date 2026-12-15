@@ -330,10 +330,22 @@ impl<'a> Lexer<'a> {
         // round-trips through the formatter unchanged.
         let raw = &self.src[content_start..self.pos];
         let text = raw.strip_prefix(' ').unwrap_or(raw).to_string();
+        // Line position for the formatter: trailing when code
+        // (anything non-whitespace) precedes the comment on its
+        // line.
+        let line_start = self.src[..start]
+            .rfind('\n')
+            .map(|newline| newline + 1)
+            .unwrap_or(0);
+        let trailing = self.src[line_start..start]
+            .chars()
+            .any(|c| !c.is_whitespace());
         self.comments.push(Comment {
             text,
             doc,
             span: Span::new(start, self.pos),
+            line_start,
+            trailing,
         });
     }
 

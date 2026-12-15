@@ -145,6 +145,15 @@ pub struct Comment {
     pub text: String,
     pub doc: bool,
     pub span: Span,
+    /// Byte offset of the first character of this comment's
+    /// source line. The formatter compares it against construct
+    /// spans to tell trailing comments (code before them on the
+    /// line) from own-line comments without re-reading the source.
+    pub line_start: usize,
+    /// True when non-whitespace code precedes this comment on
+    /// its source line (a trailing comment), false for own-line
+    /// comments. Computed by the lexer, which sees the source.
+    pub trailing: bool,
 }
 
 impl Comment {
