@@ -194,7 +194,12 @@ pub fn load(name: &str, text: &str) -> Loaded {
         items: Vec<ast::Item>,
         comments: Vec<token::Comment>,
         entry_program: Option<ast::Program>,
-        visited: HashSet<PathBuf>,
+        /// Diamond dedupe keys: (canonical path, namespace
+        /// prefix). The same file plain-imported and
+        /// `as`-imported loads as two segments (spliced and
+        /// namespaced copies coexist); same (path, prefix)
+        /// loads once.
+        visited: HashSet<(PathBuf, Option<String>)>,
         failed: bool,
         next_base: usize,
     }
@@ -204,11 +209,12 @@ pub fn load(name: &str, text: &str) -> Loaded {
             &mut self,
             display: &str,
             abs_path: &Path,
-            key: &Path,
+            key: &(PathBuf, Option<String>),
             text: &str,
             ancestors: &mut Vec<PathBuf>,
             is_entry: bool,
         ) {
+            let (canonical_key, prefix) = key;
             let base = self.next_base;
             self.segments.push(Segment {
                 base,
@@ -235,12 +241,32 @@ pub fn load(name: &str, text: &str) -> Loaded {
                     comments: program.comments.clone(),
                 });
             }
+            // Namespace qualification (see `namespace_rewrite`
+            // below): this segment's own declarations take the
+            // `import ... as alias` prefix (if any), and
+            // qualified references through this file's import
+            // aliases resolve to the same dotted names. The
+            // entry-file clone above keeps the original source
+            // for the formatter.
+            {
+                let aliases: std::collections::BTreeSet<String> = program
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ast::Item::Import { alias: Some(a), .. } => Some(a.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if prefix.is_some() || !aliases.is_empty() {
+                    namespace_rewrite(&mut program.items, prefix.as_deref(), &aliases);
+                }
+            }
             ast::shift_program_spans(&mut program, base);
-            ancestors.push(key.to_path_buf());
+            ancestors.push(canonical_key.clone());
             for item in program.items {
                 match item {
-                    ast::Item::Import { path, span } => {
-                        self.import(&path, span, abs_path, ancestors)
+                    ast::Item::Import { path, alias, span } => {
+                        self.import(&path, alias.as_deref(), span, abs_path, ancestors)
                     }
                     other => self.items.push(other),
                 }
@@ -252,6 +278,7 @@ pub fn load(name: &str, text: &str) -> Loaded {
         fn import(
             &mut self,
             raw_path: &str,
+            alias: Option<&str>,
             span: Span,
             importing_file_abs: &Path,
             ancestors: &mut Vec<PathBuf>,
@@ -332,7 +359,8 @@ pub fn load(name: &str, text: &str) -> Loaded {
                 self.failed = true;
                 return;
             }
-            if self.visited.contains(&canonical) {
+            let visited_key = (canonical.clone(), alias.map(str::to_string));
+            if self.visited.contains(&visited_key) {
                 return; // diamond: already included once
             }
             let text = match std::fs::read_to_string(&candidate) {
@@ -347,9 +375,16 @@ pub fn load(name: &str, text: &str) -> Loaded {
                     return;
                 }
             };
-            self.visited.insert(canonical.clone());
+            self.visited.insert(visited_key);
             let display = candidate.display().to_string();
-            self.process(&display, &candidate, &canonical, &text, ancestors, false);
+            self.process(
+                &display,
+                &candidate,
+                &(canonical.clone(), alias.map(str::to_string)),
+                &text,
+                ancestors,
+                false,
+            );
         }
     }
 
@@ -368,12 +403,19 @@ pub fn load(name: &str, text: &str) -> Loaded {
         items: Vec::new(),
         comments: Vec::new(),
         entry_program: None,
-        visited: HashSet::from([entry_key.clone()]),
+        visited: HashSet::from([(entry_key.clone(), None)]),
         failed: false,
         next_base: 0,
     };
     let mut ancestors = Vec::new();
-    loader.process(name, &entry_abs, &entry_key, text, &mut ancestors, true);
+    loader.process(
+        name,
+        &entry_abs,
+        &(entry_key.clone(), None),
+        text,
+        &mut ancestors,
+        true,
+    );
     let Loader {
         segments,
         entry_program,
@@ -405,6 +447,324 @@ pub fn load(name: &str, text: &str) -> Loaded {
         segments,
         entry_program,
         diagnostics: all_diagnostics,
+    }
+}
+
+/// Namespace qualification for one loaded file segment.
+///
+/// When the file was imported `as <prefix>`, its top-level
+/// declarations are renamed `<prefix>.<name>` (dotted names
+/// cannot collide with source identifiers, which contain no
+/// dots, and every downstream map — checker, VM, describe —
+/// keys on the same strings). References through this file's
+/// own import aliases (`lib.helper()`, `lib.Enum.Variant`,
+/// `lib.Point` in type position) resolve to the same dotted
+/// names. Unqualified references to the segment's own
+/// declarations are qualified when a prefix applies. The
+/// rewrite is scope-aware: a local binding (parameter, `let`,
+/// `for` variable, match binder) shadows declaration and
+/// alias heads alike. Spans are untouched (names only), so
+/// file-attributed diagnostics still resolve through the
+/// segment map. Test declaration *names* (string literals,
+/// not identifiers) are not renamed.
+fn namespace_rewrite(
+    items: &mut [ast::Item],
+    prefix: Option<&str>,
+    aliases: &std::collections::BTreeSet<String>,
+) {
+    use std::collections::BTreeSet;
+
+    let own: BTreeSet<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Fn(decl) => Some(decl.name.clone()),
+            ast::Item::Enum(decl) => Some(decl.name.clone()),
+            ast::Item::Alias(decl) => Some(decl.name.clone()),
+            ast::Item::Global(decl) => Some(decl.name.clone()),
+            _ => None,
+        })
+        .collect();
+
+    fn qualify(prefix: Option<&str>, name: &str) -> String {
+        match prefix {
+            Some(p) => format!("{p}.{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    fn shadowed(scopes: &[BTreeSet<String>], name: &str) -> bool {
+        scopes.iter().any(|frame| frame.contains(name))
+    }
+
+    fn rewrite_path(
+        path: &mut Vec<String>,
+        prefix: Option<&str>,
+        aliases: &BTreeSet<String>,
+        own: &BTreeSet<String>,
+        scopes: &[BTreeSet<String>],
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        let head = path[0].clone();
+        if shadowed(scopes, &head) {
+            return;
+        }
+        if path.len() >= 2 && aliases.contains(&head) {
+            path[0] = format!("{head}.{}", path[1]);
+            path.remove(1);
+            return;
+        }
+        if prefix.is_some() && own.contains(&head) {
+            path[0] = qualify(prefix, &head);
+        }
+    }
+
+    fn rewrite_type(ty: &mut ast::TypeExpr, prefix: Option<&str>, own: &BTreeSet<String>) {
+        match ty {
+            ast::TypeExpr::Named { name, args, .. } => {
+                // `alias.Type` is already the qualified
+                // internal name; leave dotted names alone.
+                if !name.contains('.') && own.contains(name.as_str()) {
+                    *name = qualify(prefix, name);
+                }
+                for arg in args {
+                    rewrite_type(arg, prefix, own);
+                }
+            }
+            ast::TypeExpr::Record { fields, .. } => {
+                for field in fields {
+                    rewrite_type(&mut field.ty, prefix, own);
+                }
+            }
+        }
+    }
+
+    fn rewrite_pattern(
+        pattern: &mut ast::Pattern,
+        prefix: Option<&str>,
+        aliases: &BTreeSet<String>,
+        own: &BTreeSet<String>,
+        binders: &mut BTreeSet<String>,
+    ) {
+        match pattern {
+            ast::Pattern::Variant { path, args, .. } => {
+                if path.len() >= 2 && aliases.contains(&path[0]) {
+                    path[0] = format!("{}.{}", path[0], path[1]);
+                    path.remove(1);
+                } else if prefix.is_some() && own.contains(&path[0]) {
+                    path[0] = qualify(prefix, &path[0].clone());
+                }
+                for arg in args {
+                    rewrite_pattern(arg, prefix, aliases, own, binders);
+                }
+            }
+            ast::Pattern::Bind(name, _) => {
+                binders.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_block(
+        block: &mut ast::Block,
+        prefix: Option<&str>,
+        aliases: &BTreeSet<String>,
+        own: &BTreeSet<String>,
+        scopes: &mut Vec<BTreeSet<String>>,
+        preseed: &[String],
+    ) {
+        scopes.push(preseed.iter().cloned().collect());
+        for stmt in &mut block.stmts {
+            rewrite_stmt(stmt, prefix, aliases, own, scopes);
+        }
+        if let Some(tail) = &mut block.tail {
+            rewrite_expr(tail, prefix, aliases, own, scopes);
+        }
+        scopes.pop();
+    }
+
+    fn rewrite_stmt(
+        stmt: &mut ast::Stmt,
+        prefix: Option<&str>,
+        aliases: &BTreeSet<String>,
+        own: &BTreeSet<String>,
+        scopes: &mut Vec<BTreeSet<String>>,
+    ) {
+        match stmt {
+            ast::Stmt::Let {
+                name, ty, value, ..
+            } => {
+                if let Some(ty) = ty {
+                    rewrite_type(ty, prefix, own);
+                }
+                rewrite_expr(value, prefix, aliases, own, scopes);
+                scopes.last_mut().expect("block frame").insert(name.clone());
+            }
+            ast::Stmt::Assign { target, value, .. } => {
+                rewrite_expr(target, prefix, aliases, own, scopes);
+                rewrite_expr(value, prefix, aliases, own, scopes);
+            }
+            ast::Stmt::Expr(expr) => rewrite_expr(expr, prefix, aliases, own, scopes),
+            ast::Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    rewrite_expr(value, prefix, aliases, own, scopes);
+                }
+            }
+            ast::Stmt::While { cond, body, .. } => {
+                rewrite_expr(cond, prefix, aliases, own, scopes);
+                rewrite_block(body, prefix, aliases, own, scopes, &[]);
+            }
+            ast::Stmt::For {
+                name, iter, body, ..
+            } => {
+                rewrite_expr(iter, prefix, aliases, own, scopes);
+                rewrite_block(
+                    body,
+                    prefix,
+                    aliases,
+                    own,
+                    scopes,
+                    std::slice::from_ref(name),
+                );
+            }
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) => {}
+        }
+    }
+
+    fn rewrite_expr(
+        expr: &mut ast::Expr,
+        prefix: Option<&str>,
+        aliases: &BTreeSet<String>,
+        own: &BTreeSet<String>,
+        scopes: &mut Vec<BTreeSet<String>>,
+    ) {
+        match &mut expr.kind {
+            ast::ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let ast::StrPart::Expr(inner) = part {
+                        rewrite_expr(inner, prefix, aliases, own, scopes);
+                    }
+                }
+            }
+            ast::ExprKind::Path(path) => {
+                rewrite_path(path, prefix, aliases, own, scopes);
+            }
+            ast::ExprKind::List(items) => {
+                for item in items {
+                    rewrite_expr(item, prefix, aliases, own, scopes);
+                }
+            }
+            ast::ExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    rewrite_expr(key, prefix, aliases, own, scopes);
+                    rewrite_expr(value, prefix, aliases, own, scopes);
+                }
+            }
+            ast::ExprKind::Field(base, ..) => {
+                rewrite_expr(base, prefix, aliases, own, scopes);
+            }
+            ast::ExprKind::Index(base, index) => {
+                rewrite_expr(base, prefix, aliases, own, scopes);
+                rewrite_expr(index, prefix, aliases, own, scopes);
+            }
+            ast::ExprKind::Call(callee, args) => {
+                rewrite_expr(callee, prefix, aliases, own, scopes);
+                for arg in args {
+                    rewrite_expr(&mut arg.value, prefix, aliases, own, scopes);
+                }
+            }
+            ast::ExprKind::Unary(_, operand) => {
+                rewrite_expr(operand, prefix, aliases, own, scopes);
+            }
+            ast::ExprKind::Binary(_, lhs, rhs) => {
+                rewrite_expr(lhs, prefix, aliases, own, scopes);
+                rewrite_expr(rhs, prefix, aliases, own, scopes);
+            }
+            ast::ExprKind::If(cond, then_block, else_block) => {
+                rewrite_expr(cond, prefix, aliases, own, scopes);
+                rewrite_block(then_block, prefix, aliases, own, scopes, &[]);
+                if let Some(block) = else_block {
+                    rewrite_block(block, prefix, aliases, own, scopes, &[]);
+                }
+            }
+            ast::ExprKind::Match(scrutinee, arms) => {
+                rewrite_expr(scrutinee, prefix, aliases, own, scopes);
+                for arm in arms {
+                    let mut binders = BTreeSet::new();
+                    rewrite_pattern(&mut arm.pattern, prefix, aliases, own, &mut binders);
+                    scopes.push(binders);
+                    if let Some(guard) = &mut arm.guard {
+                        rewrite_expr(guard, prefix, aliases, own, scopes);
+                    }
+                    rewrite_expr(&mut arm.body, prefix, aliases, own, scopes);
+                    scopes.pop();
+                }
+            }
+            ast::ExprKind::Block(block) => {
+                rewrite_block(block, prefix, aliases, own, scopes, &[]);
+            }
+            ast::ExprKind::Try(inner) => {
+                rewrite_expr(inner, prefix, aliases, own, scopes);
+            }
+            _ => {}
+        }
+    }
+
+    for item in items.iter_mut() {
+        match item {
+            ast::Item::Fn(decl) => {
+                if prefix.is_some() {
+                    decl.name = qualify(prefix, &decl.name.clone());
+                }
+                for param in &mut decl.params {
+                    rewrite_type(&mut param.ty, prefix, &own);
+                }
+                if let Some(ret) = &mut decl.ret {
+                    rewrite_type(ret, prefix, &own);
+                }
+                let mut scopes: Vec<BTreeSet<String>> =
+                    vec![decl.params.iter().map(|p| p.name.clone()).collect()];
+                for condition in &mut decl.requires {
+                    rewrite_expr(condition, prefix, aliases, &own, &mut scopes);
+                }
+                for condition in &mut decl.ensures {
+                    rewrite_expr(condition, prefix, aliases, &own, &mut scopes);
+                }
+                rewrite_block(&mut decl.body, prefix, aliases, &own, &mut scopes, &[]);
+            }
+            ast::Item::Test(decl) => {
+                let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+                rewrite_block(&mut decl.body, prefix, aliases, &own, &mut scopes, &[]);
+            }
+            ast::Item::Enum(decl) => {
+                if prefix.is_some() {
+                    decl.name = qualify(prefix, &decl.name.clone());
+                }
+                for variant in &mut decl.variants {
+                    for payload in &mut variant.payload {
+                        rewrite_type(payload, prefix, &own);
+                    }
+                }
+            }
+            ast::Item::Alias(decl) => {
+                if prefix.is_some() {
+                    decl.name = qualify(prefix, &decl.name.clone());
+                }
+                rewrite_type(&mut decl.ty, prefix, &own);
+            }
+            ast::Item::Global(decl) => {
+                if prefix.is_some() {
+                    decl.name = qualify(prefix, &decl.name.clone());
+                }
+                if let Some(ty) = &mut decl.ty {
+                    rewrite_type(ty, prefix, &own);
+                }
+                let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+                rewrite_expr(&mut decl.value, prefix, aliases, &own, &mut scopes);
+            }
+            ast::Item::Import { .. } => {}
+        }
     }
 }
 

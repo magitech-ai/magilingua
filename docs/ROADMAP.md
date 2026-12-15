@@ -127,8 +127,32 @@ ease. Nothing here is implied to exist today.
       `file` field in JSON) via a segment map over the virtual
       concatenated layout; spans in the merged program are
       virtual offsets (`Loaded::locate` resolves them). The
-      formatter formats the entry file only. Namespaces/
-      qualification remain future work with a named consumer.
+      formatter formats the entry file only.
+      Namespace slice (2026-12-15): `import "path" as alias`
+      loads the file under a namespace instead of splicing:
+      its declarations become `alias.Name` (dotted names
+      cannot collide with source identifiers), qualified
+      references (`alias.fn()`, `alias.Enum.Variant`,
+      `alias.Type` in type position — dotted type names now
+      parse) resolve to them, and two files may declare
+      same-named helpers. Implementation is a scope-aware
+      loader rewrite (locals/params/binders shadow alias and
+      declaration heads; spans untouched so diagnostics stay
+      file-attributed); the checker/VM need no changes
+      (dotted names are opaque keys), the native backend
+      encodes them injectively at Rust identifier emission
+      (`rust_ident`), and describe shows qualified names.
+      Segment identity is (canonical path, alias): same-file
+      dual aliases and plain+namespaced copies coexist as
+      separate segments. Consumer: multi-file programs whose
+      modules reuse common helper names (previously a
+      duplicate-declaration error, E0204). Probes: colliding
+      names + qualified enum/type/global/record across all
+      engines, nested and diamond `as` imports, dual-alias
+      and plain+namespaced coexistence, alias/parameter
+      shadowing, unqualified-reference rejection (E0301),
+      describe + formatter round-trip; counterfactuals
+      (rewrite disabled, scope-blind rewrite) fail them.
 - [x] Closures *or* documented rejection — decided 2026-12-14:
       documented rejection. Measured current behavior first:
       named-fn-as-value already rejected cleanly (E0304), but

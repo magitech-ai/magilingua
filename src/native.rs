@@ -119,7 +119,7 @@ impl STy {
                 v.rust()
             ),
             STy::Record(fields) => format!("std::rc::Rc<{}>", record_name(fields)),
-            STy::Enum(name) => format!("std::rc::Rc<MgEnum_{name}>"),
+            STy::Enum(name) => format!("std::rc::Rc<MgEnum_{}>", rust_ident(name)),
             STy::Result(ok, err) => format!("Result<{}, {}>", ok.rust(), err.rust()),
         }
     }
@@ -225,7 +225,8 @@ impl STy {
                     Some((variant, payload)) => {
                         if payload.is_empty() {
                             format!(
-                                "std::rc::Rc::new(MgEnum_{name}::{})",
+                                "std::rc::Rc::new(MgEnum_{}::{})",
+                                rust_ident(name),
                                 enum_variant_rust(&variant)
                             )
                         } else {
@@ -234,7 +235,8 @@ impl STy {
                                 .map(|t| t.default_expr_inner(enums, visiting))
                                 .collect();
                             format!(
-                                "std::rc::Rc::new(MgEnum_{name}::{}({}))",
+                                "std::rc::Rc::new(MgEnum_{}::{}({}))",
+                                rust_ident(name),
                                 enum_variant_rust(&variant),
                                 defs.join(", ")
                             )
@@ -300,6 +302,23 @@ fn needs_clone_read(ty: &STy) -> bool {
 /// subset type (`list_list_int`, `option_rec<hash>`, …).
 /// Injective by construction: each container constructor
 /// prefixes its components' tags.
+/// Encode a Magilingua declaration name as a Rust identifier
+/// fragment. Source identifiers contain no dots; namespace
+/// qualification introduces them (`lib.helper`), and `_`
+/// doubles so the encoding stays injective (`_d` arises only
+/// from `.`, never from a literal `_d`, which encodes `__d`).
+fn rust_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '_' => out.push_str("__"),
+            '.' => out.push_str("_d"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn helper_tag(ty: &STy) -> String {
     match ty {
         STy::Int => "int".to_string(),
@@ -312,7 +331,7 @@ fn helper_tag(ty: &STy) -> String {
         STy::Option(i) => format!("option_{}", helper_tag(i)),
         STy::Map(k, v) => format!("map_{}{}", helper_tag(k), helper_tag(v)),
         STy::Record(f) => format!("rec_{}", record_name(f)),
-        STy::Enum(n) => format!("enum_{n}"),
+        STy::Enum(n) => format!("enum_{}", rust_ident(n)),
         STy::Result(o, e) => format!("result_{}{}", helper_tag(o), helper_tag(e)),
     }
 }
@@ -1644,7 +1663,7 @@ impl<'a> Gen<'a> {
                 None => Some(self.need_display_helper(ty)),
             },
             STy::Record(fields) => Some(format!("mgh_str_record_{}", record_name(fields))),
-            STy::Enum(name) => Some(format!("mgh_str_enum_{name}")),
+            STy::Enum(name) => Some(format!("mgh_str_enum_{}", rust_ident(name))),
             STy::Result(ok, err) => {
                 let rtag = |t: &STy| match t {
                     STy::Int => Some("int"),
@@ -2144,6 +2163,7 @@ impl<'a> Gen<'a> {
                     out.push_str(&body);
                 }
                 STy::Enum(ename) => {
+                    let er = rust_ident(ename);
                     let variants = self.enums.get(ename).cloned().unwrap_or_default();
                     out.push_str(&format!(
                         "            MgNode::{name}(mg_r) => {{ let mg_first = mg_seen.insert(std::rc::Rc::as_ptr(&mg_r) as usize); match &*mg_r {{\n"
@@ -2153,13 +2173,13 @@ impl<'a> Gen<'a> {
                         let head = format!("16 + {} + {}", ename.len(), vname.len());
                         if payload.is_empty() {
                             out.push_str(&format!(
-                                "                MgEnum_{ename}::{rv} => {{ mg_total += {head}; }}\n"
+                                "                MgEnum_{er}::{rv} => {{ mg_total += {head}; }}\n"
                             ));
                         } else {
                             let binds: Vec<String> =
                                 (0..payload.len()).map(|i| format!("p{i}")).collect();
                             let mut arm = format!(
-                                "                MgEnum_{ename}::{rv}({}) => {{ mg_total += {head}; if mg_first {{",
+                                "                MgEnum_{er}::{rv}({}) => {{ mg_total += {head}; if mg_first {{",
                                 binds.join(", ")
                             );
                             for (i, pty) in payload.iter().enumerate() {
@@ -2247,6 +2267,7 @@ impl<'a> Gen<'a> {
                     ));
                 }
                 STy::Enum(ename) => {
+                    let er = rust_ident(ename);
                     let variants = self.enums.get(ename).cloned().unwrap_or_default();
                     out.push_str(&format!(
                         "                    MgNode::{name}(mg_r) => {{ match &*mg_r {{\n"
@@ -2255,7 +2276,7 @@ impl<'a> Gen<'a> {
                         let rv = enum_variant_rust(vname);
                         if payload.is_empty() {
                             out.push_str(&format!(
-                                "                        MgEnum_{ename}::{rv} => {{ mg_out.push_str(\"{ename}.{vname}\"); }}\n"
+                                "                        MgEnum_{er}::{rv} => {{ mg_out.push_str(\"{ename}.{vname}\"); }}\n"
                             ));
                         } else {
                             let binds: Vec<String> =
@@ -2266,7 +2287,7 @@ impl<'a> Gen<'a> {
                                 .map(|(i, pty)| self.node_expr(pty, &format!("p{i}")))
                                 .collect();
                             out.push_str(&format!(
-                                "                        MgEnum_{ename}::{rv}({}) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_elems: Vec<MgNode> = vec![{}]; let mg_len = mg_elems.len(); mg_out.push_str(\"{ename}.{vname}(\"); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\")\".to_string())); for (mg_i, mg_el) in mg_elems.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); }} }} }}\n",
+                                "                        MgEnum_{er}::{rv}({}) => {{ let mg_ptr = std::rc::Rc::as_ptr(&mg_r) as usize; if mg_anc.contains(&mg_ptr) {{ mg_out.push_str(\"\\u{{2026}}\"); }} else {{ mg_anc.push(mg_ptr); let mg_elems: Vec<MgNode> = vec![{}]; let mg_len = mg_elems.len(); mg_out.push_str(\"{ename}.{vname}(\"); mg_stack.push(MgDispFrame::Pop(mg_ptr)); mg_stack.push(MgDispFrame::Text(\")\".to_string())); for (mg_i, mg_el) in mg_elems.into_iter().enumerate().rev() {{ if mg_i + 1 < mg_len {{ mg_stack.push(MgDispFrame::Text(\", \".to_string())); }} mg_stack.push(MgDispFrame::Node(mg_el, mg_depth + 1)); }} }} }}\n",
                                 binds.join(", "),
                                 elems.join(", ")
                             ));
@@ -2357,6 +2378,7 @@ impl<'a> Gen<'a> {
                     ));
                 }
                 STy::Enum(ename) => {
+                    let er = rust_ident(ename);
                     let variants = self.enums.get(ename).cloned().unwrap_or_default();
                     out.push_str(&format!(
                         "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ match (&*mg_x, &*mg_y) {{\n"
@@ -2365,7 +2387,7 @@ impl<'a> Gen<'a> {
                         let rv = enum_variant_rust(vname);
                         if payload.is_empty() {
                             out.push_str(&format!(
-                                "                    (MgEnum_{ename}::{rv}, MgEnum_{ename}::{rv}) => {{}}\n"
+                                "                    (MgEnum_{er}::{rv}, MgEnum_{er}::{rv}) => {{}}\n"
                             ));
                         } else {
                             let pbinds: Vec<String> =
@@ -2384,7 +2406,7 @@ impl<'a> Gen<'a> {
                                 })
                                 .collect();
                             out.push_str(&format!(
-                                "                    (MgEnum_{ename}::{rv}({}), MgEnum_{ename}::{rv}({})) => {{ let mg_pairs: Vec<(MgNode, MgNode)> = vec![{}]; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }}\n",
+                                "                    (MgEnum_{er}::{rv}({}), MgEnum_{er}::{rv}({})) => {{ let mg_pairs: Vec<(MgNode, MgNode)> = vec![{}]; for (mg_p, mg_q) in mg_pairs.into_iter().rev() {{ mg_stack.push(MgEqFrame::Pair(mg_p, mg_q, mg_depth + 1)); }} }}\n",
                                 pbinds.join(", "),
                                 qbinds.join(", "),
                                 pairs.join(", ")
@@ -2531,6 +2553,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 STy::Enum(ename) => {
+                    let er = rust_ident(ename);
                     let variants = self.enums.get(ename).cloned().unwrap_or_default();
                     // Tree parity: the enum header counts per
                     // occurrence, but payload children dedup by
@@ -2555,12 +2578,12 @@ impl<'a> Gen<'a> {
                             ));
                         }
                         if payload.is_empty() {
-                            out.push_str(&format!("        MgEnum_{ename}::{rv} => {expr},\n"));
+                            out.push_str(&format!("        MgEnum_{er}::{rv} => {expr},\n"));
                         } else {
                             let binds: Vec<String> =
                                 (0..payload.len()).map(|i| format!("p{i}")).collect();
                             out.push_str(&format!(
-                                "        MgEnum_{ename}::{rv}({}) => {expr},\n",
+                                "        MgEnum_{er}::{rv}({}) => {expr},\n",
                                 binds.join(", ")
                             ));
                         }
@@ -2737,12 +2760,16 @@ impl<'a> Gen<'a> {
                         .collect();
                     if binds.is_empty() {
                         out.push_str(&format!(
-                            "MgEnum_{name}::{rv} => std::rc::Rc::new(MgEnum_{name}::{rv}), "
+                            "MgEnum_{}::{rv} => std::rc::Rc::new(MgEnum_{}::{rv}), ",
+                            rust_ident(name),
+                            rust_ident(name)
                         ));
                     } else {
                         out.push_str(&format!(
-                            "MgEnum_{name}::{rv}({}) => std::rc::Rc::new(MgEnum_{name}::{rv}({})), ",
+                            "MgEnum_{}::{rv}({}) => std::rc::Rc::new(MgEnum_{}::{rv}({})), ",
+                            rust_ident(name),
                             binds.join(", "),
+                            rust_ident(name),
                             convs.join(", ")
                         ));
                     }
@@ -2887,6 +2914,7 @@ impl<'a> Gen<'a> {
         let adaptors = self.walker_adaptors();
         let mut out = String::new();
         for (ename, variants) in &self.enums {
+            let er = rust_ident(ename);
             let vdecls: Vec<String> = variants
                 .iter()
                 .map(|(vname, payload)| {
@@ -2900,11 +2928,11 @@ impl<'a> Gen<'a> {
                 })
                 .collect();
             out.push_str(&format!(
-                "#[derive(Clone, PartialEq)]\nenum MgEnum_{ename} {{ {} }}\n",
+                "#[derive(Clone, PartialEq)]\nenum MgEnum_{er} {{ {} }}\n",
                 vdecls.join(", ")
             ));
             out.push_str(&format!(
-                "fn mgh_str_enum_{ename}(v: &std::rc::Rc<MgEnum_{ename}>) -> String {{\n"
+                "fn mgh_str_enum_{er}(v: &std::rc::Rc<MgEnum_{er}>) -> String {{\n"
             ));
             if adaptors.contains(&STy::Enum(ename.clone())) {
                 out.push_str(&format!(
@@ -2918,7 +2946,7 @@ impl<'a> Gen<'a> {
                 let rv = enum_variant_rust(vname);
                 if payload.is_empty() {
                     out.push_str(&format!(
-                        "        MgEnum_{ename}::{rv} => \"{ename}.{vname}\".to_string(),\n"
+                        "        MgEnum_{er}::{rv} => \"{ename}.{vname}\".to_string(),\n"
                     ));
                 } else {
                     let binds: Vec<String> = (0..payload.len()).map(|i| format!("p{i}")).collect();
@@ -2929,7 +2957,7 @@ impl<'a> Gen<'a> {
                         .collect();
                     let ph: Vec<String> = payload.iter().map(|_| "{}".to_string()).collect();
                     out.push_str(&format!(
-                        "        MgEnum_{ename}::{rv}({}) => format!(\"{ename}.{vname}({})\", {}),\n",
+                        "        MgEnum_{er}::{rv}({}) => format!(\"{ename}.{vname}({})\", {}),\n",
                         binds.join(", "),
                         ph.join(", "),
                         renders.join(", ")
@@ -3220,7 +3248,7 @@ impl<'a> Gen<'a> {
         out.push_str(PRELUDE_HEAD);
         for name in &self.globals_order {
             let ty = self.globals_ty[name].clone();
-            out.push_str(&format!("    g_{name}: {},\n", ty.rust()));
+            out.push_str(&format!("    g_{}: {},\n", rust_ident(name), ty.rust()));
         }
         let prelude_tail = PRELUDE_TAIL
             .replace("__MG_E0701__", &format!("\"{E0701}\""))
@@ -3298,7 +3326,11 @@ impl<'a> Gen<'a> {
                         },
                     )?;
                     fg.expect = None;
-                    out.push_str(&format!("    st.g_{} = {};\n", decl.name, expr));
+                    out.push_str(&format!(
+                        "    st.g_{} = {};\n",
+                        rust_ident(&decl.name),
+                        expr
+                    ));
                 }
             }
         }
@@ -3401,7 +3433,8 @@ impl<'a> Gen<'a> {
         for name in &self.globals_order {
             let ty = self.globals_ty[name].clone();
             out.push_str(&format!(
-                "        g_{name}: {},\n",
+                "        g_{}: {},\n",
+                rust_ident(name),
                 ty.default_expr(&self.enums)
             ));
         }
@@ -3492,7 +3525,7 @@ impl<'a> Gen<'a> {
         }
         let mut out = format!(
             "fn mgf_{}( {} ) -> R<{}> {{\n",
-            decl.name,
+            rust_ident(&decl.name),
             params,
             ret.rust()
         );
@@ -3890,7 +3923,7 @@ impl<'a> FnGen<'a> {
                     if ty != *gty && ty != STy::Never {
                         return Err(self.unsupported("assignment of a mismatched type", *span));
                     }
-                    format!("st.g_{name}")
+                    format!("st.g_{}", rust_ident(name))
                 } else {
                     return Err(self.unsupported("assignment to an unknown name", target.span));
                 };
@@ -4533,7 +4566,8 @@ impl<'a> FnGen<'a> {
                     return match payload {
                         Some(p) if p.is_empty() => Ok((
                             format!(
-                                "std::rc::Rc::new(MgEnum_{ns}::{})",
+                                "std::rc::Rc::new(MgEnum_{}::{})",
+                                rust_ident(&ns),
                                 enum_variant_rust(&member)
                             ),
                             STy::Enum(ns),
@@ -4552,7 +4586,7 @@ impl<'a> FnGen<'a> {
                     let (root_place, root_ty) = if let Some(ty) = self.lookup(root) {
                         (format!("v_{root}"), ty)
                     } else if let Some(ty) = self.g.globals_ty.get(root) {
-                        (format!("st.g_{root}"), ty.clone())
+                        (format!("st.g_{}", rust_ident(root)), ty.clone())
                     } else {
                         return Err(self.unsupported("dotted paths", expr.span));
                     };
@@ -4600,9 +4634,9 @@ impl<'a> FnGen<'a> {
                     Ok((place, ty))
                 } else if let Some(ty) = self.g.globals_ty.get(name) {
                     let place = if needs_clone_read(ty) {
-                        format!("st.g_{name}.clone()")
+                        format!("st.g_{}.clone()", rust_ident(name))
                     } else {
-                        format!("st.g_{name}")
+                        format!("st.g_{}", rust_ident(name))
                     };
                     Ok((place, ty.clone()))
                 } else if name == "None" {
@@ -5276,7 +5310,8 @@ impl<'a> FnGen<'a> {
         }
         out.push_str(&format!("mgh_enter(st, {s}, {e})?; "));
         out.push_str(&format!(
-            "let mg_r{n} = mgf_{name}(st{}); st.depth -= 1; mg_r{n}? }}",
+            "let mg_r{n} = mgf_{}(st{}); st.depth -= 1; mg_r{n}? }}",
+            rust_ident(name),
             if temps.is_empty() {
                 String::new()
             } else {
@@ -5415,10 +5450,11 @@ impl<'a> FnGen<'a> {
         let (s, e) = (span.start, span.end);
         let charge = 16 + ns.len() as u64 + variant.len() as u64 + 8 * args.len() as u64;
         let ctor = if temps.is_empty() {
-            format!("MgEnum_{ns}::{}", enum_variant_rust(variant))
+            format!("MgEnum_{}::{}", rust_ident(ns), enum_variant_rust(variant))
         } else {
             format!(
-                "MgEnum_{ns}::{}({})",
+                "MgEnum_{}::{}({})",
+                rust_ident(ns),
                 enum_variant_rust(variant),
                 temps.join(", ")
             )
@@ -6419,7 +6455,7 @@ impl<'a> FnGen<'a> {
             _ => (se, sty),
         };
         let scrut_decl_ty = match &sty {
-            STy::Enum(name) => format!("MgEnum_{name}"),
+            STy::Enum(name) => format!("MgEnum_{}", rust_ident(name)),
             other => other.rust(),
         };
         // Evidence pre-pass (codegen only): types of
@@ -6650,10 +6686,15 @@ impl<'a> FnGen<'a> {
                                 subs.push(self.gen_pattern(sub, pty.clone())?);
                             }
                             if subs.is_empty() {
-                                return Ok(format!("MgEnum_{name}::{}", enum_variant_rust(last)));
+                                return Ok(format!(
+                                    "MgEnum_{}::{}",
+                                    rust_ident(name),
+                                    enum_variant_rust(last)
+                                ));
                             }
                             return Ok(format!(
-                                "MgEnum_{name}::{}({})",
+                                "MgEnum_{}::{}({})",
+                                rust_ident(name),
                                 enum_variant_rust(last),
                                 subs.join(", ")
                             ));
@@ -6752,11 +6793,12 @@ impl<'a> Gen<'a> {
                             (0..payload.len()).map(|i| format!("p{i}")).collect();
                         let qbinds: Vec<String> =
                             (0..payload.len()).map(|i| format!("q{i}")).collect();
+                        let er = rust_ident(name);
                         let pat = |binds: &[String]| {
                             if binds.is_empty() {
-                                format!("MgEnum_{name}::{rv}")
+                                format!("MgEnum_{er}::{rv}")
                             } else {
-                                format!("MgEnum_{name}::{rv}({})", binds.join(", "))
+                                format!("MgEnum_{er}::{rv}({})", binds.join(", "))
                             }
                         };
                         let conj: Vec<String> = payload
