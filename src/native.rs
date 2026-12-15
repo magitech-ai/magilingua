@@ -127,13 +127,50 @@ impl STy {
         self.default_expr_inner(enums, &mut BTreeSet::new())
     }
 
+    /// Whether `default_expr` can produce a finite value for
+    /// this type without a cycle placeholder. Containers
+    /// default empty/`None` without touching element types;
+    /// an enum needs one variant whose payloads all have
+    /// defaults off the current descent path (`visiting`).
+    /// Globals without one are rejected E0705 before
+    /// emission: the generated `State` literal evaluates
+    /// every global's default at startup, so a placeholder
+    /// there would panic before the real initializer runs.
+    fn has_default(
+        &self,
+        enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
+        visiting: &mut BTreeSet<String>,
+    ) -> bool {
+        match self {
+            STy::Int | STy::Float | STy::Bool | STy::Nil | STy::Never | STy::Str => true,
+            STy::List(_) | STy::Option(_) | STy::Map(_, _) => true,
+            STy::Record(fields) => fields.iter().all(|(_, t)| t.has_default(enums, visiting)),
+            STy::Result(ok, err) => {
+                (**ok != STy::Never && ok.has_default(enums, visiting))
+                    || (**err != STy::Never && err.has_default(enums, visiting))
+            }
+            STy::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let found = enums.get(name).is_some_and(|variants| {
+                    variants
+                        .iter()
+                        .any(|(_, payload)| payload.iter().all(|t| t.has_default(enums, visiting)))
+                });
+                visiting.remove(name);
+                found
+            }
+        }
+    }
+
     /// `visiting` holds enum names on the current default
     /// descent path: re-entering one (a recursive enum) yields
     /// `unreachable!()` instead of recursing forever when
-    /// generating host code. Defaults only need to typecheck
-    /// (globals are overwritten before user code runs), and
-    /// the placeholder sits inside a payload that real
-    /// initializers replace wholesale.
+    /// generating host code. Variant choice prefers a
+    /// terminating base case (see `has_default`), so the
+    /// placeholder only remains as a typecheck-only fallback
+    /// on paths emission rejects for globals.
     fn default_expr_inner(
         &self,
         enums: &BTreeMap<String, Vec<(String, Vec<STy>)>>,
@@ -168,19 +205,28 @@ impl STy {
                 )
             }
             // Globals are overwritten by their initializers in
-            // `mg_program` before any user code runs; these
-            // defaults only need to typecheck (Rust evaluates
-            // the State literal). First variant / Ok side.
+            // `mg_program`, but Rust evaluates the State
+            // literal (with these defaults) first — so the
+            // chosen variant must terminate: first variant
+            // with all-terminating payload defaults (base
+            // case), else the first variant as a typecheck
+            // fallback (emission rejects such globals E0705).
             STy::Enum(name) => {
                 if !visiting.insert(name.clone()) {
                     return "unreachable!()".to_string();
                 }
-                let rendered = match enums.get(name).and_then(|vs| vs.first()) {
+                let variants = enums.get(name).cloned().unwrap_or_default();
+                let chosen = variants
+                    .iter()
+                    .find(|(_, payload)| payload.iter().all(|t| t.has_default(enums, visiting)))
+                    .or_else(|| variants.first())
+                    .map(|(v, p)| (v.clone(), p.clone()));
+                let rendered = match chosen {
                     Some((variant, payload)) => {
                         if payload.is_empty() {
                             format!(
                                 "std::rc::Rc::new(MgEnum_{name}::{})",
-                                enum_variant_rust(variant)
+                                enum_variant_rust(&variant)
                             )
                         } else {
                             let defs: Vec<String> = payload
@@ -189,7 +235,7 @@ impl STy {
                                 .collect();
                             format!(
                                 "std::rc::Rc::new(MgEnum_{name}::{}({}))",
-                                enum_variant_rust(variant),
+                                enum_variant_rust(&variant),
                                 defs.join(", ")
                             )
                         }
@@ -200,7 +246,11 @@ impl STy {
                 rendered
             }
             STy::Result(ok, err) => {
-                if **ok != STy::Never {
+                if **ok != STy::Never && ok.has_default(enums, visiting) {
+                    format!("Ok({})", ok.default_expr_inner(enums, visiting))
+                } else if **err != STy::Never && err.has_default(enums, visiting) {
+                    format!("Err({})", err.default_expr_inner(enums, visiting))
+                } else if **ok != STy::Never {
                     format!("Ok({})", ok.default_expr_inner(enums, visiting))
                 } else if **err != STy::Never {
                     format!("Err({})", err.default_expr_inner(enums, visiting))
@@ -961,6 +1011,26 @@ fn compile_to_rust(
     // tree walker's bounded traversals; all other codegen
     // recursion over payload *types* is guarded by visited sets
     // (`need_size`, `need_widening`, `default_expr`).
+    // Globals are constructed in the generated State literal
+    // before initializers run: a type with no finite default
+    // (every variant payload transitively requires the type,
+    // with no empty-container/None escape) cannot be
+    // defaulted — fail closed cleanly here instead of
+    // panicking at binary startup.
+    for item in &program.items {
+        if let Item::Global(decl) = item {
+            let ty = &globals_ty[&decl.name];
+            if !ty.has_default(&enums, &mut BTreeSet::new()) {
+                return Err(e0705(
+                    format!(
+                        "native backend: global `{}` has a recursive type with no finite default value",
+                        decl.name
+                    ),
+                    decl.span,
+                ));
+            }
+        }
+    }
     let codegen = Gen {
         checked,
         globals_ty,

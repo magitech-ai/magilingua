@@ -4893,6 +4893,66 @@ fn native_engine_recursive_enums() {
 }
 
 #[test]
+fn native_engine_recursive_enum_globals() {
+    // Globals of recursive type: the generated State literal
+    // evaluates a finite default (base-case variant search)
+    // before initializers overwrite it — a placeholder
+    // default would panic at startup. All engines agree.
+    let dir = TempDir::new("native-recursive-enum-globals");
+    for (tag, src, expected) in [
+        (
+            "base-case-second-variant",
+            "enum E { V(E), N }\nlet g = E.N\nfn main() { print(str(g)) }\n",
+            "E.N\n",
+        ),
+        (
+            "annotated-nested",
+            "enum E { V(E), N }\nlet g: E = E.V(E.N)\nfn main() { print(str(g)) }\n",
+            "E.V(E.N)\n",
+        ),
+        (
+            "container-escape",
+            "enum E { V(List<E>) }\nlet g = E.V([])\nfn main() { print(str(g)) }\n",
+            "E.V([])\n",
+        ),
+        (
+            "mutual-base-case",
+            concat!(
+                "enum A { V(B) }\n",
+                "enum B { W(A), M }\n",
+                "let g = A.V(B.M)\n",
+                "fn main() { print(str(g)) }\n",
+            ),
+            "A.V(B.M)\n",
+        ),
+        (
+            "earlier-global-chain",
+            concat!(
+                "enum E { V(E), N }\n",
+                "let h = E.N\n",
+                "let g = E.V(h)\n",
+                "fn main() { print(str(g)) }\n",
+            ),
+            "E.V(E.N)\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), expected, "{tag}/{engine}");
+        }
+    }
+}
+
+#[test]
 fn native_engine_recursive_enum_deep_display_drop_and_eq() {
     // Values far deeper than any type nesting: display elides
     // at depth 512 exactly like the tree walker (byte-identical
