@@ -2557,32 +2557,12 @@ fn native_engine_traps_match_tree() {
 #[test]
 fn native_engine_ineligible_programs_fail_closed() {
     let dir = TempDir::new("native-ineligible");
-    // Container nesting beyond the depth cap (16) stays
-    // fail-closed E0705; generated deep shapes included here.
-    let deep_list_ty = format!("{}Int{}", "List<".repeat(20), ">".repeat(20));
-    let deep_value = format!("{}1{}", "[".repeat(20), "]".repeat(20));
-    let cases: Vec<(String, String)> = vec![
-        (
-            "map-list-key-sig".to_string(),
-            "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n".to_string(),
-        ),
-        (
-            "deep-list-literal".to_string(),
-            format!("fn main() {{\n let x = {deep_value}\n print(str(x))\n}}\n"),
-        ),
-        (
-            "enum-deep-list-payload".to_string(),
-            format!(
-                "enum E {{ L({deep_list_ty}) }}\nfn main() {{ print(str(E.L({deep_value}))) }}\n"
-            ),
-        ),
-        (
-            "result-deep-list-side".to_string(),
-            format!(
-                "fn f() -> Result<{deep_list_ty}, Str> {{ Err(\"x\") }}\nfn main() {{ print(str(f())) }}\n"
-            ),
-        ),
-    ];
+    // (Deep container nesting up to the parser bound is
+    // supported — see native_engine_deep_lists_and_none_singleton.)
+    let cases: Vec<(String, String)> = vec![(
+        "map-list-key-sig".to_string(),
+        "fn f(m: Map<List<Int>, Int>) -> Int { 0 }\nfn main() { print(\"x\") }\n".to_string(),
+    )];
     for (tag, src) in &cases {
         let file = dir.write(&format!("{tag}.magilingua"), src);
         let output = run(
@@ -5570,12 +5550,29 @@ fn native_engine_deep_lists_and_none_singleton() {
             + &deep17 + "\nok\n"
     );
 
-    // Beyond the container depth cap: clean spanned E0705,
-    // never a rustc drop-check overflow dump.
-    let deep20 = format!("{}1{}", "[".repeat(20), "]".repeat(20));
+    // Depth 64 (past the old cap of 16, inside the parser's
+    // own bound) runs natively: the generated crate pins
+    // `#![recursion_limit = "1024"]`, under which rustc's
+    // drop-check accepts the deep generated types.
+    let deep64 = format!("{}1{}", "[".repeat(64), "]".repeat(64));
     let file = dir.write(
-        "deep20.magilingua",
-        &format!("fn main() {{\n let x = {deep20}\n print(str(x))\n}}\n"),
+        "deep64.magilingua",
+        &format!("fn main() {{\n let x = {deep64}\n print(str(x))\n}}\n"),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--engine", "native"],
+        dir.path(),
+    );
+    assert!(output.status.success(), "got: {}", stdout(&output));
+    assert_eq!(stdout(&output), deep64 + "\n");
+
+    // Beyond the parser's nesting bound (and thereby the
+    // container cap): a clean diagnostic, never a rustc
+    // drop-check overflow dump.
+    let deep150 = format!("{}1{}", "[".repeat(150), "]".repeat(150));
+    let file = dir.write(
+        "deep150.magilingua",
+        &format!("fn main() {{\n let x = {deep150}\n print(str(x))\n}}\n"),
     );
     let output = run(
         &[
@@ -5589,8 +5586,8 @@ fn native_engine_deep_lists_and_none_singleton() {
     );
     assert!(!output.status.success(), "got: {}", stdout(&output));
     assert!(
-        stdout(&output).contains("E0705"),
-        "expected clean E0705: {}",
+        stdout(&output).contains("E0208"),
+        "expected clean E0208: {}",
         stdout(&output)
     );
     assert!(
