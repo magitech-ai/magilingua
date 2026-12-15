@@ -23,11 +23,11 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::builtins::Builtin;
-use crate::diag::{E0208, E0308, E0501, E0502, E0603, E0604, E0609, E0702};
+use crate::diag::{E0208, E0308, E0501, E0502, E0603, E0604, E0606, E0609, E0702};
 use crate::runtime::{
     BuiltinHost, Control, Policy, RunResult, Trap, Value, builtin_type_trap, charge_bytes,
-    charged_size, check_effect, control_into_trap, execute_builtin, teardown_owned_values,
-    tick_step, values_equal,
+    charged_size, check_effect, closure_charge, control_into_trap, execute_builtin,
+    teardown_owned_values, tick_step, values_equal,
 };
 use crate::span::Span;
 use crate::types::{Checked, Effect, Type};
@@ -90,6 +90,16 @@ enum Op {
     Unary(UnOp),
     CallBuiltin(Builtin, Vec<Span>),
     CallFunction(usize, usize, usize),
+    /// Build a closure value from the captured locals
+    /// (slots in the current frame, parallel to the lambda's
+    /// capture names).
+    MakeClosure {
+        lambda: usize,
+        slots: Vec<usize>,
+    },
+    /// Call the closure value below `argc` arguments
+    /// (escape target third, like `CallFunction`).
+    CallClosure(usize, usize),
     BuildEnum {
         namespace: Rc<str>,
         variant: Rc<str>,
@@ -157,6 +167,23 @@ struct CompiledProgram {
     fn_index: BTreeMap<String, usize>,
     boot: usize,
     tests: BTreeMap<String, usize>,
+    lambdas: Vec<CompiledLambdaEntry>,
+}
+
+/// A compiled lambda before assembly (`fn_idx` assigned in
+/// `compile_program` once all named/boot/test bodies exist).
+struct CompiledLambda {
+    decl: Rc<LambdaDecl>,
+    captures: Vec<String>,
+    compiled: CompiledFn,
+}
+
+/// A lambda in the assembled program: its declaration,
+/// capture names in slot order, and body entry in `fns`.
+struct CompiledLambdaEntry {
+    decl: Rc<LambdaDecl>,
+    captures: Vec<String>,
+    fn_idx: usize,
 }
 
 // ------------------------------------------------------------------ compiler
@@ -170,6 +197,7 @@ struct LoopCtx {
 struct FnCompiler<'a> {
     checked: &'a Checked,
     fn_index: &'a BTreeMap<String, usize>,
+    lambdas: &'a std::cell::RefCell<Vec<CompiledLambda>>,
     instrs: Vec<Instr>,
     scopes: Vec<BTreeMap<String, usize>>,
     next_slot: usize,
@@ -185,11 +213,175 @@ struct FnCompiler<'a> {
 
 type CompileResult<T> = Result<T, String>;
 
+/// Names a lambda body references but does not bind —
+/// capture candidates (the caller filters to names visible
+/// in the enclosing compiler scopes). Scope-aware like the
+/// loader's namespace rewrite: params bind, `let` binds
+/// after its initializer, `for` variables and match binders
+/// bind in their bodies, nested lambdas contribute their
+/// own free names.
+fn lambda_free_vars(decl: &LambdaDecl) -> std::collections::BTreeSet<String> {
+    use std::collections::BTreeSet;
+
+    fn bound(scopes: &[BTreeSet<String>], name: &str) -> bool {
+        scopes.iter().any(|frame| frame.contains(name))
+    }
+
+    fn walk_block(block: &Block, scopes: &mut Vec<BTreeSet<String>>, free: &mut BTreeSet<String>) {
+        scopes.push(BTreeSet::new());
+        for stmt in &block.stmts {
+            walk_stmt(stmt, scopes, free);
+        }
+        if let Some(tail) = &block.tail {
+            walk_expr(tail, scopes, free);
+        }
+        scopes.pop();
+    }
+
+    fn walk_stmt(stmt: &Stmt, scopes: &mut Vec<BTreeSet<String>>, free: &mut BTreeSet<String>) {
+        match stmt {
+            Stmt::Let {
+                name, ty: _, value, ..
+            } => {
+                walk_expr(value, scopes, free);
+                scopes.last_mut().expect("scope frame").insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, scopes, free);
+                walk_expr(value, scopes, free);
+            }
+            Stmt::Expr(expr) => walk_expr(expr, scopes, free),
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    walk_expr(value, scopes, free);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, scopes, free);
+                walk_block(body, scopes, free);
+            }
+            Stmt::For {
+                name, iter, body, ..
+            } => {
+                walk_expr(iter, scopes, free);
+                scopes.push(BTreeSet::from([name.clone()]));
+                for stmt in &body.stmts {
+                    walk_stmt(stmt, scopes, free);
+                }
+                if let Some(tail) = &body.tail {
+                    walk_expr(tail, scopes, free);
+                }
+                scopes.pop();
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+
+    fn pattern_binders(pattern: &Pattern, out: &mut BTreeSet<String>) {
+        match pattern {
+            Pattern::Bind(name, _) => {
+                out.insert(name.clone());
+            }
+            Pattern::Variant { args, .. } => {
+                for arg in args {
+                    pattern_binders(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_expr(expr: &Expr, scopes: &mut Vec<BTreeSet<String>>, free: &mut BTreeSet<String>) {
+        match &expr.kind {
+            ExprKind::Path(path) => {
+                if let Some(head) = path.first()
+                    && !bound(scopes, head)
+                {
+                    free.insert(head.clone());
+                }
+            }
+            ExprKind::Lambda(inner) => {
+                scopes.push(inner.params.iter().map(|p| p.name.clone()).collect());
+                walk_block(&inner.body, scopes, free);
+                scopes.pop();
+            }
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let StrPart::Expr(inner) = part {
+                        walk_expr(inner, scopes, free);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    walk_expr(item, scopes, free);
+                }
+            }
+            ExprKind::MapLit(entries) => {
+                for (key, value) in entries {
+                    walk_expr(key, scopes, free);
+                    walk_expr(value, scopes, free);
+                }
+            }
+            ExprKind::Field(base, ..) => walk_expr(base, scopes, free),
+            ExprKind::Index(base, index) => {
+                walk_expr(base, scopes, free);
+                walk_expr(index, scopes, free);
+            }
+            ExprKind::Call(callee, args) => {
+                walk_expr(callee, scopes, free);
+                for arg in args {
+                    walk_expr(&arg.value, scopes, free);
+                }
+            }
+            ExprKind::Unary(_, operand) => walk_expr(operand, scopes, free),
+            ExprKind::Binary(_, lhs, rhs) => {
+                walk_expr(lhs, scopes, free);
+                walk_expr(rhs, scopes, free);
+            }
+            ExprKind::If(cond, then_block, else_block) => {
+                walk_expr(cond, scopes, free);
+                walk_block(then_block, scopes, free);
+                if let Some(block) = else_block {
+                    walk_block(block, scopes, free);
+                }
+            }
+            ExprKind::Match(scrutinee, arms) => {
+                walk_expr(scrutinee, scopes, free);
+                for arm in arms {
+                    let mut binders = BTreeSet::new();
+                    pattern_binders(&arm.pattern, &mut binders);
+                    scopes.push(binders);
+                    if let Some(guard) = &arm.guard {
+                        walk_expr(guard, scopes, free);
+                    }
+                    walk_expr(&arm.body, scopes, free);
+                    scopes.pop();
+                }
+            }
+            ExprKind::Block(block) => walk_block(block, scopes, free),
+            ExprKind::Try(inner) => walk_expr(inner, scopes, free),
+            _ => {}
+        }
+    }
+
+    let mut scopes: Vec<BTreeSet<String>> =
+        vec![decl.params.iter().map(|p| p.name.clone()).collect()];
+    let mut free = BTreeSet::new();
+    walk_block(&decl.body, &mut scopes, &mut free);
+    free
+}
+
 impl<'a> FnCompiler<'a> {
-    fn new(checked: &'a Checked, fn_index: &'a BTreeMap<String, usize>) -> Self {
+    fn new(
+        checked: &'a Checked,
+        fn_index: &'a BTreeMap<String, usize>,
+        lambdas: &'a std::cell::RefCell<Vec<CompiledLambda>>,
+    ) -> Self {
         FnCompiler {
             checked,
             fn_index,
+            lambdas,
             instrs: Vec::new(),
             scopes: vec![BTreeMap::new()],
             next_slot: 0,
@@ -210,7 +402,7 @@ impl<'a> FnCompiler<'a> {
         match &mut self.instrs[at].op {
             Op::Jump(t) | Op::JumpIfFalse(t) | Op::TryJump(t) => *t = target,
             Op::RangeNext { target: t, .. } => *t = target,
-            Op::CallFunction(_, _, t) => *t = target,
+            Op::CallFunction(_, _, t) | Op::CallClosure(_, t) => *t = target,
             _ => unreachable!("patch target is not a jump"),
         }
     }
@@ -694,6 +886,7 @@ impl<'a> FnCompiler<'a> {
                 self.patch(end_jump, end);
             }
             ExprKind::Match(scrutinee, arms) => self.compile_match(scrutinee, arms, expr.span)?,
+            ExprKind::Lambda(decl) => self.compile_lambda(decl)?,
             ExprKind::Block(block) => self.compile_block_value(block)?,
             ExprKind::Try(inner) => {
                 self.compile_expr(inner)?;
@@ -765,9 +958,76 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// Compile a lambda literal: register its body as a new
+    /// compiled function (capture slots first, then params,
+    /// then the result slot — mirroring `compile_function`
+    /// minus contracts, with `return`/`?` escapes landing on
+    /// a `ReturnEscape` trampoline) and emit `MakeClosure`
+    /// over the resolved enclosing slots.
+    fn compile_lambda(&mut self, decl: &LambdaDecl) -> CompileResult<()> {
+        let free = lambda_free_vars(decl);
+        let mut captures: Vec<String> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
+        for name in &free {
+            if let Some(slot) = self.lookup(name) {
+                captures.push(name.clone());
+                slots.push(slot);
+            }
+        }
+        let mut inner = FnCompiler::new(self.checked, self.fn_index, self.lambdas);
+        for name in &captures {
+            inner.bind(name);
+        }
+        for param in &decl.params {
+            inner.bind(&param.name);
+        }
+        inner.result_slot = inner.next_slot;
+        inner.next_slot += 1;
+        let skip_body = inner.emit(Op::Jump(usize::MAX), decl.body.span);
+        let propagate_pc = inner.pc();
+        inner.emit(Op::ReturnEscape, decl.body.span);
+        inner.patch(skip_body, inner.pc());
+        inner.compile_block_value(&decl.body)?;
+        for jump in std::mem::take(&mut inner.return_jumps) {
+            inner.patch(jump, propagate_pc);
+        }
+        for jump in std::mem::take(&mut inner.try_jumps) {
+            inner.patch(jump, propagate_pc);
+        }
+        for site in std::mem::take(&mut inner.call_sites) {
+            inner.patch(site, propagate_pc);
+        }
+        inner.emit(Op::StoreLocal(inner.result_slot), decl.body.span);
+        inner.emit(Op::LoadLocal(inner.result_slot), decl.body.span);
+        inner.emit(Op::ReturnVal, decl.body.span);
+        let idx = {
+            let mut registry = self.lambdas.borrow_mut();
+            let idx = registry.len();
+            registry.push(CompiledLambda {
+                decl: Rc::new(decl.clone()),
+                captures,
+                compiled: CompiledFn {
+                    instrs: inner.instrs,
+                    nslots: inner.next_slot,
+                },
+            });
+            idx
+        };
+        self.emit(Op::MakeClosure { lambda: idx, slots }, decl.span);
+        Ok(())
+    }
+
     fn compile_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> CompileResult<()> {
         let ExprKind::Path(path) = &callee.kind else {
-            return Err("expression is not callable at runtime".to_string());
+            // Closure call through a non-path callee (the
+            // checker admits only `fn`-typed callees here).
+            self.compile_expr(callee)?;
+            for arg in args {
+                self.compile_expr(&arg.value)?;
+            }
+            let site = self.emit(Op::CallClosure(args.len(), usize::MAX), span);
+            self.call_sites.push(site);
+            return Ok(());
         };
         match classify_path(path) {
             PathClass::Single(name) => {
@@ -814,6 +1074,17 @@ impl<'a> FnCompiler<'a> {
                     }
                     self.compile_expr(&args[0].value)?;
                     self.emit(Op::BuildCtor(ctor), span);
+                    return Ok(());
+                }
+                if self.lookup(name).is_some() || self.checked.globals.contains_key(name) {
+                    // Closure variable call (checker admits
+                    // only `fn`-typed callees here).
+                    self.compile_expr(callee)?;
+                    for arg in args {
+                        self.compile_expr(&arg.value)?;
+                    }
+                    let site = self.emit(Op::CallClosure(args.len(), usize::MAX), span);
+                    self.call_sites.push(site);
                     return Ok(());
                 }
                 Err(format!("unknown function `{name}` at runtime"))
@@ -1045,8 +1316,9 @@ fn compile_function(
     decl: &FnDecl,
     checked: &Checked,
     fn_index: &BTreeMap<String, usize>,
+    lambdas: &std::cell::RefCell<Vec<CompiledLambda>>,
 ) -> CompileResult<CompiledFn> {
-    let mut compiler = FnCompiler::new(checked, fn_index);
+    let mut compiler = FnCompiler::new(checked, fn_index, lambdas);
     // Params occupy the first slots; result slot follows.
     for param in &decl.params {
         compiler.bind(&param.name);
@@ -1155,18 +1427,21 @@ fn compile_program(program: &Program, checked: &Checked) -> CompileResult<Compil
             });
         }
     }
+    // Lambda registry shared by every compiler below;
+    // bodies append here and are assembled into `fns` last.
+    let lambdas: std::cell::RefCell<Vec<CompiledLambda>> = std::cell::RefCell::new(Vec::new());
     // Fill bodies now that every index exists (forward calls).
     let mut fn_iter = fns.iter_mut();
     for item in &program.items {
         if let Item::Fn(decl) = item {
             let slot = fn_iter.next().expect("fn placeholder");
-            *slot = compile_function(decl, checked, &fn_index)?;
+            *slot = compile_function(decl, checked, &fn_index, &lambdas)?;
         }
     }
     // Boot chunk: global initializers in declaration order.
     let boot_idx = fns.len();
     {
-        let mut compiler = FnCompiler::new(checked, &fn_index);
+        let mut compiler = FnCompiler::new(checked, &fn_index, &lambdas);
         for item in &program.items {
             if let Item::Global(decl) = item {
                 let returns_before = compiler.return_jumps.len();
@@ -1216,7 +1491,7 @@ fn compile_program(program: &Program, checked: &Checked) -> CompileResult<Compil
         if let Item::Test(decl) = item {
             let idx = fns.len();
             tests.insert(decl.name.clone(), idx);
-            let mut compiler = FnCompiler::new(checked, &fn_index);
+            let mut compiler = FnCompiler::new(checked, &fn_index, &lambdas);
             compiler.result_slot = compiler.alloc_slot();
             compiler.compile_block_value(&decl.body)?;
             let ensure_start = compiler.pc();
@@ -1241,11 +1516,24 @@ fn compile_program(program: &Program, checked: &Checked) -> CompileResult<Compil
             });
         }
     }
+    // Assemble lambda bodies after every named/boot/test
+    // index is fixed; entries keep registry order.
+    let mut lambda_entries: Vec<CompiledLambdaEntry> = Vec::new();
+    for entry in lambdas.into_inner() {
+        let fn_idx = fns.len();
+        fns.push(entry.compiled);
+        lambda_entries.push(CompiledLambdaEntry {
+            decl: entry.decl,
+            captures: entry.captures,
+            fn_idx,
+        });
+    }
     Ok(CompiledProgram {
         fns,
         fn_index,
         boot: boot_idx,
         tests,
+        lambdas: lambda_entries,
     })
 }
 
@@ -1400,6 +1688,59 @@ impl<'a> Vm<'a> {
             locals,
             stack: Vec::new(),
             counted,
+        });
+        Ok(())
+    }
+
+    /// Call a closure value: depth accounting mirrors named
+    /// calls; the frame is seeded with captures (slot order
+    /// from the compiled lambda) followed by parameters.
+    fn call_closure(
+        &mut self,
+        closure: Value,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<(), Control> {
+        let (captures, vm_index) = match &closure {
+            Value::Fn {
+                captures, vm_index, ..
+            } => (Rc::clone(captures), *vm_index),
+            _ => {
+                return Err(Control::Trap(Trap::new(
+                    E0606,
+                    "expression is not callable at runtime",
+                    span,
+                )));
+            }
+        };
+        if self.depth_count >= self.policy.max_depth {
+            return Err(Control::Trap(Trap::new(
+                E0702,
+                format!("maximum call depth ({}) exceeded", self.policy.max_depth),
+                span,
+            )));
+        }
+        let entry = &self.compiled.lambdas[vm_index];
+        let fn_idx = entry.fn_idx;
+        let capture_names = entry.captures.clone();
+        let nslots = self.compiled.fns[fn_idx].nslots;
+        let mut locals = vec![Value::Nil; nslots];
+        for (slot, name) in capture_names.iter().enumerate() {
+            if let Some(value) = captures.get(name) {
+                locals[slot] = value.clone();
+            }
+        }
+        let param_base = capture_names.len();
+        for (index, value) in args.into_iter().enumerate() {
+            locals[param_base + index] = value;
+        }
+        self.depth_count += 1;
+        self.frames.push(Frame {
+            fn_idx,
+            pc: 0,
+            locals,
+            stack: Vec::new(),
+            counted: true,
         });
         Ok(())
     }
@@ -1651,6 +1992,26 @@ impl<'a> Vm<'a> {
                     let stack = &mut self.frame_mut().stack;
                     let args = stack.split_off(stack.len() - argc);
                     self.call_function(*fn_idx, args, instr.span)?;
+                }
+                Op::MakeClosure { lambda, slots } => {
+                    let entry = &compiled.lambdas[*lambda];
+                    let mut captures: BTreeMap<String, Value> = BTreeMap::new();
+                    for (name, slot) in entry.captures.iter().zip(slots) {
+                        let value = self.frame_mut().locals[*slot].clone();
+                        captures.insert(name.clone(), value);
+                    }
+                    self.charge(closure_charge(&captures), instr.span)?;
+                    self.push(Value::Fn {
+                        decl: Rc::clone(&entry.decl),
+                        captures: Rc::new(captures),
+                        vm_index: *lambda,
+                    });
+                }
+                Op::CallClosure(argc, _) => {
+                    let stack = &mut self.frame_mut().stack;
+                    let args = stack.split_off(stack.len() - argc);
+                    let closure = self.pop(instr.span)?;
+                    self.call_closure(closure, args, instr.span)?;
                 }
                 Op::BuildEnumUnit { namespace, variant } => {
                     self.push(Value::Enum {
@@ -1906,7 +2267,9 @@ impl<'a> Vm<'a> {
                             let caller_fn = caller.fn_idx;
                             let call_pc = caller.pc - 1;
                             caller.pc = match &compiled.fns[caller_fn].instrs[call_pc].op {
-                                Op::CallFunction(_, _, target) => *target,
+                                Op::CallFunction(_, _, target) | Op::CallClosure(_, target) => {
+                                    *target
+                                }
                                 _ => usize::MAX,
                             };
                         }

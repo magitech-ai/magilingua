@@ -537,6 +537,12 @@ fn namespace_rewrite(
                     rewrite_type(&mut field.ty, prefix, own);
                 }
             }
+            ast::TypeExpr::Fn { params, ret, .. } => {
+                for param in params {
+                    rewrite_type(param, prefix, own);
+                }
+                rewrite_type(ret, prefix, own);
+            }
         }
     }
 
@@ -703,6 +709,16 @@ fn namespace_rewrite(
             }
             ast::ExprKind::Block(block) => {
                 rewrite_block(block, prefix, aliases, own, scopes, &[]);
+            }
+            ast::ExprKind::Lambda(decl) => {
+                for param in &mut decl.params {
+                    rewrite_type(&mut param.ty, prefix, own);
+                }
+                if let Some(ret) = &mut decl.ret {
+                    rewrite_type(ret, prefix, own);
+                }
+                let param_names: Vec<String> = decl.params.iter().map(|p| p.name.clone()).collect();
+                rewrite_block(&mut decl.body, prefix, aliases, own, scopes, &param_names);
             }
             ast::ExprKind::Try(inner) => {
                 rewrite_expr(inner, prefix, aliases, own, scopes);

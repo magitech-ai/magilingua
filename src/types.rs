@@ -17,6 +17,16 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Record(BTreeMap<String, Type>),
     Enum(String),
+    /// A callable value: parameter types, result type, and
+    /// the effect set a call through this type may perform
+    /// (the lambda's declared effects, or its inferred set
+    /// when undeclared). Calling through an `Fn` type adds
+    /// exactly this set to the caller's inferred effects.
+    Fn {
+        params: Vec<Type>,
+        ret: Box<Type>,
+        effects: BTreeSet<Effect>,
+    },
     /// The type of expressions that never produce a value (`return`, `panic`).
     /// `Never` is assignable to every type, which keeps control-flow code
     /// predictable without requiring the checker to prove termination.
@@ -44,6 +54,22 @@ impl Type {
                 format!("{{ {inner} }}")
             }
             Type::Enum(name) => name.clone(),
+            Type::Fn {
+                params,
+                ret,
+                effects,
+            } => {
+                let params = params
+                    .iter()
+                    .map(Type::render)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut rendered = format!("fn({params}) -> {}", ret.render());
+                if !effects.is_empty() {
+                    rendered.push_str(&format!(" effects({})", Effect::list(effects)));
+                }
+                rendered
+            }
             Type::Never => "Never".into(),
         }
     }
@@ -68,6 +94,23 @@ pub(crate) fn compatible(actual: &Type, expected: &Type) -> bool {
             a.len() == b.len()
                 && a.iter()
                     .all(|(k, v)| b.get(k).is_some_and(|other| compatible(v, other)))
+        }
+        (
+            Type::Fn {
+                params: pa,
+                ret: ra,
+                effects: ea,
+            },
+            Type::Fn {
+                params: pb,
+                ret: rb,
+                effects: eb,
+            },
+        ) => {
+            pa.len() == pb.len()
+                && pa.iter().zip(pb.iter()).all(|(x, y)| compatible(x, y))
+                && compatible(ra, rb)
+                && ea.is_subset(eb)
         }
         _ => false,
     }
@@ -104,6 +147,34 @@ pub(crate) fn join(a: &Type, b: &Type) -> Option<Type> {
                 fields.insert(key.clone(), join(value, other)?);
             }
             Some(Type::Record(fields))
+        }
+        (
+            Type::Fn {
+                params: pa,
+                ret: ra,
+                effects: ea,
+            },
+            Type::Fn {
+                params: pb,
+                ret: rb,
+                effects: eb,
+            },
+        ) if pa.len() == pb.len()
+            && pa
+                .iter()
+                .zip(pb.iter())
+                .all(|(x, y)| compatible(x, y) && compatible(y, x)) =>
+        {
+            let ret = join(ra, rb)?;
+            let mut params = Vec::new();
+            for (x, y) in pa.iter().zip(pb.iter()) {
+                params.push(join(x, y)?);
+            }
+            Some(Type::Fn {
+                params,
+                ret: Box::new(ret),
+                effects: ea.union(eb).copied().collect(),
+            })
         }
         _ => None,
     }

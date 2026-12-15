@@ -574,6 +574,10 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Some(STy::Record(out))
         }
+        // Closure types are outside the native subset in this
+        // slice (tree/vm only); any program naming one fails
+        // closed E0705 at subset validation.
+        TypeExpr::Fn { .. } => None,
     }
 }
 
@@ -3092,6 +3096,11 @@ impl<'a> Gen<'a> {
                     }
                 }
                 ExprKind::Block(b) => collect_block(b, calls, has_try),
+                // Lambda bodies are walked for completeness;
+                // programs containing them are rejected at
+                // codegen (closures are tree/vm-only in this
+                // slice), so this only feeds the static check.
+                ExprKind::Lambda(decl) => collect_block(&decl.body, calls, has_try),
                 ExprKind::Int(_)
                 | ExprKind::Float(_)
                 | ExprKind::Bool(_)
@@ -4196,6 +4205,10 @@ impl<'a> FnGen<'a> {
                 STy::Str,
             )),
             ExprKind::Nil => Ok(("()".to_string(), STy::Nil)),
+            ExprKind::Lambda(_) => Err(self.unsupported(
+                "lambda expressions (closures run on tree/vm; native codegen is a follow-up slice)",
+                expr.span,
+            )),
             ExprKind::MapLit(entries) => {
                 // Unify pass over value types (codegen only;
                 // the main pass regenerates guided by the

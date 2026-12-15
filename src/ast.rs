@@ -69,6 +69,22 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+/// A lambda literal: `fn(x: Int) -> Int { x + 1 }` as an
+/// expression. Unlike named functions it has no name and no
+/// contracts; it captures enclosing locals by value at
+/// creation and is called through its `fn` type (whose
+/// effect set travels with the type).
+#[derive(Clone, Debug)]
+pub struct LambdaDecl {
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub effects: Option<Vec<String>>,
+    /// Span of each declared effect name, parallel to `effects`.
+    pub effect_spans: Vec<Span>,
+    pub body: Block,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,
@@ -206,6 +222,7 @@ pub enum ExprKind {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Block, Option<Block>),
+    Lambda(Box<LambdaDecl>),
     Match(Box<Expr>, Vec<MatchArm>),
     Block(Block),
     Try(Box<Expr>),
@@ -402,6 +419,16 @@ pub enum TypeExpr {
         args: Vec<TypeExpr>,
         span: Span,
     },
+    /// `fn(Int, Str) -> Bool effects(io)` — a function type.
+    /// The `effects` clause is optional in syntax; absent
+    /// means the pure (empty) effect set.
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        effects: Vec<String>,
+        effect_spans: Vec<Span>,
+        span: Span,
+    },
     Record {
         fields: Vec<FieldType>,
         span: Span,
@@ -443,7 +470,9 @@ impl DepthNode<'_> {
             DepthNode::Block(block) => block.span,
             DepthNode::Stmt(stmt) => stmt.span(),
             DepthNode::Type(ty) => match ty {
-                TypeExpr::Named { span, .. } | TypeExpr::Record { span, .. } => *span,
+                TypeExpr::Named { span, .. }
+                | TypeExpr::Record { span, .. }
+                | TypeExpr::Fn { span, .. } => *span,
             },
             DepthNode::Pattern(pattern) => pattern.span(),
         }
@@ -550,6 +579,15 @@ pub fn depth_excess_span(program: &Program) -> Option<Span> {
                     }
                 }
                 ExprKind::Block(block) => stack.push((DepthNode::Block(block), child)),
+                ExprKind::Lambda(decl) => {
+                    for param in &decl.params {
+                        stack.push((DepthNode::Type(&param.ty), child));
+                    }
+                    if let Some(ret) = &decl.ret {
+                        stack.push((DepthNode::Type(ret), child));
+                    }
+                    stack.push((DepthNode::Block(&decl.body), child));
+                }
                 ExprKind::Try(inner) => stack.push((DepthNode::Expr(inner), child)),
                 _ => {}
             },
@@ -593,6 +631,12 @@ pub fn depth_excess_span(program: &Program) -> Option<Span> {
                     for arg in args {
                         stack.push((DepthNode::Type(arg), child));
                     }
+                }
+                TypeExpr::Fn { params, ret, .. } => {
+                    for param in params {
+                        stack.push((DepthNode::Type(param), child));
+                    }
+                    stack.push((DepthNode::Type(ret), child));
                 }
                 TypeExpr::Record { fields, .. } => {
                     for field in fields {
@@ -647,6 +691,22 @@ pub fn shift_program_spans(program: &mut Program, delta: usize) {
                     sh(&mut field.span, delta);
                     shift_ty(&mut field.ty, delta);
                 }
+            }
+            TypeExpr::Fn {
+                params,
+                ret,
+                effect_spans,
+                span,
+                ..
+            } => {
+                sh(span, delta);
+                for span in effect_spans {
+                    sh(span, delta);
+                }
+                for param in params {
+                    shift_ty(param, delta);
+                }
+                shift_ty(ret, delta);
             }
         }
     }
@@ -727,6 +787,21 @@ pub fn shift_program_spans(program: &mut Program, delta: usize) {
                 }
             }
             ExprKind::Block(b) => shift_block(b, delta),
+            ExprKind::Lambda(decl) => {
+                sh(&mut decl.span, delta);
+                for param in &mut decl.params {
+                    sh(&mut param.name_span, delta);
+                    sh(&mut param.span, delta);
+                    shift_ty(&mut param.ty, delta);
+                }
+                if let Some(ret) = &mut decl.ret {
+                    shift_ty(ret, delta);
+                }
+                for span in &mut decl.effect_spans {
+                    sh(span, delta);
+                }
+                shift_block(&mut decl.body, delta);
+            }
             ExprKind::Try(inner) => shift_expr(inner, delta),
             ExprKind::Int(_)
             | ExprKind::Float(_)

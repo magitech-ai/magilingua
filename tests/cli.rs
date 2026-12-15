@@ -2422,26 +2422,206 @@ fn dotted_path_fn_value_rejections() {
 }
 
 #[test]
-fn anonymous_and_nested_fn_syntax_rejected() {
-    for (tag, src) in [
-        (
-            "anon-fn",
-            "fn main() {\n let f = fn(x: Int) -> Int { x + 1 }\n print(str(f(1)))\n}\n",
+fn anonymous_fn_is_a_lambda_and_nested_named_fn_rejected() {
+    // Anonymous `fn(...)` is a lambda literal (closures land
+    // on tree/vm; native fails closed E0705). A *named* nested
+    // function declaration remains a parse error.
+    let (_dir, output) = run_src(
+        "anon-fn",
+        "fn main() {\n let f = fn(x: Int) -> Int { x + 1 }\n print(str(f(1)))\n}\n",
+        &[],
+    );
+    assert!(output.status.success(), "anon-fn: {}", stdout(&output));
+    assert_eq!(stdout(&output), "2\n");
+
+    let (_dir, output) = run_src(
+        "nested-fn",
+        "fn main() {\n fn inner(x: Int) -> Int { x + 1 }\n print(str(inner(1)))\n}\n",
+        &[],
+    );
+    assert!(!output.status.success(), "nested-fn must be rejected");
+    let out = stdout(&output);
+    assert!(out.contains("E0202"), "nested-fn: {out}");
+}
+
+#[test]
+fn closures_higher_order_captures_and_equality() {
+    // Higher-order helpers over closures, capture-by-value
+    // snapshots, nested lambdas, closures in lists, display/
+    // type labels, and site+value equality — identical on
+    // tree/vm; native fails closed E0705 (documented boundary).
+    let dir = TempDir::new("closures-basic");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn map_int(xs: List<Int>, f: fn(Int) -> Int) -> List<Int> {\n",
+            "    let mut out: List<Int> = []\n",
+            "    let mut i = 0\n",
+            "    while i < len(xs) {\n",
+            "        push(out, f(xs[i]))\n",
+            "        i = i + 1\n",
+            "    }\n",
+            "    out\n",
+            "}\n",
+            "fn fold(xs: List<Int>, init: Int, f: fn(Int, Int) -> Int) -> Int {\n",
+            "    let mut acc = init\n",
+            "    let mut i = 0\n",
+            "    while i < len(xs) {\n",
+            "        acc = f(acc, xs[i])\n",
+            "        i = i + 1\n",
+            "    }\n",
+            "    acc\n",
+            "}\n",
+            "fn main() {\n",
+            "    print(str(map_int([1, 2, 3], fn(n: Int) -> Int { n * 10 })))\n",
+            "    print(str(fold([1, 2, 3, 4], 0, fn(a: Int, b: Int) -> Int { a + b })))\n",
+            "    let base = 100\n",
+            "    let add_base = fn(n: Int) -> Int { base + n }\n",
+            "    print(str(add_base(1)))\n",
+            "    let mut total = 0\n",
+            "    let bump = fn(n: Int) -> Int { n + total }\n",
+            "    total = 5\n",
+            "    print(str(bump(1)))\n",
+            "    let mk = fn(x: Int) -> fn(Int) -> Int { fn(y: Int) -> Int { x + y } }\n",
+            "    print(str(mk(10)(5)))\n",
+            "    let fs = [add_base, bump]\n",
+            "    print(str(fs[0](1)))\n",
+            "    print(str(type_of(add_base)))\n",
+            "    print(str(add_base))\n",
+            "    print(str(add_base == add_base))\n",
+            "    print(str(add_base == bump))\n",
+            "}\n",
         ),
-        (
-            "nested-fn",
-            "fn main() {\n fn inner(x: Int) -> Int { x + 1 }\n print(str(inner(1)))\n}\n",
-        ),
-    ] {
-        let (_dir, output) = run_src(tag, src, &[]);
-        assert!(!output.status.success(), "{tag}: {}", stdout(&output));
-        let out = stdout(&output);
-        assert!(out.contains("E0203"), "{tag}: {out}");
-        assert!(
-            out.contains("anonymous functions are not supported"),
-            "{tag}: {out}"
+    );
+    for engine in ["tree", "vm"] {
+        let output = run(
+            &["run", file.to_str().unwrap(), "--engine", engine],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(
+            stdout(&output),
+            "[10, 20, 30]\n10\n101\n1\n15\n101\nFn\nfn\ntrue\nfalse\n",
+            "{engine}"
         );
     }
+    let output = run(
+        &[
+            "run",
+            file.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--json",
+        ],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("E0705"),
+        "native must fail closed cleanly: {}",
+        stdout(&output)
+    );
+    assert!(!stdout(&output).contains("rustc failed"));
+}
+
+#[test]
+fn closures_effect_discipline() {
+    // Effects travel with the fn type: impure lambdas cannot
+    // hide in pure signatures (E0302 at assignment), declared
+    // lambda effects verify post-inference (E0403), direct
+    // literal calls propagate exactly to the caller (E0403),
+    // and the runtime gate remains authoritative (E0401).
+    let dir = TempDir::new("closures-effects");
+    let cases: Vec<(&str, &str, &str)> = vec![
+        (
+            "impure-into-pure-param",
+            concat!(
+                "fn pure(f: fn(Int) -> Int) -> Int { f(1) }\n",
+                "fn main() {\n",
+                "    let noisy = fn(n: Int) -> Int effects(io) { print(\"side\")\n",
+                "        n }\n",
+                "    print(str(pure(noisy)))\n",
+                "}\n",
+            ),
+            "E0302",
+        ),
+        (
+            "undeclared-impure-into-pure-param",
+            concat!(
+                "fn pure(f: fn(Int) -> Int) -> Int { f(1) }\n",
+                "fn main() {\n",
+                "    let noisy = fn(n: Int) -> Int { print(\"side\")\n",
+                "        n }\n",
+                "    print(str(pure(noisy)))\n",
+                "}\n",
+            ),
+            "E0302",
+        ),
+        (
+            "declared-pure-lambda-prints",
+            concat!(
+                "fn main() {\n",
+                "    let f = fn(n: Int) -> Int effects() { print(\"side\")\n",
+                "        n }\n",
+                "    print(str(f(3)))\n",
+                "}\n",
+            ),
+            "E0403",
+        ),
+        (
+            "direct-literal-call-from-pure-fn",
+            concat!(
+                "fn noisy() -> Int { print(\"side\")\n",
+                "    1 }\n",
+                "fn caller() -> Int effects() {\n",
+                "    (fn(n: Int) -> Int { noisy() })(1)\n",
+                "}\n",
+                "fn main() { print(str(caller())) }\n",
+            ),
+            "E0403",
+        ),
+    ];
+    for (tag, src, code) in &cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(!output.status.success(), "{tag}/{engine} must be rejected");
+            assert!(
+                stdout(&output).contains(code),
+                "{tag}/{engine} expected {code}: {}",
+                stdout(&output)
+            );
+        }
+    }
+
+    // Variable-mediated transitive effects are a documented
+    // checker approximation: the run still traps E0401 at
+    // the runtime gate when the policy denies the effect.
+    let file = dir.write(
+        "runtime-gate.magilingua",
+        concat!(
+            "fn noisy() -> Int { print(\"side\")\n",
+            "    1 }\n",
+            "fn caller() -> Int effects() {\n",
+            "    let f = fn(n: Int) -> Int { noisy() }\n",
+            "    f(1)\n",
+            "}\n",
+            "fn main() { print(str(caller())) }\n",
+        ),
+    );
+    let output = run(
+        &["run", file.to_str().unwrap(), "--allow", "none", "--json"],
+        dir.path(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("\"code\":\"E0401\""),
+        "runtime gate must deny io: {}",
+        stdout(&output)
+    );
 }
 
 #[test]

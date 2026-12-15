@@ -86,23 +86,29 @@ principles rather than patches.
   fields; destructuring a tuple by position is exactly the kind of
   implicit coupling agents misread. (FizzBuzz via nested match on a
   computed label is the canonical workaround, see the example.)
-- **No first-class functions or closures (decided rejection,
-  2026-12-14).** Functions are top-level names, called directly, and
-  every function-value shape is rejected early and explicitly:
-  naming a function or builtin as a value is E0304, calling a typed
-  value is E0304, and `fn` in expression position (anonymous or
-  nested functions) is E0203 with a pointer to the supported form.
-  Rationale: the whole agent surface is name-based — effect
-  inference walks a static call graph, `describe` and the interface
-  hash enumerate named signatures, and contracts attach to named
-  functions. Function values would need function types carrying
-  effect sets, capture semantics, and contract rules designed
-  first; unnamed code would silently bypass that review surface.
-  The supported pattern is named top-level helpers composed with
-  loops (see `examples/wordcount.magilingua`). Revisit trigger: a
-  concrete consumer that needs callbacks into library/host code
-  (generic combinators, host-seam callbacks) — then design types
-  and captures deliberately instead of growing them implicitly.
+- **Closures admitted, named functions still not values
+  (supersedes the 2026-12-14 rejection).** The revisit trigger
+  named in that decision — a consumer needing callbacks — is
+  now the design center: higher-order helpers (`map_int`,
+  `fold`, sort comparators, retry handlers) written in
+  Magilingua itself. Lambda literals `fn(x: Int) -> Int { ... }`
+  capture enclosing locals by value at creation (globals
+  resolve by name at call time) and carry an `fn` type whose
+  effect set travels with the type: declared when written,
+  otherwise the body's recorded snapshot; calls through
+  literal callees propagate exactly through the call graph,
+  calls through variables record the type's set, and declared
+  lambda effects verify post-inference (E0403) — with the
+  runtime effect gate remaining the enforcement authority
+  (the documented snapshot approximation for
+  variable-mediated transitive effects is backstopped there).
+  Named top-level functions and builtins are still not values
+  (E0304), calling a non-`fn` value stays E0304, nested named
+  `fn` declarations stay E0202, and lambdas carry no
+  contracts. The native backend rejects closure types
+  fail-closed (E0705) in this slice — codegen for `fn` types
+  is the documented follow-up; tree/VM semantics are the
+  reference.
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists
@@ -157,8 +163,8 @@ principles rather than patches.
 
 ## Deliberate non-goals (v0.1)
 
-Generics beyond the built-in containers, methods, closures (see the
-decided rejection above), classes, exceptions (traps + `Result`
-instead), concurrency, FFI. (Modules landed in v0.4.)
+Generics beyond the built-in containers, methods, classes,
+exceptions (traps + `Result` instead), concurrency, FFI.
+(Modules landed in v0.4; closures landed on tree/VM — see above.)
 Each needs a named consumer and a probe before it earns its place —
 the same "no dead code" discipline the workspace applies to libraries.
