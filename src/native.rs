@@ -899,7 +899,10 @@ struct Gen<'a> {
     /// and the walker node universe (variant name -> type).
     /// `None` until first computed; empty when no cycle exists.
     walker_adaptors: std::cell::RefCell<Option<BTreeSet<STy>>>,
-    walker_nodes: std::cell::RefCell<Option<BTreeMap<String, STy>>>,
+    /// Container types whose display routes through
+    /// `mgh_disp_walk` (registered by `str_helper_for`):
+    /// seeds for the walker node universe at emission time.
+    display_roots: std::cell::RefCell<BTreeSet<STy>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1041,7 +1044,7 @@ fn compile_to_rust(
         size_helpers: std::cell::RefCell::new(BTreeMap::new()),
         widenings: std::cell::RefCell::new(BTreeMap::new()),
         walker_adaptors: std::cell::RefCell::new(None),
-        walker_nodes: std::cell::RefCell::new(None),
+        display_roots: std::cell::RefCell::new(BTreeSet::new()),
     };
     for variants in codegen.enums.values() {
         for (_, payload) in variants {
@@ -1595,6 +1598,29 @@ impl<'a> Gen<'a> {
     /// on-demand helper for List/Option of non-scalar
     /// elements (scalar-element helpers live in the prelude).
     fn str_helper_for(&self, ty: &STy) -> Option<String> {
+        // Every container type displays through the budgeted
+        // iterative walker via a per-type wrapper
+        // (`mgh_dispw_*`, emitted in `walker_text`): the
+        // legacy helpers carry no render budgets, so tree
+        // elision (depth 512 / 10,000 nodes / ancestor
+        // cycles) would diverge on wide or deep values.
+        // Registering the type as a display root here seeds
+        // the walker universe; wrappers are emitted after
+        // generation from the registry snapshot. Scalars keep
+        // their inline/prelude renderings (a single node can
+        // never elide).
+        if matches!(
+            ty,
+            STy::List(_)
+                | STy::Map(_, _)
+                | STy::Record(_)
+                | STy::Enum(_)
+                | STy::Option(_)
+                | STy::Result(_, _)
+        ) {
+            self.display_roots.borrow_mut().insert(ty.clone());
+            return Some(format!("mgh_dispw_{}", helper_tag(ty)));
+        }
         fn stag(t: &STy) -> Option<&'static str> {
             match t {
                 STy::Int => Some("int"),
@@ -1838,14 +1864,17 @@ impl<'a> Gen<'a> {
     /// Compute (adaptor types, walker node universe). Adaptors
     /// are every type that can reach a payload cycle; the node
     /// universe is every container-ish type reachable from an
-    /// adaptor. Both empty when the program has no recursive
-    /// enum type. Seeds are enum payloads only: cycles exist
-    /// only through enum payload edges (a record shape alone
-    /// is a finite structural tree), payload traversal reaches
-    /// every cycle member — and depending only on the
-    /// immutable enum registry keeps the cached sets valid no
-    /// matter when during generation they are first computed
-    /// (record shapes register lazily during body generation).
+    /// adaptor or a display root. Adaptors are empty when the
+    /// program has no recursive enum type (the universe can
+    /// still be non-empty for display). Cycle seeds are enum
+    /// payloads only: cycles exist only through enum payload
+    /// edges (a record shape alone is a finite structural
+    /// tree), payload traversal reaches every cycle member —
+    /// and depending only on the immutable enum registry
+    /// keeps the cached adaptor set valid no matter when
+    /// during generation it is first computed (record shapes
+    /// and display roots register lazily during generation,
+    /// so the node universe is recomputed, never cached).
     fn compute_walker_sets(&self) -> (BTreeSet<STy>, BTreeMap<String, STy>) {
         let mut edges: BTreeMap<STy, Vec<STy>> = BTreeMap::new();
         let mut work: Vec<STy> = Vec::new();
@@ -1854,6 +1883,13 @@ impl<'a> Gen<'a> {
                 work.extend(payload.iter().cloned());
             }
         }
+        // Display roots (registered by `str_helper_for`) and
+        // on-demand display helper types seed the node
+        // universe for the display walker; they cannot be
+        // part of a cycle unless reachable from payloads, so
+        // adaptor computation is unaffected.
+        work.extend(self.display_roots.borrow().iter().cloned());
+        work.extend(self.display_helpers.borrow().values().cloned());
         while let Some(ty) = work.pop() {
             if edges.contains_key(&ty) {
                 continue;
@@ -1925,9 +1961,8 @@ impl<'a> Gen<'a> {
                 cyclic.extend(component);
             }
         }
-        if cyclic.is_empty() {
-            return (BTreeSet::new(), BTreeMap::new());
-        }
+        // (No early return on an empty cyclic set: the node
+        // universe is also seeded by display roots below.)
         // Adaptors: reverse-reachable to the cyclic set.
         let mut adaptors: BTreeSet<STy> = cyclic.clone();
         let mut stack: Vec<STy> = cyclic.into_iter().collect();
@@ -1940,10 +1975,13 @@ impl<'a> Gen<'a> {
                 }
             }
         }
-        // Node universe: forward-reachable from adaptors,
-        // container-ish types only (scalars are walker leaves).
+        // Node universe: forward-reachable from adaptors and
+        // display roots, container-ish types only (scalars
+        // are walker leaves).
         let mut universe: BTreeSet<STy> = BTreeSet::new();
         let mut stack: Vec<STy> = adaptors.iter().cloned().collect();
+        stack.extend(self.display_roots.borrow().iter().cloned());
+        stack.extend(self.display_helpers.borrow().values().cloned());
         let mut seen: BTreeSet<STy> = BTreeSet::new();
         while let Some(node) = stack.pop() {
             if !seen.insert(node.clone()) {
@@ -1985,15 +2023,13 @@ impl<'a> Gen<'a> {
         adaptors
     }
 
-    /// Walker node universe (variant name -> type); empty when
-    /// the program has no recursive enum type.
+    /// Walker node universe (variant name -> type); empty
+    /// when no cycle-reaching type is sized/compared and no
+    /// container is displayed. Recomputed per call (the
+    /// registries it reads grow during generation, so only
+    /// the enum-seeded adaptor set may be cached).
     fn walker_nodes(&self) -> BTreeMap<String, STy> {
-        if let Some(cached) = self.walker_nodes.borrow().as_ref() {
-            return cached.clone();
-        }
-        let nodes = self.compute_walker_sets().1;
-        *self.walker_nodes.borrow_mut() = Some(nodes.clone());
-        nodes
+        self.compute_walker_sets().1
     }
 
     fn node_variant(&self, ty: &STy) -> String {
@@ -2047,6 +2083,16 @@ impl<'a> Gen<'a> {
         out.push_str(&self.size_walk_text(&nodes));
         out.push_str(&self.disp_walk_text(&nodes));
         out.push_str(&self.eq_walk_text(&nodes));
+        // Per-type display wrappers (the funnel target of
+        // `str_helper_for` for every container type).
+        for ty in self.display_roots.borrow().iter() {
+            out.push_str(&format!(
+                "fn mgh_dispw_{}(v: &{}) -> String {{ mgh_disp_walk({}) }}\n",
+                helper_tag(ty),
+                ty.rust(),
+                self.node_expr(ty, "v")
+            ));
+        }
         out
     }
 

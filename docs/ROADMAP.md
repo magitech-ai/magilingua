@@ -356,18 +356,18 @@ ease. Nothing here is implied to exist today.
       generated binary runs its program on a 512 MiB-stack
       worker thread so dropping value chains deeper than a
       default stack survives (900k-deep build/drop pinned;
-      8 MiB counterfactual dies by signal). Documented
-      residual: display/equality depth and node budgets
-      reset where a walker is entered from a non-cycle
-      wrapper helper, so values nested past ~512 through
-      such wrappers render/compare deeper than the tree
-      walker before eliding/trapping. (Pre-existing,
-      unrelated: non-cycle container display helpers carry
-      no node budget, so a wide shared DAG (e.g. 20,000
-      references to one sublist) renders in full natively
-      where the tree walker elides past 10,000 nodes —
-      observed during this slice, unchanged by it; a
-      display-budget unification is its own atom.)
+      8 MiB counterfactual dies by signal).
+      Display-budget unification (2026-12-15): every
+      container type now displays through `mgh_disp_walk`
+      via per-type wrappers (`mgh_dispw_*`, registered at
+      the `str_helper_for` funnel), so render budgets are
+      engine-identical for non-recursive values too — a
+      20,000-reference shared DAG and a 20,000-element
+      scalar list render byte-identically (elision at
+      10,000 nodes) on tree/vm/native, and empty
+      float-keyed maps display `[]` natively (previously
+      no helper existed). Legacy display helpers remain
+      generated but unreachable through the funnel.
       Consumer:
       recursive-data programs (see `examples/exprtree.magilingua`,
       gate-smoked on all engines); probes: exact-output
