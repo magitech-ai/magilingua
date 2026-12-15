@@ -5182,6 +5182,131 @@ fn native_engine_recursive_enum_size_charge_boundary() {
 }
 
 #[test]
+fn native_display_budget_matches_tree() {
+    // Display elision (10,000-node budget) is engine-identical
+    // for non-recursive containers too: a wide shared DAG and
+    // a giant scalar list render byte-identically (tree
+    // elides past the budget; native routes all container
+    // display through the budgeted iterative walker).
+    let dir = TempDir::new("native-display-budget");
+    for (tag, src) in [
+        (
+            "wide-dag",
+            concat!(
+                "fn main() {\n",
+                "    let inner: List<Int> = [1, 2, 3]\n",
+                "    let mut outer: List<List<Int>> = []\n",
+                "    let mut i = 0\n",
+                "    while i < 20000 {\n",
+                "        push(outer, inner)\n",
+                "        i = i + 1\n",
+                "    }\n",
+                "    print(str(outer))\n",
+                "}\n",
+            ),
+        ),
+        (
+            "giant-scalar-list",
+            concat!(
+                "fn main() {\n",
+                "    let mut xs: List<Int> = []\n",
+                "    let mut i = 0\n",
+                "    while i < 20000 {\n",
+                "        push(xs, i)\n",
+                "        i = i + 1\n",
+                "    }\n",
+                "    print(str(xs))\n",
+                "}\n",
+            ),
+        ),
+        (
+            "float-keyed-empty-map",
+            "fn main() {\n    let m: Map<Float, Int> = [:]\n    print(str(m))\n    print(str(len(m)))\n}\n",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let mut outputs = Vec::new();
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            outputs.push(stdout(&output));
+        }
+        assert_eq!(outputs[0], outputs[1], "{tag}: vm diverges from tree");
+        assert_eq!(outputs[0], outputs[2], "{tag}: native diverges from tree");
+        if tag == "float-keyed-empty-map" {
+            assert_eq!(outputs[0], "[]\n0\n", "{tag}");
+        } else {
+            assert!(
+                outputs[0].contains('\u{2026}'),
+                "{tag}: expected budget elision"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_display_late_record_shape_no_renumber() {
+    // Walker node indices are positional in the final
+    // universe; emissions before late registrations must not
+    // bake them in. An adaptor record (cycle-reaching field)
+    // displayed alongside a second registered record shape
+    // (whose field types register display roots during
+    // emission) must not renumber the first record's node.
+    let dir = TempDir::new("native-display-renumber");
+    for (tag, src) in [
+        (
+            "adaptor-first",
+            concat!(
+                "enum E { V(E), N }\n",
+                "type R1 = { e: E }\n",
+                "type R2 = { xs: List<Int> }\n",
+                "fn main() {\n",
+                "    let r = R1(e: E.V(E.N))\n",
+                "    print(str(r))\n",
+                "}\n",
+            ),
+        ),
+        (
+            "adaptor-second",
+            concat!(
+                "enum E { V(E), N }\n",
+                "type R2 = { xs: List<Int> }\n",
+                "type R1 = { e: E }\n",
+                "fn main() {\n",
+                "    let r = R1(e: E.V(E.N))\n",
+                "    print(str(r))\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &["run", file.to_str().unwrap(), "--engine", engine],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag}/{engine}: {}",
+                stdout(&output)
+            );
+            assert_eq!(stdout(&output), "{ e: E.V(E.N) }\n", "{tag}/{engine}");
+            assert!(
+                !stdout(&output).contains("rustc failed"),
+                "{tag}/{engine} leaked a rustc dump"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_engine_deep_lists_and_none_singleton() {
     // Fully recursive list nesting up to the depth cap, and
     // [None] singleton literals (Option<Never> elements).
