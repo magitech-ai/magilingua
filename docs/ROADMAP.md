@@ -346,7 +346,15 @@ ease. Nothing here is implied to exist today.
       E0705 at the cap — never a rustc dump. Pinned by
       depth-64 native success (counterfactual: removing the
       attribute restores the E0320 dump and fails the test)
-      and depth-150 clean-failure tests.
+      and depth-150 clean-failure tests. Cost note (review
+      finding): rustc compile time on deep *literal* programs
+      grows superlinearly with nesting depth (~12 s at depth
+      64 with equality, ~54 s at depth 90, vs ~0.4 s at
+      depth 16; signature-only deep types stay ~0.6 s). The
+      parser bound caps the worst case and compilation
+      always terminates; programs nesting beyond ~64 deep
+      literals pay minutes-scale one-shot native compile
+      time as the accepted trade-off.
       Float-keys slice (2026-12-14): `Map<Float, …>` types are
       admitted (empty maps from signatures run; every key
       operation traps E0312 at runtime after the key charge,
