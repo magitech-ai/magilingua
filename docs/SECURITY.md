@@ -90,7 +90,17 @@ and protecting secrets the operator deliberately placed inside
    interpolation, string-literal match patterns, contracts, `?` propagation); contract `?` escapes
    that would change type mid-propagation fail closed with E0705;
    anything else fails closed with E0705 before any code is
-   generated. Generated code bakes in the same budgets and gates
+   generated. Recursive enum types are inside the subset:
+   types on or reaching a payload cycle evaluate charged
+   sizes, display, and equality through generated iterative
+   walkers that mirror the interpreters' bounded traversals
+   (depth-512 equality trap `E0607`, display elision, Rc-identity
+   size dedup), and the generated binary runs on a
+   large-stack worker thread so dropping deeply nested values
+   cannot overflow the default stack (depth beyond the
+   allocation budget's reach — millions of charged nodes —
+   remains a residual abort risk on the native engine only).
+   Generated code bakes in the same budgets and gates
    (checked arithmetic, step ticks, call-depth cap, io gate);
    trap codes/messages/spans match the interpreters. Trust
    boundary: the generated binary is host-trusted code compiled

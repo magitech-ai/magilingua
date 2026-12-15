@@ -339,10 +339,42 @@ ease. Nothing here is implied to exist today.
       implemented, completing the builtin surface on all
       three engines (gate smoke runs every example on
       tree/vm/native).
-      Recursive enum types (self- or mutually-recursive
-      payloads) fail closed E0705 at the registry gate:
-      codegen recursion over payload types would not
-      terminate.
+      Recursive-enum slice (2026-12-15): self- and
+      mutually-recursive enum types (directly or through
+      containers/records) run natively. Types on or reaching a
+      payload cycle route charged-size, display, and equality
+      through generated iterative walkers over a node universe
+      (`MgNode`), mirroring the tree walker's traversals
+      exactly: Rc-identity dedup for sizes (byte-exact charge
+      boundary pinned vs tree), depth-512/node-10,000/ancestor
+      elision for display, and left-to-right depth-first
+      equality with ptr_eq shortcuts and the E0607 trap past
+      depth 512 (identical code/message/span), including
+      trap-vs-false precedence for maps. Host codegen
+      recursion over payload types is visited-set guarded
+      (`need_size`, `need_widening`, `default_expr`). The
+      generated binary runs its program on a 512 MiB-stack
+      worker thread so dropping value chains deeper than a
+      default stack survives (900k-deep build/drop pinned;
+      8 MiB counterfactual dies by signal). Documented
+      residual: display/equality depth and node budgets
+      reset where a walker is entered from a non-cycle
+      wrapper helper, so values nested past ~512 through
+      such wrappers render/compare deeper than the tree
+      walker before eliding/trapping. (Pre-existing,
+      unrelated: non-cycle container display helpers carry
+      no node budget, so a wide shared DAG (e.g. 20,000
+      references to one sublist) renders in full natively
+      where the tree walker elides past 10,000 nodes —
+      observed during this slice, unchanged by it; a
+      display-budget unification is its own atom.)
+      Consumer:
+      recursive-data programs (see `examples/exprtree.magilingua`,
+      gate-smoked on all engines); probes: exact-output
+      shape matrix (self/mutual/container/record/map),
+      600-deep elision byte-equality, 100k/900k build-pop-drop,
+      E0607 and false-before-trap precedence, cyclic-value
+      elision, assert_eq message identity.
       Budgets are baked into the generated code (checked
       arithmetic, step ticks per op/call/loop-head, call-depth
       counter, io gate); trap codes/messages/spans match the
@@ -354,7 +386,7 @@ ease. Nothing here is implied to exist today.
       plus `native_engine_*` tests and a differential fuzz
       harness (`differential_engines_agree`). The subset is
       complete for the current grammar modulo the documented
-      boundaries above (recursive enums, container depth > 16,
+      boundaries above (container depth > 16,
       variable-carried widening that would rebuild List/Map
       containers at escaping sites, configured library hosts);
       each expansion slice above landed with its own runtime

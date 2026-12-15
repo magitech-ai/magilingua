@@ -1,0 +1,48 @@
+## Arithmetic expression trees over a recursive enum: evaluation,
+## depth, and rendering recurse through the payload tree. The same
+## program runs on every engine (tree, vm, native). Run it with:
+##   magilingua run examples/exprtree.magilingua --engine native
+enum Expr {
+    Num(Int),
+    Add(Expr, Expr),
+    Mul(Expr, Expr),
+}
+
+fn eval(e: Expr) -> Int {
+    match e {
+        Expr.Num(n) => n,
+        Expr.Add(a, b) => eval(a) + eval(b),
+        Expr.Mul(a, b) => eval(a) * eval(b),
+    }
+}
+
+fn depth(e: Expr) -> Int {
+    match e {
+        Expr.Num(_) => 0,
+        Expr.Add(a, b) => 1 + max(depth(a), depth(b)),
+        Expr.Mul(a, b) => 1 + max(depth(a), depth(b)),
+    }
+}
+
+fn show(e: Expr) -> Str {
+    match e {
+        Expr.Num(n) => f"num({n})",
+        Expr.Add(a, b) => f"add({show(a)}, {show(b)})",
+        Expr.Mul(a, b) => f"mul({show(a)}, {show(b)})",
+    }
+}
+
+fn main() {
+    let t = Expr.Add(Expr.Mul(Expr.Num(2), Expr.Num(3)), Expr.Num(4))
+    print(str(eval(t)))
+    print(str(depth(t)))
+    print(show(t))
+    print(str(t))
+    print(str(t == Expr.Add(Expr.Mul(Expr.Num(2), Expr.Num(3)), Expr.Num(4))))
+    let mut xs: List<Expr> = []
+    push(xs, t)
+    match pop(xs) {
+        Option.Some(e) => print(str(eval(e))),
+        Option.None => print("empty"),
+    }
+}
