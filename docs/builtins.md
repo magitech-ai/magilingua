@@ -92,7 +92,10 @@ or 10,000 rendered nodes, subtrees elide to `…`.
   A match may be the sole statement of a block arm, e.g.
   `Option.Some(n) => { match get(m, k) { Option.Some(cur) => set(m, k, cur + n), Option.None => set(m, k, n), } },`.
 - Wildcard payloads discard the value: `Result.Err(_)`,
-  `Option.Some(_)`; bare `_` is the catch-all arm.
+  `Option.Some(_)`; bare `_` is the catch-all arm. Each payload
+  slot can be discarded independently (`Tree.Node(_, _, _)`).
+  Bindings named with a leading `_` (e.g. `_v`, `_unused`) are
+  exempt from the unused-binding warning (W0001).
 - `sort_by` comparators return true when the first argument
   should come first: ascending is `fn(a, b) -> Bool { a < b }`;
   composite keys chain conditions (length first, then value):

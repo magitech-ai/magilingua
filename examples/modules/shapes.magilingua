@@ -1,0 +1,17 @@
+## Shapes library: imported by main.magilingua via a namespace.
+## Run the pair with: magilingua run examples/modules/main.magilingua
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Shape.Circle(r) => 3 * r * r,
+        Shape.Rect(w, h) => w * h,
+    }
+}
+
+fn helper() -> Int {
+    40
+}
