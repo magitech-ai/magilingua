@@ -89,6 +89,14 @@ or 10,000 rendered nodes, subtrees elide to `…`.
 - Indexed assignment works: `xs[i] = v`, `m[k] = v`
   (target must be a mutable binding's container).
 - Match arms may be blocks: `Result.Ok(v) => { ... },`.
+  A match may be the sole statement of a block arm, e.g.
+  `Option.Some(n) => { match get(m, k) { Option.Some(cur) => set(m, k, cur + n), Option.None => set(m, k, n), } },`.
+- Wildcard payloads discard the value: `Result.Err(_)`,
+  `Option.Some(_)`; bare `_` is the catch-all arm.
+- `sort_by` comparators return true when the first argument
+  should come first: ascending is `fn(a, b) -> Bool { a < b }`;
+  composite keys chain conditions (length first, then value):
+  `sort_by(words, fn(a: Str, b: Str) -> Bool { if len(a) < len(b) { true } else if len(a) > len(b) { false } else { a < b } })`.
 - In `let` bindings, empty containers need an annotation
   (inference cannot guess the element type):
   `let mut xs: List<Int> = []`, `let mut m: Map<Str, Int> = [:]`.
