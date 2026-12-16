@@ -8,7 +8,9 @@ APIs until 1.0.0.
 ## [0.2.0] - 2026-12-16
 
 Pilot-driven surface additions (agent soak findings), published to
-crates.io. No breaking changes since 0.1.0.
+crates.io. No breaking changes for language/CLI users since 0.1.0
+(library `Type`/`Value` gain the `Json` variant, permitted under
+pre-1.0 minor-version terms).
 
 ### Added
 

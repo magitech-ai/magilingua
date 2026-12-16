@@ -7,6 +7,6 @@ license = "MIT"
 repository = "https://github.com/magitech-ai/magilingua"
 readme = "README.md"
 keywords = ["programming-language", "interpreter", "compiler", "ai-agents"]
-categories = ["command-line-utilities", "compilers", "interpreters"]
+categories = ["command-line-utilities", "compilers", "parser-implementations"]
 
 [dependencies]
