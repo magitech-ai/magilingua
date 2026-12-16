@@ -17,20 +17,24 @@ ease. Nothing here is implied to exist today.
       postfix chains (100-operation cap)/types/blocks/else-if/interpolation
       now produce `E0208`/`E0102` diagnostics);
       counterfactual: removing the guards makes the harness abort.
-      libFuzzer/cargo-fuzz deferred — needs nightly + a sys crate,
-      against the zero-dependency rule; revisit if a consumer named
-      nightly toolchain coverage appears. Feasibility probe
-      (2026-12-15): the workspace has only the stable toolchain
-      installed (`rustup toolchain list` shows stable only;
-      `cargo fuzz` absent), and cargo-fuzz additionally needs
-      the external `libfuzzer-sys` crate — so adoption requires
-      an explicit toolchain+dependency decision (installing a
-      nightly toolchain and vendoring/approving the sys crate),
-      not just code. An opt-in `fuzz/` harness behind a
-      dev-dependency would keep the shipped crate
-      zero-dependency, but the nightly requirement itself is
-      the decision; the deterministic in-repo harness above
-      remains the coverage mechanism until then.
+      libFuzzer harness (2026-12-15, opt-in): feasibility
+      probe found only the stable toolchain installed and
+      `cargo fuzz` absent, with `libfuzzer-sys` an external
+      crate — so the harness lives in a detached `fuzz/`
+      crate (own `[workspace]`, never built by stable
+      gates/CI; the shipped crate stays zero-dependency).
+      One target (`magilingua_fuzz`) drives load/check,
+      formatter idempotence, describe, and small-budget
+      tree/VM runs (native excluded — covered by the
+      differential harness). Campaigns are local, nightly
+      only: `RUSTUP_TOOLCHAIN=nightly cargo fuzz run
+      magilingua_fuzz` from `fuzz/` after seeding the corpus
+      from `fuzz/corpus/` + `examples/`. First campaigns
+      clean (85k+ coverage-guided runs, no crashes;
+      injected-panic counterfactual detected as a crash
+      artifact). The deterministic harness above remains the
+      CI coverage mechanism; libFuzzer is the deeper,
+      on-demand sweep.
 - [x] TOCTOU-safe path resolution (dirfd-relative opens on Linux):
       component-by-component walk anchored to open directory fds via
       `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW` on every component
