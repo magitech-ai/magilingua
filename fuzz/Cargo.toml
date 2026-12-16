@@ -1,0 +1,33 @@
+# Coverage-guided fuzz harness (opt-in, nightly only).
+#
+# This crate is deliberately detached from the workspace and
+# is not built by stable gates/CI: it needs a nightly
+# toolchain plus libFuzzer (`cargo fuzz`, see
+# https://github.com/rust-fuzz/cargo-fuzz). The shipped
+# `magilingua` crate stays zero-dependency; everything here
+# is development-only tooling.
+
+[package]
+name = "magilingua-fuzz"
+version = "0.0.0"
+authors = ["Magitech"]
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.magilingua]
+path = ".."
+
+[profile.dev]
+debug = 0
+
+[workspace]
+
+[[bin]]
+name = "magilingua_fuzz"
+path = "fuzz_targets/magilingua_fuzz.rs"
