@@ -104,11 +104,16 @@ enum STy {
     Result(Box<STy>, Box<STy>),
     /// Closure value: `Rc<MgFn_<sig>>` dispatching to the
     /// per-site generated functions (see `lambda_text`).
-    /// `effects` travels with the type for call-site gating.
+    /// Identity is params+ret only: effect sets are a
+    /// checker-level contract (gating in generated code is
+    /// per-body-builtin at identical spans), so sigs differing
+    /// only in effects share one dispatch enum — representing
+    /// effects here made them distinct registry/walker types
+    /// and double-emitted `MgFn_<sig>` (E0428, PR #73 review
+    /// follow-up).
     Fn {
         params: Vec<STy>,
         ret: Box<STy>,
-        effects: std::collections::BTreeSet<Effect>,
     },
 }
 
@@ -573,11 +578,7 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             Some(e) if nested_elem_ok(&e) => Some(STy::Option(Box::new(e))),
             _ => None,
         },
-        Type::Fn {
-            params,
-            ret,
-            effects,
-        } => {
+        Type::Fn { params, ret, .. } => {
             let mut sty_params = Vec::with_capacity(params.len());
             for param in params {
                 sty_params.push(subset_ty(param)?);
@@ -585,7 +586,6 @@ fn subset_ty(ty: &Type) -> Option<STy> {
             Some(STy::Fn {
                 params: sty_params,
                 ret: Box::new(subset_ty(ret)?),
-                effects: effects.clone(),
             })
         }
         _ => None,
@@ -649,12 +649,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             out.sort_by(|a, b| a.0.cmp(&b.0));
             Some(STy::Record(out))
         }
-        TypeExpr::Fn {
-            params,
-            ret,
-            effects,
-            ..
-        } => {
+        TypeExpr::Fn { params, ret, .. } => {
             let mut sty_params = Vec::with_capacity(params.len());
             for param in params {
                 sty_params.push(typeexpr_to_sty(param, checked)?);
@@ -662,10 +657,6 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             Some(STy::Fn {
                 params: sty_params,
                 ret: Box::new(typeexpr_to_sty(ret, checked)?),
-                effects: effects
-                    .iter()
-                    .filter_map(|name| Effect::parse(name))
-                    .collect(),
             })
         }
     }
@@ -1024,10 +1015,8 @@ fn cap_struct_name(site_idx: usize) -> String {
 /// Never called before initializers overwrite it (and
 /// unreachable from checked programs otherwise).
 fn dummy_lambda_site(sig: STy) -> LambdaSite {
-    let (params, effects) = match &sig {
-        STy::Fn {
-            params, effects, ..
-        } => (params.clone(), effects.clone()),
+    let params = match &sig {
+        STy::Fn { params, .. } => params.clone(),
         _ => unreachable!("dummy site built only for fn sigs"),
     };
     let span = Span::point(usize::MAX);
@@ -1045,8 +1034,8 @@ fn dummy_lambda_site(sig: STy) -> LambdaSite {
             })
             .collect(),
         ret: None,
-        effects: Some(effects.iter().map(|e| e.to_string()).collect()),
-        effect_spans: vec![span; effects.len()],
+        effects: Some(Vec::new()),
+        effect_spans: Vec::new(),
         body: Block {
             stmts: Vec::new(),
             tail: Some(Box::new(Expr::new(
@@ -1199,17 +1188,9 @@ fn collect_lambda_sites(program: &Program, checked: &Checked) -> Vec<LambdaSite>
                     Some(te) => typeexpr_to_sty(te, checked)?,
                     None => STy::Nil,
                 };
-                let effects: std::collections::BTreeSet<Effect> = decl
-                    .effects
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter_map(|name| Effect::parse(name))
-                    .collect();
                 Some(STy::Fn {
                     params,
                     ret: Box::new(ret),
-                    effects,
                 })
             })();
             LambdaSite {
@@ -6601,12 +6582,7 @@ impl<'a> FnGen<'a> {
         span: Span,
         operand_ctx: Ctx,
     ) -> Result<(String, STy), Trap> {
-        let STy::Fn {
-            params,
-            ret,
-            effects,
-        } = ty
-        else {
+        let STy::Fn { params, ret } = ty else {
             return Err(self.unsupported("calling a non-closure value", span));
         };
         if args.len() != params.len() {
@@ -6641,7 +6617,6 @@ impl<'a> FnGen<'a> {
         let sig = STy::Fn {
             params: params.to_vec(),
             ret: ret.clone(),
-            effects: effects.clone(),
         };
         self.g.register_fn_sigs(&sig);
         let tag = helper_tag(&sig);

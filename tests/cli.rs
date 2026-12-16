@@ -7298,3 +7298,93 @@ fn sort_by_alloc_budget_checked_inside_comparator() {
         );
     }
 }
+#[test]
+fn native_mixed_effect_fn_sigs() {
+    // Regression (found in PR #73 review): two `fn` sigs
+    // differing only in effects share one params+ret shape.
+    // Native identity used to include effects, so both
+    // registered and emitted `MgFn_<sig>` (and display/size
+    // helpers) twice — rustc E0428 fail-closed as E0705 — and
+    // mixed-effect equality failed to unify. STy::Fn no
+    // longer carries effects (checker-level only); all
+    // three cases must run identically on every engine.
+    let dir = TempDir::new("native-mixed-effect-sigs");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "mixed-calls",
+            concat!(
+                "fn main() effects(io) {\n",
+                "    let pure = fn(a: Int, b: Int) -> Bool { a < b }\n",
+                "    let noisy = fn(a: Int, b: Int) -> Bool effects(io) {\n",
+                "        print(\"x\")\n",
+                "        a < b\n",
+                "    }\n",
+                "    print(str(pure(2, 1)))\n",
+                "    print(str(noisy(1, 2)))\n",
+                "}\n"
+            ),
+            "false\nx\ntrue\n",
+        ),
+        (
+            "mixed-sort-by",
+            concat!(
+                "fn main() effects(io) {\n",
+                "    let asc = fn(a: Int, b: Int) -> Bool { a < b }\n",
+                "    let desc = fn(a: Int, b: Int) -> Bool effects(io) {\n",
+                "        print(\"d\")\n",
+                "        a > b\n",
+                "    }\n",
+                "    print(str(sort_by([1, 3, 2], asc)))\n",
+                "    print(str(sort_by([1, 3, 2], desc)))\n",
+                "}\n"
+            ),
+            "[1, 2, 3]\nd\nd\nd\nd\n[3, 2, 1]\n",
+        ),
+        (
+            "mixed-display-globals-eq",
+            concat!(
+                "let gp: fn(Int, Int) -> Bool = fn(a: Int, b: Int) -> Bool { a < b }\n",
+                "let gn: fn(Int, Int) -> Bool effects(io) = fn(a: Int, b: Int) -> Bool effects(io) {\n",
+                "    print(\"g\")\n",
+                "    a > b\n",
+                "}\n",
+                "fn main() effects(io) {\n",
+                "    let pure = fn(a: Int, b: Int) -> Bool { a < b }\n",
+                "    let noisy = fn(a: Int, b: Int) -> Bool effects(io) {\n",
+                "        print(\"x\")\n",
+                "        a < b\n",
+                "    }\n",
+                "    print(str(pure))\n",
+                "    print(str(noisy))\n",
+                "    print(str(gp(1, 2)))\n",
+                "    print(str(gn(1, 2)))\n",
+                "    print(str(pure == noisy))\n",
+                "}\n"
+            ),
+            "fn\nfn\ntrue\ng\nfalse\nfalse\n",
+        ),
+    ];
+    for (tag, src, expected) in cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &[
+                    "run",
+                    file.to_str().unwrap(),
+                    "--engine",
+                    engine,
+                    "--allow",
+                    "io",
+                ],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag} {engine}: {} {}",
+                stdout(&output),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(stdout(&output), *expected, "{tag} {engine}");
+        }
+    }
+}

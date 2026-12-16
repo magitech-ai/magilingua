@@ -308,6 +308,19 @@ ease. Nothing here is implied to exist today.
       `sort_by_all_engines`, `sort_by_comparator_trap`,
       `sort_by_checker_effects_and_errors`; ordering-swap
       counterfactual verified failing.
+  - [x] Native mixed-effect `fn` sigs (2026-12-16, bugfix):
+      two closure sigs differing only in effects double-emitted
+      `MgFn_<sig>` (rustc E0428, fail-closed E0705) and failed
+      to unify for equality. `STy::Fn` no longer carries
+      effects — native identity is params+ret (effects remain a
+      checker-level contract; generated gating is per-body
+      builtin) — so dispatch enums, walker converters, and
+      size/display helpers dedup by shape. Found in the PR #73
+      review (mixed-effect `sort_by` comparators expose it;
+      reproduces with plain closure calls on the pre-fix base).
+      Probe: `native_mixed_effect_fn_sigs` (mixed calls,
+      mixed-effect comparators, display/globals/equality);
+      pre-fix `native.rs` verified failing.
 
 ## v0.5 — native backend
 
