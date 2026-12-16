@@ -7178,3 +7178,123 @@ fn sort_by_checker_effects_and_errors() {
         assert!(all.contains(needle), "{tag}: {all}");
     }
 }
+
+#[test]
+fn sort_by_trap_preserves_comparator_output() {
+    // Regression (PR #73 blocker 1): the VM ran each comparator
+    // on a child VM and merged its output only on success, so
+    // prints from the trapping call vanished on VM only. The
+    // merge now happens on the error path too; stdout (incl.
+    // the cmp#3 line printed just before panic) must be
+    // byte-identical on all engines. The comparison sequence
+    // is std sort_by's, identical across engines by design.
+    let dir = TempDir::new("sort-by-trap-output");
+    let file = dir.write(
+        "trap.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut calls: List<Int> = []\n",
+            " let cmp = fn(a: Int, b: Int) -> Bool {\n",
+            "  push(calls, len(calls) + 1)\n",
+            "  let n = len(calls)\n",
+            "  print(f\"cmp#{n} {a} {b}\")\n",
+            "  if n == 3 {\n",
+            "   panic(\"boom\")\n",
+            "  }\n",
+            "  a < b\n",
+            " }\n",
+            " print(str(sort_by([5, 3, 8, 1], cmp)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        // stdout() also carries the trap diagnostic here; the
+        // comparator prints are the exact prefix on all engines.
+        assert!(
+            stdout(&output).starts_with("cmp#1 3 5\ncmp#2 8 5\ncmp#3 5 8\n"),
+            "{engine}: {}",
+            stdout(&output)
+        );
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0605"), "{engine}: {all}");
+        assert!(all.contains("boom"), "{engine}: {all}");
+    }
+}
+
+#[test]
+fn sort_by_alloc_budget_checked_inside_comparator() {
+    // Regression (PR #73 blocker 2): the VM child started its
+    // alloc counter at 0, so a comparator crossing --max-memory
+    // ran to completion (extra prints/effects) before a merge
+    // recheck trapped at the sort_by span with inflated bytes.
+    // Counters are now inherited, so the trap fires inside the
+    // comparator at the concat span with identical charged
+    // bytes on all engines (8633 is the deliberate pin; update
+    // it only with an accounting-model change).
+    let dir = TempDir::new("sort-by-alloc-budget");
+    let file = dir.write(
+        "alloc.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut calls: List<Int> = []\n",
+            " let cmp = fn(a: Int, b: Int) -> Bool {\n",
+            "  push(calls, len(calls) + 1)\n",
+            "  print(f\"cmp#{len(calls)} {a} {b}\")\n",
+            "  let mut s = \"x\"\n",
+            "  let mut i = 0\n",
+            "  while i < 12 {\n",
+            "   s = s + s\n",
+            "   i = i + 1\n",
+            "  }\n",
+            "  a < b\n",
+            " }\n",
+            " print(str(sort_by([5, 3, 8, 1, 9, 2], cmp)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+                "--max-memory",
+                "5000",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        let out = stdout(&output);
+        assert!(out.starts_with("cmp#1 3 5\n"), "{engine}: {out}");
+        assert!(!out.contains("cmp#2"), "{engine}: {out}");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0704"), "{engine}: {all}");
+        assert!(
+            all.contains("(8633 bytes charged, limit 5000)"),
+            "{engine}: {all}"
+        );
+    }
+}

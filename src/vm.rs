@@ -1601,14 +1601,17 @@ impl<'a> Vm<'a> {
     }
 
     /// Run one `sort_by` comparator call on a child VM sharing
-    /// this VM's compiled program and policy (fresh frames,
-    /// inherited depth/RNG/globals), then merge steps, alloc,
-    /// output, RNG, and globals back. The parent VM is suspended
-    /// inside `execute_builtin`, so merging globals wholesale
-    /// cannot lose concurrent writes. Merged counters are
-    /// re-checked against the budgets with the shared helpers,
-    /// so a comparator cannot spend budget the parent never
-    /// sees counted.
+    /// this VM's compiled program and policy (fresh frames),
+    /// then merge steps, alloc, output, RNG, and globals back.
+    /// The child inherits the parent's counters and depth, so
+    /// budget traps fire *inside* the comparator at the same
+    /// spans/messages as the tree walker (never after extra
+    /// side effects ran past the crossing) — review blockers
+    /// on PR #73. The merge happens on the error path too: a
+    /// trapping comparator's already-printed output must not
+    /// vanish. The parent is suspended inside `execute_builtin`
+    /// for the whole call, so taking its output/globals into
+    /// the child and assigning them back cannot lose writes.
     fn call_less_child(
         &mut self,
         less: &Value,
@@ -1626,16 +1629,20 @@ impl<'a> Vm<'a> {
         let mut child = Vm::new(Rc::clone(&self.compiled), self.policy);
         child.depth_count = self.depth_count;
         child.rng_state = self.rng_state;
-        child.globals = self.globals.clone();
-        child.call_closure(less.clone(), vec![a.clone(), b.clone()], span)?;
-        let result = child.execute()?;
-        self.steps += child.steps;
-        self.alloc_bytes += child.alloc_bytes;
-        self.output.push_str(&child.output);
+        child.steps = self.steps;
+        child.alloc_bytes = self.alloc_bytes;
+        child.output = std::mem::take(&mut self.output);
+        child.globals = std::mem::take(&mut self.globals);
+        let result = (|| {
+            child.call_closure(less.clone(), vec![a.clone(), b.clone()], span)?;
+            child.execute()
+        })();
+        self.steps = child.steps;
+        self.alloc_bytes = child.alloc_bytes;
         self.rng_state = child.rng_state;
+        self.output = child.output;
         self.globals = child.globals;
-        tick_step(&mut self.steps, self.policy.max_steps, span).map_err(Control::Trap)?;
-        charge_bytes(&mut self.alloc_bytes, self.policy.max_alloc_bytes, 0, span)?;
+        let result = result?;
         match result {
             Value::Bool(v) => Ok(v),
             _ => Err(Control::Trap(Trap::new(

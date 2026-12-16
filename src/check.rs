@@ -2924,12 +2924,18 @@ impl<'a> Checker<'a> {
                                         args[1].value.span,
                                     );
                                 }
+                                // Mirror closure calls: an arity
+                                // error above skips propagation (no
+                                // E0403 pile-on); signature type
+                                // errors do not.
+                                let site = match &args[1].value.kind {
+                                    ExprKind::Lambda(_) => {
+                                        Some(Self::lambda_key(args[1].value.span))
+                                    }
+                                    _ => None,
+                                };
+                                self.propagate_call_effects(effects, &site, args[1].value.span);
                             }
-                            let site = match &args[1].value.kind {
-                                ExprKind::Lambda(_) => Some(Self::lambda_key(args[1].value.span)),
-                                _ => None,
-                            };
-                            self.propagate_call_effects(effects, &site, args[1].value.span);
                         }
                         Type::Never => {}
                         other => {
