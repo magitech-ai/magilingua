@@ -7,7 +7,7 @@ fn load_greeting(path: Str) -> Result<Str, Str> effects(fs) {
     read_file(path)
 }
 
-fn main() {
+fn main() effects(io, fs) {
     match load_greeting("data.txt") {
         Result.Ok(text) => print(f"config: {trim(text)}"),
         Result.Err(e) => print(f"missing config: {e}"),

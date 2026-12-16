@@ -1,8 +1,8 @@
-## Word frequency over a few lines, with named helpers only.
-## This is the supported pattern in place of closures/callbacks:
-## small top-level functions with declared types and contracts,
-## composed with loops (see docs/DESIGN.md, "No first-class
-## functions"). Run it with:
+## Word frequency over a few lines, with named helpers.
+## (Closures also exist — `fn` types with effect sets and
+## by-value captures; see docs/DESIGN.md. Named helpers remain
+## the clearest shape for straight-line counting logic.)
+## Run it with:
 ##   magilingua run examples/wordcount.magilingua
 fn count_words(lines: List<Str>) -> Map<Str, Int> {
     let mut counts: Map<Str, Int> = [:]
