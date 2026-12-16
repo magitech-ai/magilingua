@@ -6968,6 +6968,43 @@ impl<'a> FnGen<'a> {
                 };
                 Ok((expr, charge))
             }
+            Builtin::Sort => {
+                if args.len() != 1 {
+                    return Err(self.unsupported("`sort` with this arity (native subset)", span));
+                }
+                let (ae, aty) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let inner = match &aty {
+                    STy::List(inner) if matches!(**inner, STy::Int | STy::Float | STy::Str) => {
+                        (**inner).clone()
+                    }
+                    _ => {
+                        return Err(
+                            self.unsupported("`sort` of unsupported type (native subset)", span)
+                        );
+                    }
+                };
+                let xt = self.fresh("xs");
+                let yt = self.fresh("ys");
+                let elem_rust = inner.rust();
+                let sort_stmt = match &inner {
+                    STy::Float => format!(
+                        "if {yt}.iter().any(|v| v.is_nan()) {{ return Err(MgTrap::coded({E0611:?}, \"`sort` cannot compare its arguments\", {s}, {e}, None)); }} {yt}.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));"
+                    ),
+                    _ => format!("{yt}.sort_unstable();"),
+                };
+                let charge = match &inner {
+                    STy::Str => {
+                        format!("16 + {yt}.iter().map(|v| 24 + v.len() as u64).sum::<u64>()")
+                    }
+                    _ => format!("16 + 24 * {yt}.len() as u64"),
+                };
+                Ok((
+                    format!(
+                        "{{ let {xt} = {ae}; let mut {yt}: Vec<{elem_rust}> = {xt}.borrow().clone(); for _ in 0..{yt}.len() {{ mgh_tick(st, {s}, {e})?; }} {sort_stmt} mgh_charge(st, {charge}, {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({yt})) }}"
+                    ),
+                    STy::List(Box::new(inner)),
+                ))
+            }
             Builtin::Panic => {
                 let (ae, aty) = one_arg(self)?;
                 let at = self.fresh("a");

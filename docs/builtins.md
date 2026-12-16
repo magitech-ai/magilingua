@@ -37,6 +37,7 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | `abs` | `abs(n: Int) -> Int` (`abs(x: Float) -> Float`) | — | Int overflow traps E0601. |
 | `min` / `max` | `min(a: T, b: T) -> T` (Int/Float only) | — | Same-type operands; `Str` is rejected by the checker (use `<` directly). |
 | `range` | `range(a: Int, b: Int) -> List<Int>` | — | Materializes `[a, b)`; `for i in range(a, b)` is lazy. |
+| `sort` | `sort(xs: List<T>) -> List<T>` (T = Int/Float/Str) | — | Returns a new ascending list; the input is unchanged. Float NaN traps E0611. |
 | `assert` | `assert(cond: Bool) -> Nil` | — | Traps E0503 with a fixed message. |
 | `assert_eq` | `assert_eq(a: T, b: T) -> Nil` | — | Operands must have joinable (compatible) types, else E0302. Traps E0503 with rendered operands. |
 | `panic` | `panic(msg: Str) -> Never` | — | Traps E0605; usable in any expression position. |

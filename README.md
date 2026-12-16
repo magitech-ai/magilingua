@@ -188,7 +188,7 @@ map `[:]`. String interpolation: `f"hi {name}"` with `{{`/`}}` escapes.
 Built-ins: `print`, `str`, `type_of`, `len`, `push`, `pop`, `get`, `set`,
 `keys`, `has`, `join`, `split`, `trim`, `contains`, `starts_with`,
 `ends_with`, `chars`, `parse_int`, `parse_float`, `abs`, `min`, `max`,
-`range`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
+`range`, `sort`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
 `rand_int`, `read_file`, `write_file`. Signatures and semantics:
 [docs/builtins.md](docs/builtins.md).
 

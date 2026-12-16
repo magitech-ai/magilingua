@@ -6390,3 +6390,95 @@ fn deep_value_teardown_completes() {
     );
     assert_eq!(stdout(&output), "done\n");
 }
+
+#[test]
+fn sort_builtin_all_engines() {
+    // `sort` returns a new ascending list for List<Int>/Float/Str
+    // on all three engines; the input list is unchanged.
+    let dir = TempDir::new("sort-builtin");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let xs = [3, 1, 2, 1]\n",
+            " print(str(sort(xs)))\n",
+            " print(str(xs))\n",
+            " print(str(sort([2.5, 1.5, -0.5])))\n",
+            " print(str(sort([\"banana\", \"apple\", \"cherry\"])))\n",
+            " let empty: List<Int> = []\n",
+            " print(str(sort(empty)))\n",
+            " print(str(sort([7])))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(output.status.success(), "{engine}: {}", stdout(&output));
+        assert_eq!(
+            stdout(&output),
+            "[1, 1, 2, 3]\n[3, 1, 2, 1]\n[-0.5, 1.5, 2.5]\n[\"apple\", \"banana\", \"cherry\"]\n[]\n[7]\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn sort_checker_and_nan_errors() {
+    let dir = TempDir::new("sort-errors");
+    // Element types without an ordering usable by sort, and
+    // non-list arguments, are checker errors naming the builtin.
+    for (tag, src) in [
+        (
+            "bool-list",
+            "fn main() { print(str(sort([true, false]))) }\n",
+        ),
+        ("non-list", "fn main() { print(str(sort(3))) }\n"),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(&["check", file.to_str().unwrap()], dir.path());
+        assert!(!output.status.success(), "{tag} must not check");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0302"), "{tag}: {all}");
+        assert!(all.contains("`sort` expects"), "{tag}: {all}");
+    }
+    // NaN has no partial order: sort traps E0611 on every engine,
+    // matching the `<` operator's NaN behavior.
+    let file = dir.write(
+        "nan.magilingua",
+        "fn main() effects(io) {\n let inf = 1e308 * 10.0\n let nan = inf - inf\n print(str(sort([nan, 1.0])))\n}\n",
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0611"), "{engine}: {all}");
+    }
+}
