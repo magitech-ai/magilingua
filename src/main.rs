@@ -17,7 +17,7 @@ use magilingua::json::Json;
 use magilingua::runtime::{Engine, Policy, run_main, run_test};
 use magilingua::{Loaded, describe_json, interface_hash, load, parse_effects, render_diagnostics};
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "\
 magilingua — an agent-native programming language

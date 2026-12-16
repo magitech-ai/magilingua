@@ -1,6 +1,13 @@
 [package]
 name = "magilingua"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "An agent-native programming language: capability effects, contracts, and checked budgets as language semantics"
+license = "MIT"
+repository = "https://github.com/magitech-ai/magilingua"
+homepage = "https://github.com/magitech-ai/magilingua"
+readme = "README.md"
+keywords = ["programming-language", "interpreter", "compiler", "ai-agents"]
+categories = ["command-line-utilities", "compilers", "interpreters"]
 
 [dependencies]

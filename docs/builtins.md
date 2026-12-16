@@ -18,7 +18,7 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | `print` | `print(s: Str) -> Nil` | io | Adds a trailing newline. Non-Str is a checker error; use `str(x)` first. |
 | `str` | `str(x: Any) -> Str` | — | Display rendering (see below). |
 | `type_of` | `type_of(x: Any) -> Str` | — | Rendered type label: `"Int"`, `"List<Int>"` (bare `"List"` when empty), the enum name for enum values, `"Fn"`, … |
-| `len` | `len(x: Str \| List<T> \| Map<K,V>) -> Int` | — | Str counts characters, not bytes. |
+| `len` | `len(x: Str \| List<T> \| Map<K,V>) -> Int` | — | Str counts Unicode scalar values, not bytes. |
 | `push` | `push(xs: List<T>, v: T) -> Nil` | — | Mutates in place (shared). |
 | `pop` | `pop(xs: List<T>) -> Option<T>` | — | `None` when empty. |
 | `get` | `get(m: Map<K,V>, k: K) -> Option<V>` | — | Maps only; use `xs[i]` for lists. |
