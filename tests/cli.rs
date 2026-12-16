@@ -7045,3 +7045,256 @@ fn json_constructor_depth_walk_is_charged() {
         assert!(all.contains("E0701"), "{engine}: {all}");
     }
 }
+
+#[test]
+fn sort_by_all_engines() {
+    let dir = TempDir::new("sort-by-builtin");
+    let file = dir.write("prog.magilingua",
+        concat!(
+            "type Item = { key: Int, tag: Str }\n",
+            "fn main() effects(io) {\n",
+            "    let words = [\"banana\", \"fig\", \"cherry\", \"apple\", \"kiwi\", \"plum\"]\n",
+            "    print(str(sort_by(words, fn(a: Str, b: Str) -> Bool { if len(a) < len(b) { true } else if len(a) > len(b) { false } else { a < b } })))\n",
+            "    print(str(words))\n",
+            "    let less_len = fn(a: Str, b: Str) -> Bool { len(a) < len(b) }\n",
+            "    print(str(sort_by(words, less_len)))\n",
+            "    let items = [Item(key: 2, tag: \"b\"), Item(key: 1, tag: \"a1\"), Item(key: 1, tag: \"a2\"), Item(key: 2, tag: \"b2\")]\n",
+            "    print(str(sort_by(items, fn(a: Item, b: Item) -> Bool { a.key < b.key })))\n",
+            "    let noisy = fn(a: Int, b: Int) -> Bool {\n",
+            "        print(f\"cmp {a} {b}\")\n",
+            "        a < b\n",
+            "    }\n",
+            "    print(str(sort_by([3, 1, 2], noisy)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "[\"fig\", \"kiwi\", \"plum\", \"apple\", \"banana\", \"cherry\"]\n[\"banana\", \"fig\", \"cherry\", \"apple\", \"kiwi\", \"plum\"]\n[\"fig\", \"kiwi\", \"plum\", \"apple\", \"banana\", \"cherry\"]\n[{ key: 1, tag: \"a1\" }, { key: 1, tag: \"a2\" }, { key: 2, tag: \"b\" }, { key: 2, tag: \"b2\" }]\ncmp 1 3\ncmp 2 3\ncmp 2 1\ncmp 1 2\n[1, 2, 3]\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn sort_by_comparator_trap() {
+    // A trapping comparator propagates its trap (span = the
+    // panic site inside the lambda) identically on all engines.
+    let dir = TempDir::new("sort-by-trap");
+    let file = dir.write(
+        "trap.magilingua",
+        "fn main() effects(io) {\n print(str(sort_by([1, 2], fn(a: Int, b: Int) -> Bool { panic(\"boom\") })))\n}\n",
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0605"), "{engine}: {all}");
+        assert!(all.contains("boom"), "{engine}: {all}");
+    }
+}
+
+#[test]
+fn sort_by_checker_effects_and_errors() {
+    let dir = TempDir::new("sort-by-effects");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "undeclared-fs-comparator",
+            "fn main() effects(io) {\n let fsy = fn(a: Int, b: Int) -> Bool {\n  let t = read_file(\"x.txt\")\n  a < b\n }\n print(str(sort_by([2, 1], fsy)))\n}\n",
+            "E0403",
+        ),
+        (
+            "contract-effectful",
+            "fn f(xs: List<Int>) -> List<Int>\n requires len(sort_by(xs, fn(a: Int, b: Int) -> Bool {\n  print(\"x\")\n  a < b\n })) == len(xs)\n{\n xs\n}\nfn main() effects(io) {\n print(str(f([2, 1])))\n}\n",
+            "E0402",
+        ),
+        (
+            "named-fn-comparator",
+            "fn cmp(a: Int, b: Int) -> Bool { a < b }\nfn main() { print(str(sort_by([2, 1], cmp))) }\n",
+            "E0304",
+        ),
+        (
+            "wrong-param-type",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Str, b: Str) -> Bool { a < b }))) }\n",
+            "E0302",
+        ),
+        (
+            "one-param-comparator",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Int) -> Bool { true }))) }\n",
+            "E0302",
+        ),
+        (
+            "non-fn-comparator",
+            "fn main() { print(str(sort_by([2, 1], 3))) }\n",
+            "E0302",
+        ),
+        (
+            "non-bool-return",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Int, b: Int) -> Int { a }))) }\n",
+            "E0302",
+        ),
+    ];
+    for (tag, src, needle) in cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(&["check", file.to_str().unwrap()], dir.path());
+        assert!(!output.status.success(), "{tag} must not check");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains(needle), "{tag}: {all}");
+    }
+}
+
+#[test]
+fn sort_by_trap_preserves_comparator_output() {
+    // Regression (PR #73 blocker 1): the VM ran each comparator
+    // on a child VM and merged its output only on success, so
+    // prints from the trapping call vanished on VM only. The
+    // merge now happens on the error path too; stdout (incl.
+    // the cmp#3 line printed just before panic) must be
+    // byte-identical on all engines. The comparison sequence
+    // is std sort_by's, identical across engines by design.
+    let dir = TempDir::new("sort-by-trap-output");
+    let file = dir.write(
+        "trap.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut calls: List<Int> = []\n",
+            " let cmp = fn(a: Int, b: Int) -> Bool {\n",
+            "  push(calls, len(calls) + 1)\n",
+            "  let n = len(calls)\n",
+            "  print(f\"cmp#{n} {a} {b}\")\n",
+            "  if n == 3 {\n",
+            "   panic(\"boom\")\n",
+            "  }\n",
+            "  a < b\n",
+            " }\n",
+            " print(str(sort_by([5, 3, 8, 1], cmp)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        // stdout() also carries the trap diagnostic here; the
+        // comparator prints are the exact prefix on all engines.
+        assert!(
+            stdout(&output).starts_with("cmp#1 3 5\ncmp#2 8 5\ncmp#3 5 8\n"),
+            "{engine}: {}",
+            stdout(&output)
+        );
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0605"), "{engine}: {all}");
+        assert!(all.contains("boom"), "{engine}: {all}");
+    }
+}
+
+#[test]
+fn sort_by_alloc_budget_checked_inside_comparator() {
+    // Regression (PR #73 blocker 2): the VM child started its
+    // alloc counter at 0, so a comparator crossing --max-memory
+    // ran to completion (extra prints/effects) before a merge
+    // recheck trapped at the sort_by span with inflated bytes.
+    // Counters are now inherited, so the trap fires inside the
+    // comparator at the concat span with identical charged
+    // bytes on all engines (8633 is the deliberate pin; update
+    // it only with an accounting-model change).
+    let dir = TempDir::new("sort-by-alloc-budget");
+    let file = dir.write(
+        "alloc.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut calls: List<Int> = []\n",
+            " let cmp = fn(a: Int, b: Int) -> Bool {\n",
+            "  push(calls, len(calls) + 1)\n",
+            "  print(f\"cmp#{len(calls)} {a} {b}\")\n",
+            "  let mut s = \"x\"\n",
+            "  let mut i = 0\n",
+            "  while i < 12 {\n",
+            "   s = s + s\n",
+            "   i = i + 1\n",
+            "  }\n",
+            "  a < b\n",
+            " }\n",
+            " print(str(sort_by([5, 3, 8, 1, 9, 2], cmp)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+                "--max-memory",
+                "5000",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        let out = stdout(&output);
+        assert!(out.starts_with("cmp#1 3 5\n"), "{engine}: {out}");
+        assert!(!out.contains("cmp#2"), "{engine}: {out}");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0704"), "{engine}: {all}");
+        assert!(
+            all.contains("(8633 bytes charged, limit 5000)"),
+            "{engine}: {all}"
+        );
+    }
+}

@@ -51,6 +51,7 @@ builtins! {
     Max => ("max", None),
     Range => ("range", None),
     Sort => ("sort", None),
+    SortBy => ("sort_by", None),
     ParseJson => ("parse_json", None),
     ToJson => ("to_json", None),
     JsonType => ("json_type", None),

@@ -7613,6 +7613,68 @@ impl<'a> FnGen<'a> {
                     STy::List(Box::new(inner)),
                 ))
             }
+            Builtin::SortBy => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`sort_by` with this arity", span));
+                }
+                let (xe, xt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                let elem = match &xt {
+                    STy::List(e) => (**e).clone(),
+                    _ => {
+                        return Err(self.unsupported("`sort_by` of a non-List", args[0].value.span));
+                    }
+                };
+                let (le, lt) = self.gen_expr(&args[1].value, operand_ctx)?;
+                let (params, ret_ty) = match &lt {
+                    STy::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
+                    _ => {
+                        return Err(self.unsupported(
+                            "`sort_by` with a non-fn comparator",
+                            args[1].value.span,
+                        ));
+                    }
+                };
+                if params != vec![elem.clone(), elem.clone()] || ret_ty != STy::Bool {
+                    return Err(self.unsupported(
+                        "`sort_by` comparator signature mismatch",
+                        args[1].value.span,
+                    ));
+                }
+                self.g.register_fn_sigs(&lt);
+                let tag = helper_tag(&lt);
+                let sites = self.g.lambda_sites_for_sig(&lt);
+                let arms_fwd: Vec<String> = sites
+                    .iter()
+                    .map(|i| {
+                        format!(
+                            "MgFn_{tag}::Site{i}(mg_cap) => mgf_lambda_{i}(st, mg_cap, mg_x.clone(), mg_y.clone())"
+                        )
+                    })
+                    .collect();
+                let arms_rev: Vec<String> = sites
+                    .iter()
+                    .map(|i| {
+                        format!(
+                            "MgFn_{tag}::Site{i}(mg_cap) => mgf_lambda_{i}(st, mg_cap, mg_y.clone(), mg_x.clone())"
+                        )
+                    })
+                    .collect();
+                let xt2 = self.fresh("xs");
+                let lt2 = self.fresh("less");
+                let yt = self.fresh("ys");
+                let et = self.fresh("err");
+                let rt = self.fresh("rc");
+                let size_expr = self.g.size_call(&STy::List(Box::new(elem.clone())), &rt);
+                Ok((
+                    format!(
+                        "{{ let {xt2} = {xe}; let {lt2} = {le}; let mut {yt}: Vec<{}> = {xt2}.borrow().clone(); for _ in 0..{yt}.len() {{ mgh_tick(st, {s}, {e})?; }} let mut {et}: Option<MgTrap> = None; {yt}.sort_by(|mg_x, mg_y| {{ if {et}.is_some() {{ return std::cmp::Ordering::Equal; }} let mg_ord = (|| -> Result<std::cmp::Ordering, MgTrap> {{ mgh_tick(st, {s}, {e})?; mgh_enter(st, {s}, {e})?; let mg_r1 = match &*{lt2} {{ {}, _ => unreachable!() }}; st.depth -= 1; let mg_b1 = mg_r1?; if mg_b1 {{ return Ok(std::cmp::Ordering::Less); }} mgh_tick(st, {s}, {e})?; mgh_enter(st, {s}, {e})?; let mg_r2 = match &*{lt2} {{ {}, _ => unreachable!() }}; st.depth -= 1; let mg_b2 = mg_r2?; if mg_b2 {{ return Ok(std::cmp::Ordering::Greater); }} Ok(std::cmp::Ordering::Equal) }})(); match mg_ord {{ Ok(mg_o) => mg_o, Err(mg_t) => {{ {et} = Some(mg_t); std::cmp::Ordering::Equal }} }} }}); if let Some(mg_t) = {et} {{ return Err(mg_t); }} let {rt} = std::rc::Rc::new(std::cell::RefCell::new({yt})); mgh_charge(st, {size_expr}, {s}, {e})?; {rt} }}",
+                        elem.rust(),
+                        arms_fwd.join(", "),
+                        arms_rev.join(", ")
+                    ),
+                    STy::List(Box::new(elem)),
+                ))
+            }
             Builtin::ParseJson => {
                 let (ae, aty) = one_arg(self)?;
                 if aty != STy::Str {
