@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::builtins::Builtin;
-use crate::diag::{E0208, E0308, E0501, E0502, E0603, E0604, E0606, E0609, E0702};
+use crate::diag::{E0208, E0308, E0501, E0502, E0603, E0604, E0606, E0609, E0611, E0702};
 use crate::runtime::{
     BuiltinHost, Control, Policy, RunResult, Trap, Value, builtin_type_trap, charge_bytes,
     charged_size, check_effect, closure_charge, control_into_trap, execute_builtin,
@@ -1448,6 +1448,16 @@ impl BuiltinHost for Vm<'_> {
     fn rng_state(&mut self) -> &mut u64 {
         &mut self.rng_state
     }
+
+    fn call_less(
+        &mut self,
+        less: &Value,
+        a: &Value,
+        b: &Value,
+        span: Span,
+    ) -> Result<bool, Control> {
+        self.call_less_child(less, a, b, span)
+    }
 }
 
 impl<'a> Vm<'a> {
@@ -1588,6 +1598,52 @@ impl<'a> Vm<'a> {
             counted: true,
         });
         Ok(())
+    }
+
+    /// Run one `sort_by` comparator call on a child VM sharing
+    /// this VM's compiled program and policy (fresh frames,
+    /// inherited depth/RNG/globals), then merge steps, alloc,
+    /// output, RNG, and globals back. The parent VM is suspended
+    /// inside `execute_builtin`, so merging globals wholesale
+    /// cannot lose concurrent writes. Merged counters are
+    /// re-checked against the budgets with the shared helpers,
+    /// so a comparator cannot spend budget the parent never
+    /// sees counted.
+    fn call_less_child(
+        &mut self,
+        less: &Value,
+        a: &Value,
+        b: &Value,
+        span: Span,
+    ) -> Result<bool, Control> {
+        if !matches!(less, Value::Fn { .. }) {
+            return Err(Control::Trap(Trap::new(
+                E0606,
+                "`sort_by` comparator is not callable",
+                span,
+            )));
+        }
+        let mut child = Vm::new(Rc::clone(&self.compiled), self.policy);
+        child.depth_count = self.depth_count;
+        child.rng_state = self.rng_state;
+        child.globals = self.globals.clone();
+        child.call_closure(less.clone(), vec![a.clone(), b.clone()], span)?;
+        let result = child.execute()?;
+        self.steps += child.steps;
+        self.alloc_bytes += child.alloc_bytes;
+        self.output.push_str(&child.output);
+        self.rng_state = child.rng_state;
+        self.globals = child.globals;
+        tick_step(&mut self.steps, self.policy.max_steps, span).map_err(Control::Trap)?;
+        charge_bytes(&mut self.alloc_bytes, self.policy.max_alloc_bytes, 0, span)?;
+        match result {
+            Value::Bool(v) => Ok(v),
+            _ => Err(Control::Trap(Trap::new(
+                E0611,
+                "`sort_by` comparator must return Bool",
+                span,
+            ))),
+        }
     }
 
     /// Run until the initial frame returns; returns its value.

@@ -20,7 +20,7 @@ use crate::ast::*;
 use crate::builtins::Builtin;
 use crate::diag::{
     Diagnostic, E0208, E0301, E0308, E0312, E0401, E0501, E0502, E0503, E0601, E0602, E0603, E0604,
-    E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701, E0702, E0704,
+    E0605, E0606, E0607, E0608, E0609, E0610, E0611, E0612, E0701, E0702, E0704, E0705,
 };
 use crate::fs_sandbox::{FsOpenError, open_under_root};
 use crate::span::Span;
@@ -1537,6 +1537,25 @@ pub(crate) trait BuiltinHost {
     fn host_effects(&self) -> Option<&dyn HostEffects>;
     fn rng_state(&mut self) -> &mut u64;
 
+    /// Invoke a `sort_by` comparator closure on two elements.
+    /// The tree host runs it in-process; the VM runs it on a
+    /// child VM sharing the compiled program and policy
+    /// (steps/alloc/output/RNG merged back — see vm.rs). The
+    /// default exists for stub hosts in tests.
+    fn call_less(
+        &mut self,
+        _less: &Value,
+        _a: &Value,
+        _b: &Value,
+        span: Span,
+    ) -> Result<bool, Control> {
+        Err(Control::Trap(Trap::new(
+            E0705,
+            "sort_by is not supported by this host",
+            span,
+        )))
+    }
+
     /// xorshift64*: deterministic per seed, shared by all engines.
     fn next_rand(&mut self) -> u64 {
         let state = self.rng_state();
@@ -1580,6 +1599,33 @@ impl BuiltinHost for Interpreter<'_> {
 
     fn rng_state(&mut self) -> &mut u64 {
         &mut self.rng_state
+    }
+
+    fn call_less(
+        &mut self,
+        less: &Value,
+        a: &Value,
+        b: &Value,
+        span: Span,
+    ) -> Result<bool, Control> {
+        match less {
+            Value::Fn { decl, captures, .. } => {
+                let result = self.call_closure(decl, captures, vec![a.clone(), b.clone()], span)?;
+                match result {
+                    Value::Bool(v) => Ok(v),
+                    _ => Err(Control::Trap(Trap::new(
+                        E0611,
+                        "`sort_by` comparator must return Bool",
+                        span,
+                    ))),
+                }
+            }
+            _ => Err(Control::Trap(Trap::new(
+                E0606,
+                "`sort_by` comparator is not callable",
+                span,
+            ))),
+        }
     }
 }
 
@@ -1866,6 +1912,44 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                 Ok(Value::list(elems))
             }
             other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::SortBy => match (arg(0), arg(1)) {
+            (Value::List(items), less) => {
+                let mut elems = items.borrow().clone();
+                for _ in &elems {
+                    host.tick(span)?;
+                }
+                // Stable sort; the comparator runs through the
+                // host (tree in-process, VM child VM). The first
+                // trap wins and stops further comparisons.
+                let mut sort_err: Option<Control> = None;
+                elems.sort_by(|a, b| {
+                    if sort_err.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    let ord = (|| -> Result<std::cmp::Ordering, Control> {
+                        if host.call_less(less, a, b, span)? {
+                            Ok(std::cmp::Ordering::Less)
+                        } else if host.call_less(less, b, a, span)? {
+                            Ok(std::cmp::Ordering::Greater)
+                        } else {
+                            Ok(std::cmp::Ordering::Equal)
+                        }
+                    })();
+                    match ord {
+                        Ok(o) => o,
+                        Err(c) => {
+                            sort_err = Some(c);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(c) = sort_err {
+                    return Err(c);
+                }
+                Ok(Value::list(elems))
+            }
+            (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
         Builtin::ParseJson => match arg(0) {
             Value::Str(text) => Ok(match parse_json_document(host, text, span) {

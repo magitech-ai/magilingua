@@ -290,6 +290,24 @@ ease. Nothing here is implied to exist today.
       follow-up #1). Probe: `json_constructors_all_engines`,
       `json_constructor_limits`, `json_constructor_checker_errors`;
       depth-check counterfactual verified failing.
+  - [x] `sort_by` builtin (2026-12-16): stable sort of any
+      `List<T>` by a `fn(T, T) -> Bool` comparator (lambda or
+      `fn`-typed variable; named functions stay non-values,
+      E0304). Checker validates comparator signature and
+      propagates its effects exactly like a closure call
+      (E0403 on under-declaration, E0402 in contracts); runtime
+      invokes the comparator through the host — in-process on
+      tree, child-VM with merged steps/alloc/output/RNG/globals
+      on the VM, dispatch-enum calls with error capture on
+      native. Memory parity measured exact (5680 minimum on all
+      engines for the pin program); comparator traps propagate
+      with identical spans. Consumer: pilot round-2
+      unicode-words agent hand-rolling a composite-key
+      insertion sort, and round-1's four hand-rolled sorts
+      (magirunes pilot reports follow-ups #2). Probe:
+      `sort_by_all_engines`, `sort_by_comparator_trap`,
+      `sort_by_checker_effects_and_errors`; ordering-swap
+      counterfactual verified failing.
 
 ## v0.5 — native backend
 

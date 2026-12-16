@@ -2158,6 +2158,21 @@ impl<'a> Checker<'a> {
             self.reject_named(arg, "closures");
             self.check_expr_against(&arg.value, expected);
         }
+        self.propagate_call_effects(effects, &site, span);
+        ret.clone()
+    }
+
+    /// Record a closure invocation's effects at the current
+    /// site: contract purity, call-graph edges for literal
+    /// callees, direct effects otherwise, startup effects in
+    /// global initializers. Shared by closure calls and by
+    /// `sort_by`'s comparator invocation.
+    fn propagate_call_effects(
+        &mut self,
+        effects: &BTreeSet<Effect>,
+        site: &Option<String>,
+        span: Span,
+    ) {
         if self.phase.in_contract {
             match &site {
                 Some(key) => {
@@ -2203,7 +2218,6 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        ret.clone()
     }
 
     fn infer_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Type {
@@ -2849,6 +2863,88 @@ impl<'a> Checker<'a> {
                             );
                             return Type::Never;
                         }
+                    }
+                }
+                Type::Never
+            }
+            Builtin::SortBy => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    let list_ty = self.infer_expr(&args[0].value);
+                    let elem = match &list_ty {
+                        Type::List(e) => (**e).clone(),
+                        Type::Never => Type::Never,
+                        other => {
+                            self.error(
+                                E0302,
+                                format!("`{name}` expects a List, found `{}`", other.render()),
+                                args[0].value.span,
+                            );
+                            Type::Never
+                        }
+                    };
+                    let less_ty = self.infer_expr(&args[1].value);
+                    match &less_ty {
+                        Type::Fn {
+                            params,
+                            ret,
+                            effects,
+                        } => {
+                            if params.len() != 2 {
+                                self.error(
+                                    E0302,
+                                    format!(
+                                        "`{name}` comparator expects 2 parameters, found {}",
+                                        params.len()
+                                    ),
+                                    args[1].value.span,
+                                );
+                            } else {
+                                for param in params {
+                                    if !compatible(&elem, param) || !compatible(param, &elem) {
+                                        self.error(
+                                            E0302,
+                                            format!(
+                                                "`{name}` comparator parameter `{}` does not match element type `{}`",
+                                                param.render(),
+                                                elem.render()
+                                            ),
+                                            args[1].value.span,
+                                        );
+                                    }
+                                }
+                                if !compatible(ret, &Type::Bool) || !compatible(&Type::Bool, ret) {
+                                    self.error(
+                                        E0302,
+                                        format!(
+                                            "`{name}` comparator must return Bool, found `{}`",
+                                            ret.render()
+                                        ),
+                                        args[1].value.span,
+                                    );
+                                }
+                            }
+                            let site = match &args[1].value.kind {
+                                ExprKind::Lambda(_) => Some(Self::lambda_key(args[1].value.span)),
+                                _ => None,
+                            };
+                            self.propagate_call_effects(effects, &site, args[1].value.span);
+                        }
+                        Type::Never => {}
+                        other => {
+                            self.error(
+                                E0302,
+                                format!(
+                                    "`{name}` expects a fn(T, T) -> Bool comparator, found `{}`",
+                                    other.render()
+                                ),
+                                args[1].value.span,
+                            );
+                        }
+                    }
+                    if matches!(list_ty, Type::List(_)) {
+                        return list_ty;
                     }
                 }
                 Type::Never

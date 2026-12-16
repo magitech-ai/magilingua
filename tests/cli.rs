@@ -7045,3 +7045,136 @@ fn json_constructor_depth_walk_is_charged() {
         assert!(all.contains("E0701"), "{engine}: {all}");
     }
 }
+
+#[test]
+fn sort_by_all_engines() {
+    let dir = TempDir::new("sort-by-builtin");
+    let file = dir.write("prog.magilingua",
+        concat!(
+            "type Item = { key: Int, tag: Str }\n",
+            "fn main() effects(io) {\n",
+            "    let words = [\"banana\", \"fig\", \"cherry\", \"apple\", \"kiwi\", \"plum\"]\n",
+            "    print(str(sort_by(words, fn(a: Str, b: Str) -> Bool { if len(a) < len(b) { true } else if len(a) > len(b) { false } else { a < b } })))\n",
+            "    print(str(words))\n",
+            "    let less_len = fn(a: Str, b: Str) -> Bool { len(a) < len(b) }\n",
+            "    print(str(sort_by(words, less_len)))\n",
+            "    let items = [Item(key: 2, tag: \"b\"), Item(key: 1, tag: \"a1\"), Item(key: 1, tag: \"a2\"), Item(key: 2, tag: \"b2\")]\n",
+            "    print(str(sort_by(items, fn(a: Item, b: Item) -> Bool { a.key < b.key })))\n",
+            "    let noisy = fn(a: Int, b: Int) -> Bool {\n",
+            "        print(f\"cmp {a} {b}\")\n",
+            "        a < b\n",
+            "    }\n",
+            "    print(str(sort_by([3, 1, 2], noisy)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "[\"fig\", \"kiwi\", \"plum\", \"apple\", \"banana\", \"cherry\"]\n[\"banana\", \"fig\", \"cherry\", \"apple\", \"kiwi\", \"plum\"]\n[\"fig\", \"kiwi\", \"plum\", \"apple\", \"banana\", \"cherry\"]\n[{ key: 1, tag: \"a1\" }, { key: 1, tag: \"a2\" }, { key: 2, tag: \"b\" }, { key: 2, tag: \"b2\" }]\ncmp 1 3\ncmp 2 3\ncmp 2 1\ncmp 1 2\n[1, 2, 3]\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn sort_by_comparator_trap() {
+    // A trapping comparator propagates its trap (span = the
+    // panic site inside the lambda) identically on all engines.
+    let dir = TempDir::new("sort-by-trap");
+    let file = dir.write(
+        "trap.magilingua",
+        "fn main() effects(io) {\n print(str(sort_by([1, 2], fn(a: Int, b: Int) -> Bool { panic(\"boom\") })))\n}\n",
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0605"), "{engine}: {all}");
+        assert!(all.contains("boom"), "{engine}: {all}");
+    }
+}
+
+#[test]
+fn sort_by_checker_effects_and_errors() {
+    let dir = TempDir::new("sort-by-effects");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "undeclared-fs-comparator",
+            "fn main() effects(io) {\n let fsy = fn(a: Int, b: Int) -> Bool {\n  let t = read_file(\"x.txt\")\n  a < b\n }\n print(str(sort_by([2, 1], fsy)))\n}\n",
+            "E0403",
+        ),
+        (
+            "contract-effectful",
+            "fn f(xs: List<Int>) -> List<Int>\n requires len(sort_by(xs, fn(a: Int, b: Int) -> Bool {\n  print(\"x\")\n  a < b\n })) == len(xs)\n{\n xs\n}\nfn main() effects(io) {\n print(str(f([2, 1])))\n}\n",
+            "E0402",
+        ),
+        (
+            "named-fn-comparator",
+            "fn cmp(a: Int, b: Int) -> Bool { a < b }\nfn main() { print(str(sort_by([2, 1], cmp))) }\n",
+            "E0304",
+        ),
+        (
+            "wrong-param-type",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Str, b: Str) -> Bool { a < b }))) }\n",
+            "E0302",
+        ),
+        (
+            "one-param-comparator",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Int) -> Bool { true }))) }\n",
+            "E0302",
+        ),
+        (
+            "non-fn-comparator",
+            "fn main() { print(str(sort_by([2, 1], 3))) }\n",
+            "E0302",
+        ),
+        (
+            "non-bool-return",
+            "fn main() { print(str(sort_by([2, 1], fn(a: Int, b: Int) -> Int { a }))) }\n",
+            "E0302",
+        ),
+    ];
+    for (tag, src, needle) in cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(&["check", file.to_str().unwrap()], dir.path());
+        assert!(!output.status.success(), "{tag} must not check");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains(needle), "{tag}: {all}");
+    }
+}

@@ -188,7 +188,7 @@ map `[:]`. String interpolation: `f"hi {name}"` with `{{`/`}}` escapes.
 Built-ins: `print`, `str`, `type_of`, `len`, `push`, `pop`, `get`, `set`,
 `keys`, `has`, `join`, `split`, `trim`, `contains`, `starts_with`,
 `ends_with`, `chars`, `parse_int`, `parse_float`, `abs`, `min`, `max`,
-`range`, `sort`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
+`range`, `sort`, `sort_by`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
 `rand_int`, `read_file`, `write_file`, `parse_json`, `to_json`,
 `json_type`, `json_get`, `json_index`, `json_str`, `json_int`,
 `json_float`, `json_bool`, `json_len`, `json_keys`, `json_null`,
