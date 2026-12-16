@@ -321,6 +321,19 @@ ease. Nothing here is implied to exist today.
       Probe: `native_mixed_effect_fn_sigs` (mixed calls,
       mixed-effect comparators, display/globals/equality);
       pre-fix `native.rs` verified failing.
+  - [x] Native container equality generation (2026-12-16,
+      bugfix): equality of containers holding `fn` values
+      matched `&*x` scrutinees (wrong level for iterator
+      `&Rc<..>` places, E0308), and walker/Json element
+      equality embedded `?` inside `.all()` bool closures
+      (E0277) — so `[f] == [f]`, `[json] == [json]`, and
+      `[recursive-enum] == [..]` all failed native compilation
+      (fail-closed E0705) while tree/vm ran them. Fn arms now
+      normalize with `.as_ref()` (as Enum already did) and
+      List/Map arms loop instead of `.all()`, preserving
+      left-to-right trap/false precedence. Found in the PR #74
+      review. Probe: `native_container_equality`; pre-fix
+      `native.rs` verified failing.
 
 ## v0.5 — native backend
 
