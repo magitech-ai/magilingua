@@ -5,6 +5,31 @@ All notable changes to Magilingua are recorded here. The format follows
 adheres to semantic versioning with pre-1.0 terms: minor versions may break
 APIs until 1.0.0.
 
+## [0.3.0] - 2026-12-16
+
+Pilot round-2 follow-ups, published to crates.io. No breaking
+changes for language/CLI users since 0.2.0.
+
+### Added
+
+- `Json` constructors: `json_null`, `json_from_bool`, `json_from_int`,
+  `json_from_float`, `json_from_str`, `json_array`, `json_object`.
+  Construction enforces the parser bounds (depth 512 traps E0607,
+  non-finite floats trap E0611), so agents can build JSON values
+  instead of hand-concatenating strings.
+- `sort_by(xs, less)` builtin: stable sort of any `List<T>` by a
+  `fn(T, T) -> Bool` comparator (lambda or fn-typed variable),
+  with checker-validated signature and closure-call-identical
+  effect propagation.
+
+### Fixed
+
+- Native: `fn` signatures differing only in effects share one
+  dispatch enum (previously duplicate emission, E0428 → E0705).
+- Native: container equality for `fn`/`Json`/recursive-enum
+  elements (previously generated-code failures E0308/E0277,
+  fail-closed E0705). All three engines byte-identical.
+
 ## [0.2.0] - 2026-12-16
 
 Pilot-driven surface additions (agent soak findings), published to

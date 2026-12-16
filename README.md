@@ -69,7 +69,7 @@ wedge for the first of them:
 Winning looks like this: a production system written entirely by agents —
 including improvements to its own toolchain — running unattended for a
 year, read line-by-line by no human, with a complete safety case a human
-can verify in an afternoon. Magilingua v0.2.0 proves the first claim on that
+can verify in an afternoon. Magilingua v0.3.0 proves the first claim on that
 list at interpreter scale; the rest is the roadmap, stated plainly so
 every future step can be judged against it.
 
@@ -88,7 +88,7 @@ fn main() effects(io) {
 
 ## Status
 
-`0.2.0` — three engines over one front end (lexer, parser, checker,
+`0.3.0` — three engines over one front end (lexer, parser, checker,
 formatter): the tree-walking interpreter (reference semantics), a
 bytecode VM (`--engine vm`), and a native AOT backend
 (`--engine native`, bounded subset, fail-closed E0705 outside it).
