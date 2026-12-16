@@ -127,7 +127,11 @@ principles rather than patches.
   per value) and failures are `Result.Err` values with byte
   offsets, identical on all three engines; numbers keep their
   lexeme kind (in-range integers `Int`, everything else finite
-  `Float`). No new effects: the builtins are pure.
+  `Float`). No new effects: the builtins are pure. Builders
+  (`json_null`, `json_from_*`, `json_array`, `json_object`) make
+  trees without a parse round-trip; construction enforces the
+  same depth bound (E0607) and float finiteness (E0611) so built
+  values are exactly the values the parser could produce.
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists

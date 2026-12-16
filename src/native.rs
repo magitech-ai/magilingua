@@ -1514,6 +1514,87 @@ fn mgh_json_size(j: &std::rc::Rc<MgJson>) -> u64 {
     }
     mg_total
 }
+fn mgh_json_depth(mg_j: &MgJson) -> usize {
+    let mut mg_max: usize = 0;
+    let mut mg_stack: Vec<(&MgJson, usize)> = vec![(mg_j, 0)];
+    while let Some((mg_node, mg_level)) = mg_stack.pop() {
+        match mg_node {
+            MgJson::List(mg_items) => {
+                mg_max = mg_max.max(mg_level + 1);
+                for mg_c in mg_items {
+                    mg_stack.push((mg_c, mg_level + 1));
+                }
+            }
+            MgJson::Map(mg_map) => {
+                mg_max = mg_max.max(mg_level + 1);
+                for mg_c in mg_map.values() {
+                    mg_stack.push((mg_c, mg_level + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    mg_max
+}
+fn mgh_json_array(
+    st: &mut State,
+    mg_items: &Vec<std::rc::Rc<MgJson>>,
+    mg_s: usize,
+    mg_e: usize,
+) -> Result<std::rc::Rc<MgJson>, MgTrap> {
+    let mut mg_max_child: usize = 0;
+    for mg_item in mg_items.iter() {
+        mgh_tick(st, mg_s, mg_e)?;
+        mg_max_child = mg_max_child.max(mgh_json_depth(mg_item));
+    }
+    if mg_max_child + 1 > 512 {
+        return Err(MgTrap::coded(
+            __MG_E0607__,
+            "`json_array` would nest JSON too deeply",
+            mg_s,
+            mg_e,
+            None,
+        ));
+    }
+    Ok(std::rc::Rc::new(MgJson::List(mg_items.clone())))
+}
+fn mgh_json_object(
+    st: &mut State,
+    mg_map: &std::collections::BTreeMap<MgKey, std::rc::Rc<MgJson>>,
+    mg_s: usize,
+    mg_e: usize,
+) -> Result<std::rc::Rc<MgJson>, MgTrap> {
+    let mut mg_out: std::collections::BTreeMap<String, std::rc::Rc<MgJson>> =
+        std::collections::BTreeMap::new();
+    let mut mg_max_child: usize = 0;
+    for (mg_k, mg_v) in mg_map.iter() {
+        let mg_key = match mg_k {
+            MgKey::S(mg_s2) => mg_s2.clone(),
+            _ => {
+                return Err(MgTrap::coded(
+                    __MG_E0611__,
+                    "`json_object` expects Str keys",
+                    mg_s,
+                    mg_e,
+                    None,
+                ));
+            }
+        };
+        mgh_tick(st, mg_s, mg_e)?;
+        mg_max_child = mg_max_child.max(mgh_json_depth(mg_v));
+        mg_out.insert(mg_key, mg_v.clone());
+    }
+    if mg_max_child + 1 > 512 {
+        return Err(MgTrap::coded(
+            __MG_E0607__,
+            "`json_object` would nest JSON too deeply",
+            mg_s,
+            mg_e,
+            None,
+        ));
+    }
+    Ok(std::rc::Rc::new(MgJson::Map(mg_out)))
+}
 fn mgh_json_escape_into(mg_s: &str, mg_out: &mut String) {
     mg_out.push('"');
     for mg_c in mg_s.chars() {
@@ -7694,6 +7775,113 @@ impl<'a> FnGen<'a> {
                         "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<Vec<String>> = match &*{at} {{ MgJson::Map(mg_m) => Some(mg_m.keys().cloned().collect()), _ => None }}; match {ot} {{ Some(mg_ks) => {{ mgh_charge(st, 32 + 8 * mg_ks.len() as u64 + mg_ks.iter().map(|mg_k| 16 + mg_k.len() as u64).sum::<u64>(), {s}, {e})?; Some(std::rc::Rc::new(std::cell::RefCell::new(mg_ks))) }}, None => {{ mgh_charge(st, 16, {s}, {e})?; None }} }} }}"
                     ),
                     STy::Option(Box::new(STy::List(Box::new(STy::Str)))),
+                ))
+            }
+            Builtin::JsonNull => {
+                if !args.is_empty() {
+                    return Err(self.unsupported("`json_null` with arguments", span));
+                }
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ mgh_tick(st, {s}, {e})?; let {rt} = std::rc::Rc::new(MgJson::Null); mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonFromBool => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Bool {
+                    return Err(
+                        self.unsupported("`json_from_bool` of a non-Bool", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {rt} = std::rc::Rc::new(MgJson::Bool({at})); mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonFromInt => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Int {
+                    return Err(
+                        self.unsupported("`json_from_int` of a non-Int", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {rt} = std::rc::Rc::new(MgJson::Int({at})); mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonFromFloat => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Float {
+                    return Err(
+                        self.unsupported("`json_from_float` of a non-Float", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at}: f64 = {ae}; mgh_tick(st, {s}, {e})?; if !{at}.is_finite() {{ return Err(MgTrap::coded({E0611:?}, \"`json_from_float` cannot represent a non-finite Float\", {s}, {e}, None)); }} let {rt} = std::rc::Rc::new(MgJson::Float({at})); mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonFromStr => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(
+                        self.unsupported("`json_from_str` of a non-Str", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {rt} = std::rc::Rc::new(MgJson::Str({at})); mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonArray => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::List(Box::new(STy::Json)) {
+                    return Err(
+                        self.unsupported("`json_array` of a non-List<Json>", args[0].value.span)
+                    );
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {rt} = mgh_json_array(st, &*{at}.borrow(), {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
+                ))
+            }
+            Builtin::JsonObject => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Map(Box::new(STy::Str), Box::new(STy::Json)) {
+                    return Err(self
+                        .unsupported("`json_object` of a non-Map<Str, Json>", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {rt} = mgh_json_object(st, &*{at}.borrow(), {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Json,
                 ))
             }
             Builtin::Panic => {
