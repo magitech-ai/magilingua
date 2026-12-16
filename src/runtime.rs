@@ -622,6 +622,46 @@ pub(crate) fn json_emit(j: &JsonValue, out: &mut String) {
     }
 }
 
+/// Nesting depth of a JSON tree: scalars 0, each array/object
+/// level adds 1. Parser-produced trees are ≤ `MAX_JSON_DEPTH`;
+/// constructors enforce the same bound so built trees stay
+/// drop-safe and render/equality budgets apply unchanged.
+/// Every visited node ticks the host (the `parse_json`/`to_json`
+/// precedent): a shared subtree repeated in a constructor
+/// argument is re-walked per occurrence, and each walk must be
+/// charged or constructor calls become an unticked CPU bypass
+/// (review blocker on PR #72). Returns early once the bound is
+/// exceeded — callers compare against `MAX_JSON_DEPTH` and trap.
+pub(crate) fn json_depth_counted<H: BuiltinHost>(
+    host: &mut H,
+    span: Span,
+    j: &JsonValue,
+) -> Result<usize, Control> {
+    let mut max = 0usize;
+    let mut stack: Vec<(&JsonValue, usize)> = vec![(j, 0)];
+    while let Some((node, level)) = stack.pop() {
+        host.tick(span)?;
+        match node {
+            JsonValue::List(items) => {
+                max = max.max(level + 1);
+                if level + 1 > MAX_JSON_DEPTH {
+                    return Ok(level + 1);
+                }
+                stack.extend(items.iter().map(|c| (&**c, level + 1)));
+            }
+            JsonValue::Map(map) => {
+                max = max.max(level + 1);
+                if level + 1 > MAX_JSON_DEPTH {
+                    return Ok(level + 1);
+                }
+                stack.extend(map.values().map(|c| (&**c, level + 1)));
+            }
+            _ => {}
+        }
+    }
+    Ok(max)
+}
+
 /// Number of nodes in a JSON tree (iterative).
 pub(crate) fn json_node_count(j: &JsonValue) -> usize {
     let mut total = 0usize;
@@ -1944,6 +1984,107 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                 Ok(Value::Option(found.map(Box::new)))
             }
             None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonNull => {
+            host.tick(span)?;
+            Ok(Value::Json(Rc::new(JsonValue::Null)))
+        }
+        Builtin::JsonFromBool => match arg(0) {
+            Value::Bool(v) => {
+                host.tick(span)?;
+                Ok(Value::Json(Rc::new(JsonValue::Bool(*v))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonFromInt => match arg(0) {
+            Value::Int(v) => {
+                host.tick(span)?;
+                Ok(Value::Json(Rc::new(JsonValue::Int(*v))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonFromFloat => match arg(0) {
+            Value::Float(v) => {
+                host.tick(span)?;
+                if !v.is_finite() {
+                    return Err(Control::Trap(Trap::new(
+                        E0611,
+                        format!("`{name}` cannot represent a non-finite Float"),
+                        span,
+                    )));
+                }
+                Ok(Value::Json(Rc::new(JsonValue::Float(*v))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonFromStr => match arg(0) {
+            Value::Str(s) => {
+                host.tick(span)?;
+                Ok(Value::Json(Rc::new(JsonValue::Str(s.clone()))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonArray => match arg(0) {
+            Value::List(items) => {
+                let mut elems: Vec<Rc<JsonValue>> = Vec::new();
+                let mut max_child = 0usize;
+                for e in items.borrow().iter() {
+                    match e {
+                        Value::Json(j) => {
+                            max_child = max_child.max(json_depth_counted(host, span, j)?);
+                            elems.push(j.clone());
+                        }
+                        other => {
+                            return Err(Control::Trap(builtin_type_trap(name, other, span)));
+                        }
+                    }
+                }
+                if max_child + 1 > MAX_JSON_DEPTH {
+                    return Err(Control::Trap(Trap::new(
+                        E0607,
+                        format!("`{name}` would nest JSON too deeply"),
+                        span,
+                    )));
+                }
+                Ok(Value::Json(Rc::new(JsonValue::List(elems))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonObject => match arg(0) {
+            Value::Map(map) => {
+                let mut out: BTreeMap<String, Rc<JsonValue>> = BTreeMap::new();
+                let mut max_child = 0usize;
+                for (k, v) in map.borrow().iter() {
+                    let key = match k {
+                        MapKey::Str(s) => s.clone(),
+                        _ => {
+                            return Err(Control::Trap(Trap::new(
+                                E0611,
+                                format!("`{name}` expects Str keys"),
+                                span,
+                            )));
+                        }
+                    };
+                    match v {
+                        Value::Json(j) => {
+                            max_child = max_child.max(json_depth_counted(host, span, j)?);
+                            out.insert(key, j.clone());
+                        }
+                        other => {
+                            return Err(Control::Trap(builtin_type_trap(name, other, span)));
+                        }
+                    }
+                }
+                if max_child + 1 > MAX_JSON_DEPTH {
+                    return Err(Control::Trap(Trap::new(
+                        E0607,
+                        format!("`{name}` would nest JSON too deeply"),
+                        span,
+                    )));
+                }
+                Ok(Value::Json(Rc::new(JsonValue::Map(Rc::new(out)))))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
         Builtin::JsonKeys => match as_json(arg(0)) {
             Some(j) => {

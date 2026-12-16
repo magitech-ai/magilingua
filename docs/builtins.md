@@ -1,6 +1,6 @@
 # Built-in functions
 
-Complete signature reference for Magilingua's 44 builtins
+Complete signature reference for Magilingua's 51 builtins
 (source of truth: `src/builtins.rs` names/effects +
 `src/runtime.rs` `execute_builtin` semantics; checker arg
 rules in `src/check.rs`). Effects gate before arguments
@@ -49,6 +49,13 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | `json_bool` | `json_bool(j: Json) -> Option<Bool>` | — | |
 | `json_len` | `json_len(j: Json) -> Option<Int>` | — | Array/object length; `None` for scalars. |
 | `json_keys` | `json_keys(j: Json) -> Option<List<Str>>` | — | Object keys in sorted order; `None` for non-objects. |
+| `json_null` | `json_null() -> Json` | — | The JSON null value. |
+| `json_from_bool` | `json_from_bool(v: Bool) -> Json` | — | |
+| `json_from_int` | `json_from_int(v: Int) -> Json` | — | |
+| `json_from_float` | `json_from_float(v: Float) -> Json` | — | Non-finite floats (NaN, ±inf) trap E0611 — JSON cannot represent them. |
+| `json_from_str` | `json_from_str(v: Str) -> Json` | — | |
+| `json_array` | `json_array(xs: List<Json>) -> Json` | — | Copies the list into a JSON array. Traps E0607 if the result would nest deeper than 512. |
+| `json_object` | `json_object(m: Map<Str, Json>) -> Json` | — | Copies the map into a JSON object (keys sorted on emission). Traps E0607 past depth 512. |
 | `assert` | `assert(cond: Bool) -> Nil` | — | Traps E0503 with a fixed message. |
 | `assert_eq` | `assert_eq(a: T, b: T) -> Nil` | — | Operands must have joinable (compatible) types, else E0302. Traps E0503 with rendered operands. |
 | `panic` | `panic(msg: Str) -> Never` | — | Traps E0605; usable in any expression position. |

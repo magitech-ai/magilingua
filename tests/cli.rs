@@ -6851,3 +6851,197 @@ fn json_string_escapes_round_trip() {
         );
     }
 }
+
+#[test]
+fn json_constructors_all_engines() {
+    let dir = TempDir::new("json-constructors");
+    let file = dir.write("prog.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            "    let doc = json_object([\n",
+            "        \"name\": json_from_str(\"ada\"),\n",
+            "        \"age\": json_from_int(36),\n",
+            "        \"score\": json_from_float(9.5),\n",
+            "        \"ok\": json_from_bool(true),\n",
+            "        \"misc\": json_null(),\n",
+            "        \"tags\": json_array([json_from_int(1), json_from_str(\"x\"), json_null()]),\n",
+            "    ])\n",
+            "    print(to_json(doc))\n",
+            "    print(str(doc))\n",
+            "    print(json_type(doc))\n",
+            "    let parsed = match parse_json(\"{\\\"age\\\":36,\\\"misc\\\":null,\\\"name\\\":\\\"ada\\\",\\\"ok\\\":true,\\\"score\\\":9.5,\\\"tags\\\":[1,\\\"x\\\",null]}\") {\n",
+            "        Result.Ok(v) => v,\n",
+            "        Result.Err(e) => panic(e),\n",
+            "    }\n",
+            "    print(str(doc == parsed))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "{\"age\":36,\"misc\":null,\"name\":\"ada\",\"ok\":true,\"score\":9.5,\"tags\":[1,\"x\",null]}\n{\"age\":36,\"misc\":null,\"name\":\"ada\",\"ok\":true,\"score\":9.5,\"tags\":[1,\"x\",null]}\nobject\ntrue\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn json_constructor_limits() {
+    let dir = TempDir::new("json-constructor-limits");
+    // Nesting built by repeated wrapping is capped at the parser
+    // bound (512): the 513th level traps E0607 on every engine
+    // rather than building a tree whose drop would recurse
+    // unboundedly.
+    let deep = dir.write(
+        "deep.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut d = json_from_int(0)\n",
+            " let mut i = 0\n",
+            " while i < 600 {\n",
+            "  d = json_array([d])\n",
+            "  i = i + 1\n",
+            " }\n",
+            " print(to_json(d))\n",
+            "}\n",
+        ),
+    );
+    // Non-finite floats have no JSON representation: E0611.
+    let floaty = dir.write(
+        "float.magilingua",
+        "fn main() effects(io) {\n let inf = 1e308 * 10.0\n print(to_json(json_from_float(inf)))\n}\n",
+    );
+    for (file, needle) in [(&deep, "E0607"), (&floaty, "E0611")] {
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &[
+                    "run",
+                    file.to_str().unwrap(),
+                    "--engine",
+                    engine,
+                    "--allow",
+                    "io",
+                ],
+                dir.path(),
+            );
+            assert!(!output.status.success(), "{engine} must trap");
+            let all = format!(
+                "{}{}",
+                stdout(&output),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(all.contains(needle), "{engine}: {all}");
+        }
+    }
+}
+
+#[test]
+fn json_constructor_checker_errors() {
+    let dir = TempDir::new("json-constructor-checker");
+    for (tag, src, needle) in [
+        (
+            "array-of-int",
+            "fn main() { print(to_json(json_array([1, 2]))) }\n",
+            "E0302",
+        ),
+        (
+            "from-int-str",
+            "fn main() { print(to_json(json_from_int(\"x\"))) }\n",
+            "E0302",
+        ),
+        (
+            "object-int-value",
+            "fn main() { print(to_json(json_object([\"k\": 1]))) }\n",
+            "E0302",
+        ),
+        (
+            "null-arity",
+            "fn main() { print(to_json(json_null(1))) }\n",
+            "E0303",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(&["check", file.to_str().unwrap()], dir.path());
+        assert!(!output.status.success(), "{tag} must not check");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains(needle), "{tag}: {all}");
+    }
+}
+
+#[test]
+fn json_constructor_depth_walk_is_charged() {
+    // Regression (PR #72 blocker B1): the depth walk behind
+    // json_array/json_object ticks per node visited. One shared
+    // 5,001-node subtree repeated 2,000 times would otherwise
+    // walk ~10M nodes unticked (a CPU bypass within budgets);
+    // charged per node, the default step budget traps instead.
+    let dir = TempDir::new("json-depth-charged");
+    let file = dir.write(
+        "walk.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut text = \"[\"\n",
+            " let mut i = 0\n",
+            " while i < 5000 {\n",
+            "  text = text + \"0,\"\n",
+            "  i = i + 1\n",
+            " }\n",
+            " text = text + \"0]\"\n",
+            " match parse_json(text) {\n",
+            "  Result.Ok(big) => {\n",
+            "   let mut items: List<Json> = []\n",
+            "   let mut k = 0\n",
+            "   while k < 2000 {\n",
+            "    push(items, big)\n",
+            "    k = k + 1\n",
+            "   }\n",
+            "   print(to_json(json_array(items)))\n",
+            "  },\n",
+            "  Result.Err(e) => print(e),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap on steps");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0701"), "{engine}: {all}");
+    }
+}

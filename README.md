@@ -191,7 +191,9 @@ Built-ins: `print`, `str`, `type_of`, `len`, `push`, `pop`, `get`, `set`,
 `range`, `sort`, `assert`, `assert_eq`, `panic`, `float`, `int`, `clock_ms`,
 `rand_int`, `read_file`, `write_file`, `parse_json`, `to_json`,
 `json_type`, `json_get`, `json_index`, `json_str`, `json_int`,
-`json_float`, `json_bool`, `json_len`, `json_keys`. Signatures and semantics:
+`json_float`, `json_bool`, `json_len`, `json_keys`, `json_null`,
+`json_from_bool`, `json_from_int`, `json_from_float`, `json_from_str`,
+`json_array`, `json_object`. Signatures and semantics:
 [docs/builtins.md](docs/builtins.md).
 
 ## Performance (honest numbers)

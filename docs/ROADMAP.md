@@ -276,6 +276,20 @@ ease. Nothing here is implied to exist today.
       in `tests/cli.rs`; depth-cap and escape counterfactuals
       verified failing; parse+`to_json` memory minimum measured
       identical across engines (550).
+  - [x] `Json` constructors (2026-12-16): `json_null`,
+      `json_from_bool/int/float/str`, `json_array`, `json_object`
+      build `Json` trees without parsing. Construction enforces
+      the parser's bounds: nesting deeper than 512 traps E0607
+      (built trees stay drop-safe and within render/equality
+      budgets), non-finite floats trap E0611. Pure, tick-charged
+      per element/entry; result charged once per engine (memory
+      parity measured exact: 5054 minimum on all engines for the
+      pin program). Consumer: pilot round-2 csv-to-json agent,
+      which hand-built its JSON output string because no builder
+      existed (magirunes `docs/magilingua-pilot2-2026-12-16.md`
+      follow-up #1). Probe: `json_constructors_all_engines`,
+      `json_constructor_limits`, `json_constructor_checker_errors`;
+      depth-check counterfactual verified failing.
 
 ## v0.5 — native backend
 
