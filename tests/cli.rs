@@ -6989,3 +6989,59 @@ fn json_constructor_checker_errors() {
         assert!(all.contains(needle), "{tag}: {all}");
     }
 }
+
+#[test]
+fn json_constructor_depth_walk_is_charged() {
+    // Regression (PR #72 blocker B1): the depth walk behind
+    // json_array/json_object ticks per node visited. One shared
+    // 5,001-node subtree repeated 2,000 times would otherwise
+    // walk ~10M nodes unticked (a CPU bypass within budgets);
+    // charged per node, the default step budget traps instead.
+    let dir = TempDir::new("json-depth-charged");
+    let file = dir.write(
+        "walk.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut text = \"[\"\n",
+            " let mut i = 0\n",
+            " while i < 5000 {\n",
+            "  text = text + \"0,\"\n",
+            "  i = i + 1\n",
+            " }\n",
+            " text = text + \"0]\"\n",
+            " match parse_json(text) {\n",
+            "  Result.Ok(big) => {\n",
+            "   let mut items: List<Json> = []\n",
+            "   let mut k = 0\n",
+            "   while k < 2000 {\n",
+            "    push(items, big)\n",
+            "    k = k + 1\n",
+            "   }\n",
+            "   print(to_json(json_array(items)))\n",
+            "  },\n",
+            "  Result.Err(e) => print(e),\n",
+            " }\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(!output.status.success(), "{engine} must trap on steps");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains("E0701"), "{engine}: {all}");
+    }
+}

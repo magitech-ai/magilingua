@@ -626,23 +626,40 @@ pub(crate) fn json_emit(j: &JsonValue, out: &mut String) {
 /// level adds 1. Parser-produced trees are ≤ `MAX_JSON_DEPTH`;
 /// constructors enforce the same bound so built trees stay
 /// drop-safe and render/equality budgets apply unchanged.
-pub(crate) fn json_depth(j: &JsonValue) -> usize {
+/// Every visited node ticks the host (the `parse_json`/`to_json`
+/// precedent): a shared subtree repeated in a constructor
+/// argument is re-walked per occurrence, and each walk must be
+/// charged or constructor calls become an unticked CPU bypass
+/// (review blocker on PR #72). Returns early once the bound is
+/// exceeded — callers compare against `MAX_JSON_DEPTH` and trap.
+pub(crate) fn json_depth_counted<H: BuiltinHost>(
+    host: &mut H,
+    span: Span,
+    j: &JsonValue,
+) -> Result<usize, Control> {
     let mut max = 0usize;
     let mut stack: Vec<(&JsonValue, usize)> = vec![(j, 0)];
     while let Some((node, level)) = stack.pop() {
+        host.tick(span)?;
         match node {
             JsonValue::List(items) => {
                 max = max.max(level + 1);
+                if level + 1 > MAX_JSON_DEPTH {
+                    return Ok(level + 1);
+                }
                 stack.extend(items.iter().map(|c| (&**c, level + 1)));
             }
             JsonValue::Map(map) => {
                 max = max.max(level + 1);
+                if level + 1 > MAX_JSON_DEPTH {
+                    return Ok(level + 1);
+                }
                 stack.extend(map.values().map(|c| (&**c, level + 1)));
             }
             _ => {}
         }
     }
-    max
+    Ok(max)
 }
 
 /// Number of nodes in a JSON tree (iterative).
@@ -2014,8 +2031,7 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                 for e in items.borrow().iter() {
                     match e {
                         Value::Json(j) => {
-                            host.tick(span)?;
-                            max_child = max_child.max(json_depth(j));
+                            max_child = max_child.max(json_depth_counted(host, span, j)?);
                             elems.push(j.clone());
                         }
                         other => {
@@ -2051,8 +2067,7 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                     };
                     match v {
                         Value::Json(j) => {
-                            host.tick(span)?;
-                            max_child = max_child.max(json_depth(j));
+                            max_child = max_child.max(json_depth_counted(host, span, j)?);
                             out.insert(key, j.clone());
                         }
                         other => {

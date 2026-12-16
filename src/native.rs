@@ -1514,19 +1514,31 @@ fn mgh_json_size(j: &std::rc::Rc<MgJson>) -> u64 {
     }
     mg_total
 }
-fn mgh_json_depth(mg_j: &MgJson) -> usize {
+fn mgh_json_depth(
+    st: &mut State,
+    mg_j: &MgJson,
+    mg_s: usize,
+    mg_e: usize,
+) -> Result<usize, MgTrap> {
     let mut mg_max: usize = 0;
     let mut mg_stack: Vec<(&MgJson, usize)> = vec![(mg_j, 0)];
     while let Some((mg_node, mg_level)) = mg_stack.pop() {
+        mgh_tick(st, mg_s, mg_e)?;
         match mg_node {
             MgJson::List(mg_items) => {
                 mg_max = mg_max.max(mg_level + 1);
+                if mg_level + 1 > 512 {
+                    return Ok(mg_level + 1);
+                }
                 for mg_c in mg_items {
                     mg_stack.push((mg_c, mg_level + 1));
                 }
             }
             MgJson::Map(mg_map) => {
                 mg_max = mg_max.max(mg_level + 1);
+                if mg_level + 1 > 512 {
+                    return Ok(mg_level + 1);
+                }
                 for mg_c in mg_map.values() {
                     mg_stack.push((mg_c, mg_level + 1));
                 }
@@ -1534,7 +1546,7 @@ fn mgh_json_depth(mg_j: &MgJson) -> usize {
             _ => {}
         }
     }
-    mg_max
+    Ok(mg_max)
 }
 fn mgh_json_array(
     st: &mut State,
@@ -1544,8 +1556,7 @@ fn mgh_json_array(
 ) -> Result<std::rc::Rc<MgJson>, MgTrap> {
     let mut mg_max_child: usize = 0;
     for mg_item in mg_items.iter() {
-        mgh_tick(st, mg_s, mg_e)?;
-        mg_max_child = mg_max_child.max(mgh_json_depth(mg_item));
+        mg_max_child = mg_max_child.max(mgh_json_depth(st, mg_item, mg_s, mg_e)?);
     }
     if mg_max_child + 1 > 512 {
         return Err(MgTrap::coded(
@@ -1580,8 +1591,7 @@ fn mgh_json_object(
                 ));
             }
         };
-        mgh_tick(st, mg_s, mg_e)?;
-        mg_max_child = mg_max_child.max(mgh_json_depth(mg_v));
+        mg_max_child = mg_max_child.max(mgh_json_depth(st, mg_v, mg_s, mg_e)?);
         mg_out.insert(mg_key, mg_v.clone());
     }
     if mg_max_child + 1 > 512 {
@@ -7855,31 +7865,51 @@ impl<'a> FnGen<'a> {
             }
             Builtin::JsonArray => {
                 let (ae, aty) = one_arg(self)?;
-                if aty != STy::List(Box::new(STy::Json)) {
+                // Unannotated `[]` infers a default element type
+                // here (List<Int>); the checker accepted it
+                // against List<Json>. An empty literal has no
+                // elements (and no side effects) to convert.
+                let empty_never = Self::is_empty_coll(&args[0].value);
+                if aty != STy::List(Box::new(STy::Json)) && !empty_never {
                     return Err(
                         self.unsupported("`json_array` of a non-List<Json>", args[0].value.span)
                     );
                 }
                 let at = self.fresh("a");
                 let rt = self.fresh("r");
+                let coll = if empty_never {
+                    "&vec![]".to_string()
+                } else {
+                    format!("&*{at}.borrow()")
+                };
                 Ok((
                     format!(
-                        "{{ let {at} = {ae}; let {rt} = mgh_json_array(st, &*{at}.borrow(), {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                        "{{ let {at} = {ae}; let {rt} = mgh_json_array(st, {coll}, {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
                     ),
                     STy::Json,
                 ))
             }
             Builtin::JsonObject => {
                 let (ae, aty) = one_arg(self)?;
-                if aty != STy::Map(Box::new(STy::Str), Box::new(STy::Json)) {
+                // Unannotated `[:]` gets default key/value types
+                // here; the checker accepted it against
+                // Map<Str, Json>. An empty literal has no
+                // entries to convert.
+                let empty_never = Self::is_empty_coll(&args[0].value);
+                if aty != STy::Map(Box::new(STy::Str), Box::new(STy::Json)) && !empty_never {
                     return Err(self
                         .unsupported("`json_object` of a non-Map<Str, Json>", args[0].value.span));
                 }
                 let at = self.fresh("a");
                 let rt = self.fresh("r");
+                let coll = if empty_never {
+                    "&std::collections::BTreeMap::new()".to_string()
+                } else {
+                    format!("&*{at}.borrow()")
+                };
                 Ok((
                     format!(
-                        "{{ let {at} = {ae}; let {rt} = mgh_json_object(st, &*{at}.borrow(), {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
+                        "{{ let {at} = {ae}; let {rt} = mgh_json_object(st, {coll}, {s}, {e})?; mgh_charge(st, mgh_json_size(&{rt}), {s}, {e})?; {rt} }}"
                     ),
                     STy::Json,
                 ))
