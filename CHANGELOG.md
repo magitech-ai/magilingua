@@ -5,6 +5,30 @@ All notable changes to Magilingua are recorded here. The format follows
 adheres to semantic versioning with pre-1.0 terms: minor versions may break
 APIs until 1.0.0.
 
+## [0.2.0] - 2026-12-16
+
+Pilot-driven surface additions (agent soak findings), published to
+crates.io. No breaking changes for language/CLI users since 0.1.0
+(library `Type`/`Value` gain the `Json` variant, permitted under
+pre-1.0 minor-version terms).
+
+### Added
+
+- `sort` builtin for homogeneous `List<Int|Float|Str>`: returns a new
+  ascending list, input unchanged; Float NaN traps E0611.
+- JSON as a first-class `Json` dynamic type: `parse_json`/`to_json`
+  plus accessors (`json_type`, `json_get`, `json_index`, `json_str`,
+  `json_int`, `json_float`, `json_bool`, `json_len`, `json_keys`).
+  Bounded parsing (depth 512, 100,000 values) with identical
+  `Result.Err` messages on all engines; pure (no effects).
+- `docs/builtins.md`: complete signature reference for all 44 builtins.
+
+### Changed
+
+- Crate metadata completed for crates.io publication
+  (`cargo install magilingua`); CLI `--version` now derives from the
+  package version.
+
 ## [0.1.0] - 2026-12-16
 
 First release: a complete agent-native language with three engines over one
