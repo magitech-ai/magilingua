@@ -17,6 +17,11 @@ pub enum Type {
     Result(Box<Type>, Box<Type>),
     Record(BTreeMap<String, Type>),
     Enum(String),
+    /// A JSON value tree (the `Json` dynamic type): produced by
+    /// `parse_json`, consumed by the `json_*` accessors and
+    /// `to_json`. Not a map key, not ordered; equality is
+    /// structural. See `crate::runtime::JsonValue`.
+    Json,
     /// A callable value: parameter types, result type, and
     /// the effect set a call through this type may perform
     /// (the lambda's declared effects, or its inferred set
@@ -54,6 +59,7 @@ impl Type {
                 format!("{{ {inner} }}")
             }
             Type::Enum(name) => name.clone(),
+            Type::Json => "Json".into(),
             Type::Fn {
                 params,
                 ret,

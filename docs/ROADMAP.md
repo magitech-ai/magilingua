@@ -255,6 +255,27 @@ ease. Nothing here is implied to exist today.
       checker E0302 for unorderable element types). A
       closure-comparator `sort_by` remains a later slice if a
       consumer needs key-based ordering.
+  - [x] JSON builtins (2026-12-16): a first-class `Json` dynamic
+      tree type with `parse_json`/`to_json` and accessors
+      (`json_type`, `json_get`, `json_index`, `json_str`,
+      `json_int`, `json_float`, `json_bool`, `json_len`,
+      `json_keys`). Pure (no effects); parse bounded at depth
+      512 / 100,000 values with per-value step ticks; failures
+      are `Result.Err` values with byte-offset messages,
+      identical across engines (hand-ported parser/emitter in
+      the native prelude); display renders canonical JSON under
+      the usual elision budgets; equality structural; not a map
+      key, not ordered, not iterable. Consumer: the pilot-soak
+      json-names agent, which hand-parsed with `split` on
+      `"name": "` (magirunes `docs/magilingua-pilot-2026-12-16.md`
+      follow-up #1), and every agent consuming JSON tool output.
+      Probe: `json_builtins_all_engines`,
+      `json_parse_errors_all_engines`,
+      `json_equality_and_containers`,
+      `json_string_escapes_round_trip`, `json_checker_errors`
+      in `tests/cli.rs`; depth-cap and escape counterfactuals
+      verified failing; parse+`to_json` memory minimum measured
+      identical across engines (550).
 
 ## v0.5 — native backend
 

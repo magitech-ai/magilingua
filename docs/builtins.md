@@ -1,6 +1,6 @@
 # Built-in functions
 
-Complete signature reference for Magilingua's 32 builtins
+Complete signature reference for Magilingua's 44 builtins
 (source of truth: `src/builtins.rs` names/effects +
 `src/runtime.rs` `execute_builtin` semantics; checker arg
 rules in `src/check.rs`). Effects gate before arguments
@@ -38,6 +38,17 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | `min` / `max` | `min(a: T, b: T) -> T` (Int/Float only) | — | Same-type operands; `Str` is rejected by the checker (use `<` directly). |
 | `range` | `range(a: Int, b: Int) -> List<Int>` | — | Materializes `[a, b)`; `for i in range(a, b)` is lazy. |
 | `sort` | `sort(xs: List<T>) -> List<T>` (T = Int/Float/Str) | — | Returns a new ascending list; the input is unchanged. Float NaN traps E0611. Unannotated `[]` is E0302 (`List<Never>`) — annotate empty lists as usual. |
+| `parse_json` | `parse_json(s: Str) -> Result<Json, Str>` | — | Parses one JSON document. Malformed input, nesting deeper than 512, or more than 100,000 values is `Err` with a `json: ... at offset N` message (byte offset). Duplicate keys: last wins. Integer lexemes in `i64` range are `Int`; other numbers are finite `Float`. |
+| `to_json` | `to_json(j: Json) -> Str` | — | Canonical JSON text: sorted object keys, compact separators, strings escaped. |
+| `json_type` | `json_type(j: Json) -> Str` | — | `"null"`, `"bool"`, `"int"`, `"float"`, `"string"`, `"array"`, `"object"`. |
+| `json_get` | `json_get(j: Json, key: Str) -> Option<Json>` | — | Object member; `None` for non-objects and missing keys. |
+| `json_index` | `json_index(j: Json, i: Int) -> Option<Json>` | — | Array element (0-based); `None` out of range or for non-arrays. |
+| `json_str` | `json_str(j: Json) -> Option<Str>` | — | `None` unless the value is a JSON string. |
+| `json_int` | `json_int(j: Json) -> Option<Int>` | — | Only JSON integers; floats are `None` (no coercion). |
+| `json_float` | `json_float(j: Json) -> Option<Float>` | — | Integers coerce to `Float`; others are `None`. |
+| `json_bool` | `json_bool(j: Json) -> Option<Bool>` | — | |
+| `json_len` | `json_len(j: Json) -> Option<Int>` | — | Array/object length; `None` for scalars. |
+| `json_keys` | `json_keys(j: Json) -> Option<List<Str>>` | — | Object keys in sorted order; `None` for non-objects. |
 | `assert` | `assert(cond: Bool) -> Nil` | — | Traps E0503 with a fixed message. |
 | `assert_eq` | `assert_eq(a: T, b: T) -> Nil` | — | Operands must have joinable (compatible) types, else E0302. Traps E0503 with rendered operands. |
 | `panic` | `panic(msg: Str) -> Never` | — | Traps E0605; usable in any expression position. |
@@ -54,8 +65,8 @@ containers; containers `[a, b]`, maps `["k": v]` (empty map
 `[]`), records `{ f: v }`, enums bare `Enum.Variant` or
 with payloads `Enum.Variant(args)`,
 `Option.Some(x)`, `Result.Ok(x)`, closures as bare `fn`.
-Past depth 512 or 10,000 rendered nodes, subtrees elide
-to `…`.
+JSON values render as canonical JSON text. Past depth 512
+or 10,000 rendered nodes, subtrees elide to `…`.
 
 ## Syntax field notes (verified against the implementation)
 

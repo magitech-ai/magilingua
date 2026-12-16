@@ -6542,3 +6542,312 @@ fn sort_memory_budget_parity() {
         }
     }
 }
+
+#[test]
+fn json_builtins_all_engines() {
+    let dir = TempDir::new("json-builtins");
+    let file = dir.write("prog.magilingua",
+        concat!(
+            "fn must(j: Option<Json>) -> Json {\n",
+            "    match j {\n",
+            "        Option.Some(v) => v,\n",
+            "        Option.None => panic(\"missing\"),\n",
+            "    }\n",
+            "}\n",
+            "fn name_of(item: Json) -> Str {\n",
+            "    match json_str(must(json_get(item, \"name\"))) {\n",
+            "        Option.Some(s) => s,\n",
+            "        Option.None => \"?\",\n",
+            "    }\n",
+            "}\n",
+            "fn main() effects(io) {\n",
+            "    let doc = parse_json(\"[{\\\"name\\\": \\\"ada\\\", \\\"age\\\": 36}, {\\\"name\\\": \\\"alan\\\", \\\"age\\\": 41.5, \\\"ok\\\": true, \\\"tags\\\": [1, null]}]\")\n",
+            "    match doc {\n",
+            "        Result.Ok(root) => {\n",
+            "            print(json_type(root))\n",
+            "            print(str(json_len(root)))\n",
+            "            print(name_of(must(json_index(root, 0))))\n",
+            "            print(name_of(must(json_index(root, 1))))\n",
+            "            let second = must(json_index(root, 1))\n",
+            "            print(str(json_float(must(json_get(second, \"age\")))))\n",
+            "            print(str(json_bool(must(json_get(second, \"ok\")))))\n",
+            "            print(str(json_str(must(json_get(second, \"age\")))))\n",
+            "            print(str(json_keys(second)))\n",
+            "            print(str(json_index(must(json_get(second, \"tags\")), 1)))\n",
+            "            print(to_json(root))\n",
+            "            print(str(root))\n",
+            "            print(str(json_get(root, \"missing\")))\n",
+            "            print(str(json_index(root, 9)))\n",
+            "            print(str(parse_json(\"not json\")))\n",
+            "            print(str(parse_json(\"{\\\"a\\\":1} trailing\")))\n",
+            "            print(str(parse_json(\"[1,]\")))\n",
+            "            print(str(parse_json(\"01\")))\n",
+            "            print(str(parse_json(\"\\\"\\\\ud83d\\\\ude00\\\"\")))\n",
+            "            print(str(parse_json(\"3.5e2\")))\n",
+            "            print(str(parse_json(\"9999999999999999999999\")))\n",
+            "            print(str(parse_json(\"\\\"a\\\\u0001b\\\"\")))\n",
+            "            match parse_json(\"\\\"a\\\\u0001b\\\"\") {\n",
+            "                Result.Ok(v) => print(to_json(v)),\n",
+            "                Result.Err(e2) => print(e2),\n",
+            "            }\n",
+            "        },\n",
+            "        Result.Err(e) => print(e),\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "array\nOption.Some(2)\nada\nalan\nOption.Some(41.5)\nOption.Some(true)\nOption.None\nOption.Some([\"age\", \"name\", \"ok\", \"tags\"])\nOption.Some(null)\n[{\"age\":36,\"name\":\"ada\"},{\"age\":41.5,\"name\":\"alan\",\"ok\":true,\"tags\":[1,null]}]\n[{\"age\":36,\"name\":\"ada\"},{\"age\":41.5,\"name\":\"alan\",\"ok\":true,\"tags\":[1,null]}]\nOption.None\nOption.None\nResult.Err(\"json: invalid literal at offset 0\")\nResult.Err(\"json: trailing characters at offset 8\")\nResult.Err(\"json: expected value at offset 3\")\nResult.Err(\"json: invalid number at offset 1\")\nResult.Ok(\"😀\")\nResult.Ok(350.0)\nResult.Ok(10000000000000000000000.0)\nResult.Ok(\"a\\u0001b\")\n\"a\\u0001b\"\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn json_parse_errors_all_engines() {
+    let dir = TempDir::new("json-parse-errors");
+    let file = dir.write("prog.magilingua",
+        concat!(
+            "fn show(r: Result<Json, Str>) -> Str {\n",
+            "    match r {\n",
+            "        Result.Ok(v) => str(v),\n",
+            "        Result.Err(e) => e,\n",
+            "    }\n",
+            "}\n",
+            "fn main() effects(io) {\n",
+            "    let a = parse_json(\"{\\\"x\\\": [1, 2.5, \\\"s\\\", null, true], \\\"y\\\": {}}\")\n",
+            "    let b = parse_json(\"{\\\"y\\\": {}, \\\"x\\\": [1, 2.5, \\\"s\\\", null, true]}\")\n",
+            "    match a {\n",
+            "        Result.Ok(ja) => {\n",
+            "            print(str(ja == ja))\n",
+            "            match b {\n",
+            "                Result.Ok(jb) => print(str(ja == jb)),\n",
+            "                Result.Err(e) => print(e),\n",
+            "            }\n",
+            "            match parse_json(\"1\") {\n",
+            "                Result.Ok(one) => print(str(ja == one)),\n",
+            "                Result.Err(e) => print(e),\n",
+            "            }\n",
+            "            let mut deep = \"[\"\n",
+            "            let mut i = 0\n",
+            "            while i < 600 {\n",
+            "                deep = deep + \"[\"\n",
+            "                i = i + 1\n",
+            "            }\n",
+            "            print(show(parse_json(deep)))\n",
+            "            print(show(parse_json(\"\")))\n",
+            "            print(show(parse_json(\"  \")))\n",
+            "            print(show(parse_json(\"{\\\"a\\\":1,\\\"a\\\":2}\")))\n",
+            "            print(show(parse_json(\"-0.0\")))\n",
+            "            print(show(parse_json(\"1e999\")))\n",
+            "            print(show(parse_json(\"\\\"bad\\\\x\\\"\")))\n",
+            "            print(show(parse_json(\"\\\"\\\\ud83d x\\\"\")))\n",
+            "            print(show(parse_json(\"[1 2]\")))\n",
+            "            print(show(parse_json(\"[1,2,]\")))\n",
+            "            print(show(parse_json(\"{\\\"a\\\" 1}\")))\n",
+            "            print(show(parse_json(\"nul\")))\n",
+            "            print(show(parse_json(\"9223372036854775807\")))\n",
+            "            print(show(parse_json(\"9223372036854775808\")))\n",
+            "        },\n",
+            "        Result.Err(e) => print(e),\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "true\ntrue\nfalse\njson: nesting too deep at offset 512\njson: expected value at offset 0\njson: expected value at offset 2\n{\"a\":2}\n-0.0\njson: number out of range at offset 5\njson: invalid escape at offset 6\njson: unpaired surrogate at offset 7\njson: expected ',' or ']' at offset 3\njson: expected value at offset 5\njson: expected ':' at offset 5\njson: invalid literal at offset 0\n9223372036854775807\n9223372036854776000.0\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn json_equality_and_containers() {
+    let dir = TempDir::new("json-equality");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            "    let ja = match parse_json(\"[1, [2, 3]]\") {\n",
+            "        Result.Ok(v) => v,\n",
+            "        Result.Err(e) => panic(e),\n",
+            "    }\n",
+            "    let jb = match parse_json(\"[1, [2, 3]]\") {\n",
+            "        Result.Ok(v) => v,\n",
+            "        Result.Err(e) => panic(e),\n",
+            "    }\n",
+            "    assert_eq(ja, jb)\n",
+            "    print(\"eq-ok\")\n",
+            "    print(str(ja != jb))\n",
+            "    let xs = [ja, jb]\n",
+            "    print(str(xs))\n",
+            "    let m: Map<Str, Json> = [\"k\": ja]\n",
+            "    print(str(m))\n",
+            "    print(type_of(ja))\n",
+            "    assert_eq(parse_json(\"1\"), parse_json(\"1\"))\n",
+            "    print(\"result-eq-ok\")\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "eq-ok\nfalse\n[[1,[2,3]], [1,[2,3]]]\n[\"k\": [1,[2,3]]]\nJson\nresult-eq-ok\n",
+            "{engine}"
+        );
+    }
+}
+
+#[test]
+fn json_checker_errors() {
+    let dir = TempDir::new("json-checker-errors");
+    for (tag, src, needle) in [
+        (
+            "get-on-str",
+            "fn main() { print(str(json_get(\"x\", \"k\"))) }\n",
+            "E0302",
+        ),
+        (
+            "parse-non-str",
+            "fn main() { print(str(parse_json(42))) }\n",
+            "E0302",
+        ),
+        (
+            "accessor-on-int",
+            "fn main() { print(str(json_str(3))) }\n",
+            "E0302",
+        ),
+        (
+            "for-over-json",
+            "fn f(j: Json) -> Int { let mut n = 0\n for x in j { n = n + 1 }\n n }\nfn main() { print(str(f(parse_json(\"1\")))) }\n",
+            "E0302",
+        ),
+        (
+            "json-as-map-key",
+            "fn main() effects(io) {\n let j = match parse_json(\"1\") { Result.Ok(v) => v, Result.Err(e) => panic(e) }\n let mut m: Map<Json, Int> = [:]\n set(m, j, 2)\n}\n",
+            "E0312",
+        ),
+        (
+            "compare-json-str",
+            "fn main() effects(io) {\n match parse_json(\"1\") { Result.Ok(v) => print(str(v == \"x\")), Result.Err(e) => print(e) }\n}\n",
+            "E0310",
+        ),
+    ] {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        let output = run(&["check", file.to_str().unwrap()], dir.path());
+        assert!(!output.status.success(), "{tag} must not check");
+        let all = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(all.contains(needle), "{tag}: {all}");
+    }
+}
+
+#[test]
+fn json_string_escapes_round_trip() {
+    let dir = TempDir::new("json-escapes");
+    let file = dir.write(
+        "prog.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            "    let src = \"\\\"a\\\\\\\"b\\\\\\\\c\\\\nd\\\\te\\\\u0001f\\\"\"\n",
+            "    match parse_json(src) {\n",
+            "        Result.Ok(v) => {\n",
+            "            print(to_json(v))\n",
+            "            print(str(v))\n",
+            "            match json_str(v) {\n",
+            "                Option.Some(s) => print(s),\n",
+            "                Option.None => print(\"none\"),\n",
+            "            }\n",
+            "            match parse_json(to_json(v)) {\n",
+            "                Result.Ok(v2) => print(str(v == v2)),\n",
+            "                Result.Err(e) => print(e),\n",
+            "            }\n",
+            "        },\n",
+            "        Result.Err(e) => print(e),\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        let output = run(
+            &[
+                "run",
+                file.to_str().unwrap(),
+                "--engine",
+                engine,
+                "--allow",
+                "io",
+            ],
+            dir.path(),
+        );
+        assert!(
+            output.status.success(),
+            "{engine}: {} {}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            stdout(&output),
+            "\"a\\\"b\\\\c\\nd\\te\\u0001f\"\n\"a\\\"b\\\\c\\nd\\te\\u0001f\"\na\"b\\c\nd\te\u{1}f\ntrue\n",
+            "{engine}"
+        );
+    }
+}
