@@ -32,11 +32,15 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // Formatter idempotence through a reparse (the formatted
-    // text must itself load and format to itself).
+    // text must itself load and format to itself). A checked
+    // program whose formatted output does not reparse is a
+    // formatter bug — crash, don't skip.
     let once = format_program(program);
-    if let Some((reparsed, _)) = magilingua::load("fuzz.magilingua", &once).ready() {
-        assert_eq!(once, format_program(reparsed), "formatter not idempotent");
-    }
+    let reloaded = magilingua::load("fuzz.magilingua", &once);
+    let (reparsed, _) = reloaded
+        .ready()
+        .expect("formatted output must reparse");
+    assert_eq!(once, format_program(reparsed), "formatter not idempotent");
 
     // Describe surface must never panic either.
     let _ = magilingua::describe_json(checked);
