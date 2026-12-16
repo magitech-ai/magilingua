@@ -1,0 +1,15 @@
+## Modules: `import "shapes.magilingua" as shapes` namespaces the
+## library's declarations — both files may define `helper`, and
+## qualified references (shapes.helper(), shapes.Shape.Circle)
+## resolve to the library's. Run: magilingua run examples/modules/main.magilingua
+import "shapes.magilingua" as shapes
+
+fn helper() -> Int {
+    1
+}
+
+fn main() effects(io) {
+    print(str(helper() + shapes.helper()))
+    print(str(shapes.area(shapes.Shape.Circle(2))))
+    print(str(shapes.area(shapes.Shape.Rect(3, 4))))
+}
