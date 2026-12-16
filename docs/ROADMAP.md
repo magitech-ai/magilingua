@@ -242,6 +242,19 @@ ease. Nothing here is implied to exist today.
       (presence-triggered, never consulted). Consumer: library
       hosts embedding Magilingua that need a virtual clock or
       an audited entropy stream (the fs slice's consumer).
+  - [x] `sort` builtin (2026-12-16): `sort(xs)` returns a new
+      ascending `List<T>` for T in {Int, Float, Str}; the input
+      list is not mutated. Pure (no effect), charged per
+      element (step tick) plus the result allocation. Float
+      NaN traps E0611, matching `<`. Consumer: the pilot-soak
+      agents, four of whom hand-rolled bubble/selection sorts
+      after grepping to confirm no sort existed (magirunes
+      `docs/magilingua-pilot-2026-12-16.md`). Probe:
+      `sort_builtin_all_engines` + `sort_checker_and_nan_errors`
+      in `tests/cli.rs` (tree/VM/native identical output,
+      checker E0302 for unorderable element types). A
+      closure-comparator `sort_by` remains a later slice if a
+      consumer needs key-based ordering.
 
 ## v0.5 — native backend
 

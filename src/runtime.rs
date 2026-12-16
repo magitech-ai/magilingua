@@ -1247,6 +1247,49 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
             }
             (other, _) => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },
+        Builtin::Sort => match arg(0) {
+            Value::List(items) => {
+                let mut elems = items.borrow().clone();
+                let mut kind: Option<u8> = None;
+                for v in &elems {
+                    let tag = match v {
+                        Value::Int(_) => 0,
+                        Value::Float(f) => {
+                            if f.is_nan() {
+                                return Err(Control::Trap(Trap::new(
+                                    E0611,
+                                    format!("`{name}` cannot compare its arguments"),
+                                    span,
+                                )));
+                            }
+                            1
+                        }
+                        Value::Str(_) => 2,
+                        other => {
+                            return Err(Control::Trap(builtin_type_trap(name, other, span)));
+                        }
+                    };
+                    if kind.is_none() {
+                        kind = Some(tag);
+                    } else if kind != Some(tag) {
+                        return Err(Control::Trap(Trap::new(
+                            E0611,
+                            format!("`{name}` cannot compare its arguments"),
+                            span,
+                        )));
+                    }
+                    host.tick(span)?;
+                }
+                elems.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
+                // No allocation charge here: both shared-engine
+                // callers charge the builtin result themselves
+                // (`charge_for`), and native charges its clone
+                // once — an internal charge would double-count
+                // on tree/VM and break memory parity.
+                Ok(Value::list(elems))
+            }
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
         Builtin::Assert => match arg(0) {
             Value::Bool(true) => Ok(Value::Nil),
             Value::Bool(false) => Err(Control::Trap(Trap::new(E0503, "assertion failed", span))),

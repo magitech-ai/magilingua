@@ -2824,6 +2824,32 @@ impl<'a> Checker<'a> {
                 }
                 Type::Int
             }
+            Builtin::Sort => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    let ty = self.infer_expr(&args[0].value);
+                    match &ty {
+                        Type::List(inner)
+                            if matches!(**inner, Type::Int | Type::Float | Type::Str) =>
+                        {
+                            return ty;
+                        }
+                        Type::Never => return Type::Never,
+                        _ => {
+                            self.error(
+                                E0302,
+                                format!(
+                                    "`{name}` expects List<Int>, List<Float>, or List<Str>, found `{}`",
+                                    ty.render()
+                                ),
+                                args[0].value.span,
+                            );
+                            return Type::Never;
+                        }
+                    }
+                }
+                Type::Never
+            }
             Builtin::Range => {
                 if arity(self, 2) {
                     self.reject_named(&args[0], "built-in functions");

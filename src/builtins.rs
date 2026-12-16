@@ -50,6 +50,7 @@ builtins! {
     Min => ("min", None),
     Max => ("max", None),
     Range => ("range", None),
+    Sort => ("sort", None),
     Assert => ("assert", None),
     AssertEq => ("assert_eq", None),
     Panic => ("panic", None),
