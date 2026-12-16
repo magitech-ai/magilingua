@@ -3,6 +3,6 @@ fn greet(name: Str) -> Str {
     f"Hello, {name}!"
 }
 
-fn main() {
+fn main() effects(io) {
     print(greet("world"))
 }
