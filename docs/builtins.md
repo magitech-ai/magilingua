@@ -82,7 +82,30 @@ or 10,000 rendered nodes, subtrees elide to `…`.
   are lexer errors and there is no `!` prefix negation
   (use `not`); `!=` inequality is a valid operator.
 - `nil` is the Nil literal expression (e.g. a no-op match arm:
-  `Option.None => nil`).
+  `Option.None => nil`). An empty block arm (`Option.None => {}`)
+  is also accepted as a no-op.
+- **Forms that do not exist** (each was an agent's first-try guess;
+  the corresponding diagnostic is shown, all verified on 0.1.0–0.3.0):
+  - `var x = ...` — no `var` keyword; use `let mut x = ...` (E0207).
+  - `List<Int>()` / `Map<Str, Int>()` constructors — containers are
+    literals with an annotation in `let`: `let mut xs: List<Int> = []`.
+    `List<Int>()` yields E0203; `Map<Str, Int>()` in a `let` binding
+    yields E0207 (the comma in the type arguments terminates the
+    statement), and E0203 where a comma is legal.
+  - Method calls such as `s.len()`, `content.split("\n")`,
+    `line.trim()` — builtins are free functions:
+    `len(s)`, `split(content, "\n")`, `trim(line)` (E0304).
+  - Tuple syntax `(a, b)` and tuple patterns `(Some(x), None)` —
+    there are no tuples (use records or nested matches) (E0202).
+  - Paren-less calls `print str(x)` — calls always use parentheses
+    (E0207).
+  - Lambda parameters need types and a return arrow:
+    `fn(a: Str, b: Str) -> Bool { ... }`. Unannotated parameters
+    are E0202; annotated parameters with the arrow omitted are
+    E0308 (the body's type does not match the inferred `Nil`).
+  - Statements inside a block are newline-separated with **no**
+    trailing comma; the comma belongs after the arm's closing
+    brace: `Option.Some(n) => { push(xs, n) },` (E0207).
 - String escapes: `\n \t \r \0 \\ \" \{ \} \u{...}`.
   In interpolation `f"..."`, literal braces are `{{` / `}}`.
 - Strings compare lexicographically with `<`, `==`, etc.
