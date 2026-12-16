@@ -1281,9 +1281,12 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                     host.tick(span)?;
                 }
                 elems.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
-                let result = Value::list(elems);
-                host.charge(charged_size(&result, &mut HashSet::new()), span)?;
-                Ok(result)
+                // No allocation charge here: both shared-engine
+                // callers charge the builtin result themselves
+                // (`charge_for`), and native charges its clone
+                // once — an internal charge would double-count
+                // on tree/VM and break memory parity.
+                Ok(Value::list(elems))
             }
             other => Err(Control::Trap(builtin_type_trap(name, other, span))),
         },

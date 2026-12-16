@@ -6482,3 +6482,63 @@ fn sort_checker_and_nan_errors() {
         assert!(all.contains("E0611"), "{engine}: {all}");
     }
 }
+
+#[test]
+fn sort_memory_budget_parity() {
+    // Allocation parity is byte-exact across engines (unlike
+    // step-trap points): the sort result must be charged exactly
+    // once per engine. 5664 is the measured whole-program
+    // --max-memory minimum for this program on all three
+    // engines; if the allocation model changes, update the pin
+    // deliberately. A double charge on tree/VM (the review
+    // blocker this pins) raises their minima by charged_size
+    // (2416 here) and fails the at-budget arm.
+    let dir = TempDir::new("sort-memory-parity");
+    let file = dir.write(
+        "mem.magilingua",
+        concat!(
+            "fn main() effects(io) {\n",
+            " let mut xs: List<Int> = []\n",
+            " let mut i = 100\n",
+            " while i > 0 {\n",
+            "  push(xs, i)\n",
+            "  i = i - 1\n",
+            " }\n",
+            " print(str(sort(xs)))\n",
+            "}\n",
+        ),
+    );
+    for engine in ["tree", "vm", "native"] {
+        for (mem, should_pass) in [("5664", true), ("5663", false)] {
+            let output = run(
+                &[
+                    "run",
+                    file.to_str().unwrap(),
+                    "--engine",
+                    engine,
+                    "--allow",
+                    "io",
+                    "--max-memory",
+                    mem,
+                ],
+                dir.path(),
+            );
+            if should_pass {
+                assert!(
+                    output.status.success(),
+                    "{engine} at {mem}: {} {}",
+                    stdout(&output),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            } else {
+                assert!(!output.status.success(), "{engine} at {mem} must trap");
+                let all = format!(
+                    "{}{}",
+                    stdout(&output),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(all.contains("E0704"), "{engine} at {mem}: {all}");
+            }
+        }
+    }
+}
