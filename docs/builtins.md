@@ -8,7 +8,9 @@ evaluate; wrong argument types trap E0611.
 
 Conventions: `T`/`K`/`V` are the caller's element/key/value
 types. `Option<T>` is `None` or `Some(v)`. `Result<Ok, Err>`
-is `Result.Ok(v)` / `Result.Err(e)`.
+is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
+(`push`, `pop`, `set`) and indexed assignment require a
+`let mut` binding.
 
 | Builtin | Signature | Effect | Notes |
 | --- | --- | --- | --- |
@@ -22,7 +24,7 @@ is `Result.Ok(v)` / `Result.Err(e)`.
 | `set` | `set(m: Map<K,V>, k: K, v: V) -> Nil` | — | Inserts/replaces. |
 | `keys` | `keys(m: Map<K,V>) -> List<K>` | — | Sorted (BTree order). |
 | `has` | `has(m: Map<K,V>, k: K) -> Bool` | — | Maps only (not lists). |
-| `join` | `join(xs: List<T>, sep: Str) -> Str` | — | Elements display-rendered (`Str` raw). |
+| `join` | `join(xs: List<Str>, sep: Str) -> Str` | — | Checker requires `List<Str>`; convert elements with `str(x)` first. |
 | `split` | `split(s: Str, sep: Str) -> List<Str>` | — | Empty `sep` splits into chars. `split(text, "\n")` keeps empty pieces — `trim` + skip `""` for lines. |
 | `trim` | `trim(s: Str) -> Str` | — | Whitespace both ends. |
 | `contains` | `contains(s: Str, sub: Str) -> Bool` | — | Strings only — no list membership; hand-roll or use a map set. |
@@ -32,7 +34,7 @@ is `Result.Ok(v)` / `Result.Err(e)`.
 | `parse_int` | `parse_int(s: Str) -> Option<Int>` | — | Trims, then parses; `None` on failure. |
 | `parse_float` | `parse_float(s: Str) -> Option<Float>` | — | As `parse_int`. |
 | `abs` | `abs(n: Int) -> Int` (`abs(x: Float) -> Float`) | — | Int overflow traps E0601. |
-| `min` / `max` | `min(a: T, b: T) -> T` (Int/Float/Str) | — | Same-type operands. |
+| `min` / `max` | `min(a: T, b: T) -> T` (Int/Float only) | — | Same-type operands; `Str` is rejected by the checker (use `<` directly). |
 | `range` | `range(a: Int, b: Int) -> List<Int>` | — | Materializes `[a, b)`; `for i in range(a, b)` is lazy. |
 | `assert` | `assert(cond: Bool) -> Nil` | — | Traps E0503 with a fixed message. |
 | `assert_eq` | `assert_eq(a: Any, b: Any) -> Nil` | — | Traps E0503 with rendered operands. |
