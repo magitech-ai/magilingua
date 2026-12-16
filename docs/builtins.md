@@ -4,7 +4,8 @@ Complete signature reference for Magilingua's 32 builtins
 (source of truth: `src/builtins.rs` names/effects +
 `src/runtime.rs` `execute_builtin` semantics; checker arg
 rules in `src/check.rs`). Effects gate before arguments
-evaluate; wrong argument types trap E0611.
+evaluate; wrong argument types are checker errors (E0302)
+or, for values the checker cannot see, runtime traps (E0611).
 
 Conventions: `T`/`K`/`V` are the caller's element/key/value
 types. `Option<T>` is `None` or `Some(v)`. `Result<Ok, Err>`
@@ -16,7 +17,7 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | --- | --- | --- | --- |
 | `print` | `print(s: Str) -> Nil` | io | Adds a trailing newline. Non-Str is a checker error; use `str(x)` first. |
 | `str` | `str(x: Any) -> Str` | — | Display rendering (see below). |
-| `type_of` | `type_of(x: Any) -> Str` | — | `"Int"`, `"List"`, `"Record"`, `"Fn"`, … |
+| `type_of` | `type_of(x: Any) -> Str` | — | Rendered type label: `"Int"`, `"List<Int>"` (bare `"List"` when empty), the enum name for enum values, `"Fn"`, … |
 | `len` | `len(x: Str \| List<T> \| Map<K,V>) -> Int` | — | Str counts characters, not bytes. |
 | `push` | `push(xs: List<T>, v: T) -> Nil` | — | Mutates in place (shared). |
 | `pop` | `pop(xs: List<T>) -> Option<T>` | — | `None` when empty. |
@@ -32,15 +33,15 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 | `ends_with` | `ends_with(s: Str, suffix: Str) -> Bool` | — | |
 | `chars` | `chars(s: Str) -> List<Str>` | — | One-character strings. |
 | `parse_int` | `parse_int(s: Str) -> Option<Int>` | — | Trims, then parses; `None` on failure. |
-| `parse_float` | `parse_float(s: Str) -> Option<Float>` | — | As `parse_int`. |
+| `parse_float` | `parse_float(s: Str) -> Option<Float>` | — | As `parse_int`, plus non-finite results are rejected (`"inf"`/`"nan"` → `None`). |
 | `abs` | `abs(n: Int) -> Int` (`abs(x: Float) -> Float`) | — | Int overflow traps E0601. |
 | `min` / `max` | `min(a: T, b: T) -> T` (Int/Float only) | — | Same-type operands; `Str` is rejected by the checker (use `<` directly). |
 | `range` | `range(a: Int, b: Int) -> List<Int>` | — | Materializes `[a, b)`; `for i in range(a, b)` is lazy. |
 | `assert` | `assert(cond: Bool) -> Nil` | — | Traps E0503 with a fixed message. |
-| `assert_eq` | `assert_eq(a: Any, b: Any) -> Nil` | — | Traps E0503 with rendered operands. |
+| `assert_eq` | `assert_eq(a: T, b: T) -> Nil` | — | Operands must have joinable (compatible) types, else E0302. Traps E0503 with rendered operands. |
 | `panic` | `panic(msg: Str) -> Never` | — | Traps E0605; usable in any expression position. |
-| `float` | `float(x: Int \| Float) -> Float` | — | Strings are not parsed here — use `parse_float`. |
-| `int` | `int(x: Int \| Float) -> Int` | — | Float truncates; out-of-range traps E0601. |
+| `float` | `float(x: Int) -> Float` | — | Int only — identity on Float is a checker error (E0302). Strings: use `parse_float`. |
+| `int` | `int(x: Float) -> Int` | — | Float only — identity on Int is a checker error (E0302). Truncates; out-of-range traps E0601. |
 | `clock_ms` | `clock_ms() -> Int` | time | Milliseconds since epoch. |
 | `rand_int` | `rand_int(low: Int, high: Int) -> Int` | rand | `[low, high)`; `low >= high` traps E0611. Seeded per run (`--seed`). |
 | `read_file` | `read_file(path: Str) -> Result<Str, Str>` | fs | Confined to `--fs-root`; escapes trap E0703. |
@@ -49,15 +50,17 @@ is `Result.Ok(v)` / `Result.Err(e)`. Mutating builtins
 Display rendering (`str(x)`, interpolation, `print` payloads):
 scalars plain; strings raw at top level, quoted inside
 containers; containers `[a, b]`, maps `["k": v]` (empty map
-`[]`), records `{ f: v }`, enums `Enum.Variant(args)`,
+`[]`), records `{ f: v }`, enums bare `Enum.Variant` or
+with payloads `Enum.Variant(args)`,
 `Option.Some(x)`, `Result.Ok(x)`, closures as bare `fn`.
 Past depth 512 or 10,000 rendered nodes, subtrees elide
 to `…`.
 
 ## Syntax field notes (verified against the implementation)
 
-- Logic is keywords: `and`, `or`, `not`. Symbolic `&&`,
-  `||`, `!` are lexer errors.
+- Logic is keywords: `and`, `or`, `not`. Symbolic `&&`/`||`
+  are lexer errors and there is no `!` prefix negation
+  (use `not`); `!=` inequality is a valid operator.
 - `nil` is the Nil literal expression (e.g. a no-op match arm:
   `Option.None => nil`).
 - String escapes: `\n \t \r \0 \\ \" \{ \} \u{...}`.
@@ -66,7 +69,8 @@ to `…`.
 - Indexed assignment works: `xs[i] = v`, `m[k] = v`
   (target must be a mutable binding's container).
 - Match arms may be blocks: `Result.Ok(v) => { ... },`.
-- Empty containers need an annotation:
+- In `let` bindings, empty containers need an annotation
+  (inference cannot guess the element type):
   `let mut xs: List<Int> = []`, `let mut m: Map<Str, Int> = [:]`.
 - Declared `effects(...)` on `main`/helpers must cover the
   inferred set (E0403); undeclared is inferred and accepted.
