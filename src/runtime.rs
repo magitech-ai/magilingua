@@ -238,6 +238,10 @@ pub enum Value {
         variant: Rc<str>,
         payload: Rc<Vec<Value>>,
     },
+    /// A JSON value tree (see `JsonValue`): produced by
+    /// `parse_json` only; immutable, structurally compared,
+    /// rendered as canonical JSON text.
+    Json(Rc<JsonValue>),
     /// A closure value: the lambda declaration, the locals
     /// captured by value at creation (innermost binding per
     /// name; globals are resolved by name at call time and
@@ -251,6 +255,511 @@ pub enum Value {
         captures: Rc<BTreeMap<String, Value>>,
         vm_index: usize,
     },
+}
+
+/// A JSON tree: the payload of `Value::Json`. Immutable and
+/// Rc-shared per node. Numbers keep the addressed type: a
+/// lexeme with fraction/exponent (or an integer lexeme beyond
+/// `i64`) is a `Float`, a plain in-range integer lexeme an
+/// `Int`. Object keys are sorted (`BTreeMap`); duplicate keys
+/// in the input keep the last value.
+#[derive(Clone, Debug)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Rc<String>),
+    List(Vec<Rc<JsonValue>>),
+    Map(Rc<BTreeMap<String, Rc<JsonValue>>>),
+}
+
+/// Maximum nesting depth accepted by `parse_json` for arrays
+/// and objects (mirrors the render/equality depth bound).
+pub(crate) const MAX_JSON_DEPTH: usize = 512;
+/// Maximum number of values (nodes) accepted by `parse_json`.
+pub(crate) const MAX_JSON_NODES: usize = 100_000;
+
+/// A parse failure: a message for the `Result.Err` arm, or a
+/// budget trap that must propagate instead.
+pub(crate) enum JsonFail {
+    Message(String),
+    Trap(Control),
+}
+
+struct JsonParser<'a, H: BuiltinHost> {
+    host: &'a mut H,
+    span: Span,
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+}
+
+impl<H: BuiltinHost> JsonParser<'_, H> {
+    fn err(&self, detail: &str) -> JsonFail {
+        JsonFail::Message(format!("json: {detail} at offset {}", self.pos))
+    }
+
+    fn tick_node(&mut self) -> Result<(), JsonFail> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err(self.err("too many values"));
+        }
+        self.host.tick(self.span).map_err(JsonFail::Trap)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Rc<JsonValue>, JsonFail> {
+        self.tick_node()?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => Ok(Rc::new(JsonValue::Str(Rc::new(self.parse_string()?)))),
+            Some(b't') => self.parse_literal("true", JsonValue::Bool(true)),
+            Some(b'f') => self.parse_literal("false", JsonValue::Bool(false)),
+            Some(b'n') => self.parse_literal("null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(self.err("expected value")),
+        }
+    }
+
+    fn parse_literal(&mut self, word: &str, value: JsonValue) -> Result<Rc<JsonValue>, JsonFail> {
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+            Ok(Rc::new(value))
+        } else {
+            Err(self.err("invalid literal"))
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Rc<JsonValue>, JsonFail> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(self.err("nesting too deep"));
+        }
+        self.pos += 1; // consume '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Rc::new(JsonValue::List(items)));
+        }
+        loop {
+            items.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Rc::new(JsonValue::List(items)));
+                }
+                _ => return Err(self.err("expected ',' or ']'")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Rc<JsonValue>, JsonFail> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(self.err("nesting too deep"));
+        }
+        self.pos += 1; // consume '{'
+        let mut map: BTreeMap<String, Rc<JsonValue>> = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Rc::new(JsonValue::Map(Rc::new(map))));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected object key"));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected ':'"));
+            }
+            self.pos += 1;
+            let value = self.parse_value(depth + 1)?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Rc::new(JsonValue::Map(Rc::new(map))));
+                }
+                _ => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonFail> {
+        self.pos += 1; // consume opening quote
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(b) = self.peek() else {
+                return Err(self.err("unterminated string"));
+            };
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or_else(|| self.err("unterminated escape"))?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'u' => {
+                            let cp = self.parse_hex4()?;
+                            let ch = if (0xD800..0xDC00).contains(&cp) {
+                                // High surrogate: a low surrogate must follow.
+                                if self.bytes[self.pos..].starts_with(b"\\u") {
+                                    self.pos += 2;
+                                    let lo = self.parse_hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err(self.err("invalid surrogate pair"));
+                                    }
+                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    char::from_u32(c)
+                                        .ok_or_else(|| self.err("invalid unicode escape"))?
+                                } else {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                            } else if (0xDC00..0xE000).contains(&cp) {
+                                return Err(self.err("unpaired surrogate"));
+                            } else {
+                                char::from_u32(cp)
+                                    .ok_or_else(|| self.err("invalid unicode escape"))?
+                            };
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                0x00..=0x1F => return Err(self.err("unescaped control character in string")),
+                _ => {
+                    out.push(b);
+                    self.pos += 1;
+                }
+            }
+        }
+        String::from_utf8(out).map_err(|_| self.err("invalid utf-8 in string"))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsonFail> {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let Some(b) = self.peek() else {
+                return Err(self.err("unterminated unicode escape"));
+            };
+            let digit = match b {
+                b'0'..=b'9' => u32::from(b - b'0'),
+                b'a'..=b'f' => u32::from(b - b'a') + 10,
+                b'A'..=b'F' => u32::from(b - b'A') + 10,
+                _ => return Err(self.err("invalid unicode escape")),
+            };
+            value = value * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> Result<Rc<JsonValue>, JsonFail> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err("invalid number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        // The consumed slice is ASCII by construction.
+        let lexeme = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| self.err("invalid number"))?;
+        if !is_float && let Ok(v) = lexeme.parse::<i64>() {
+            return Ok(Rc::new(JsonValue::Int(v)));
+        }
+        match lexeme.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Rc::new(JsonValue::Float(v))),
+            _ => Err(self.err("number out of range")),
+        }
+    }
+}
+
+/// Parse `text` as one JSON document (trailing non-whitespace
+/// is an error). Each value ticks the host once.
+pub(crate) fn parse_json_document<H: BuiltinHost>(
+    host: &mut H,
+    text: &str,
+    span: Span,
+) -> Result<Rc<JsonValue>, JsonFail> {
+    let mut parser = JsonParser {
+        host,
+        span,
+        bytes: text.as_bytes(),
+        pos: 0,
+        nodes: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("trailing characters"));
+    }
+    Ok(value)
+}
+
+/// Append the JSON string literal for `s` (quoted, escaped) to `out`.
+pub(crate) fn json_escape_into(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Canonical JSON text for `j`: compact separators, object keys
+/// in sorted order, strings escaped. Floats render via
+/// `format_float`.
+pub(crate) fn json_emit(j: &JsonValue, out: &mut String) {
+    match j {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Int(v) => out.push_str(&v.to_string()),
+        JsonValue::Float(v) => out.push_str(&format_float(*v)),
+        JsonValue::Str(s) => json_escape_into(s, out),
+        JsonValue::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_emit(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Map(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_escape_into(k, out);
+                out.push(':');
+                json_emit(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Number of nodes in a JSON tree (iterative).
+pub(crate) fn json_node_count(j: &JsonValue) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&JsonValue> = vec![j];
+    while let Some(node) = stack.pop() {
+        total += 1;
+        match node {
+            JsonValue::List(items) => stack.extend(items.iter().map(|c| &**c)),
+            JsonValue::Map(map) => stack.extend(map.values().map(|c| &**c)),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Structural JSON equality with the same depth bound as
+/// `values_equal_at` (the caller supplies the depth count).
+fn json_equal_at(a: &JsonValue, b: &JsonValue, depth: usize, span: Span) -> Result<bool, Control> {
+    if depth > 512 {
+        return Err(Control::Trap(Trap::new(
+            E0607,
+            "values are nested too deeply to compare for equality",
+            span,
+        )));
+    }
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => Ok(true),
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => Ok(x == y),
+        (JsonValue::Int(x), JsonValue::Int(y)) => Ok(x == y),
+        (JsonValue::Float(x), JsonValue::Float(y)) => Ok(x == y),
+        (JsonValue::Str(x), JsonValue::Str(y)) => Ok(**x == **y),
+        (JsonValue::List(x), JsonValue::List(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (p, q) in x.iter().zip(y.iter()) {
+                if !json_equal_at(p, q, depth + 1, span)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (JsonValue::Map(x), JsonValue::Map(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, v) in x.iter() {
+                match y.get(k) {
+                    Some(other) if json_equal_at(v, other, depth + 1, span)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Charged size of a JSON tree, under the same accounting as
+/// `charged_size` for the corresponding Magilingua containers
+/// (shared Rc subtrees count once).
+fn json_charged_size(j: &Rc<JsonValue>) -> u64 {
+    let mut total: u64 = 0;
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<Rc<JsonValue>> = vec![j.clone()];
+    while let Some(node) = stack.pop() {
+        if !seen.insert(Rc::as_ptr(&node) as usize) {
+            continue;
+        }
+        match &*node {
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => {
+                total += 16;
+            }
+            JsonValue::Str(s) => total += 16 + s.len() as u64,
+            JsonValue::List(items) => {
+                total += 16 + 8 * items.len() as u64;
+                stack.extend(items.iter().cloned());
+            }
+            JsonValue::Map(map) => {
+                total += 16;
+                for (k, v) in map.iter() {
+                    total += 16 + k.len() as u64;
+                    stack.push(v.clone());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Render a JSON tree under the display budgets (depth/node
+/// elision with `…`), counting like the `Value` render walker:
+/// the current node has already been counted by the caller;
+/// children are counted as they are entered.
+fn json_render_go(j: &JsonValue, depth: usize, nodes: &mut usize, out: &mut String) {
+    if depth > MAX_RENDER_DEPTH || *nodes > MAX_RENDER_NODES {
+        out.push('\u{2026}');
+        return;
+    }
+    match j {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Int(v) => out.push_str(&v.to_string()),
+        JsonValue::Float(v) => out.push_str(&format_float(*v)),
+        JsonValue::Str(s) => json_escape_into(s, out),
+        JsonValue::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                *nodes += 1;
+                if depth + 1 > MAX_RENDER_DEPTH || *nodes > MAX_RENDER_NODES {
+                    out.push('\u{2026}');
+                } else {
+                    json_render_go(item, depth + 1, nodes, out);
+                }
+            }
+            out.push(']');
+        }
+        JsonValue::Map(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_escape_into(k, out);
+                out.push(':');
+                *nodes += 1;
+                if depth + 1 > MAX_RENDER_DEPTH || *nodes > MAX_RENDER_NODES {
+                    out.push('\u{2026}');
+                } else {
+                    json_render_go(v, depth + 1, nodes, out);
+                }
+            }
+            out.push('}');
+        }
+    }
 }
 
 impl Value {
@@ -275,6 +784,7 @@ impl Value {
             Value::Option(_) => "Option",
             Value::Result(_, _) => "Result",
             Value::Enum { .. } => "Enum",
+            Value::Json(_) => "Json",
             Value::Fn { .. } => "Fn",
         }
     }
@@ -405,6 +915,11 @@ impl Value {
                 }
                 // Closures render as the bare keyword: their
                 // code and captures are not program output.
+                Value::Json(j) => {
+                    let mut rendered = String::new();
+                    json_render_go(j, depth, nodes, &mut rendered);
+                    rendered
+                }
                 Value::Fn { .. } => "fn".to_string(),
             }
         }
@@ -483,6 +998,9 @@ pub(crate) fn charged_size(value: &Value, seen: &mut HashSet<usize>) -> u64 {
                 if seen.insert(Rc::as_ptr(payload) as usize) {
                     stack.extend(payload.iter().cloned());
                 }
+            }
+            Value::Json(j) => {
+                total += json_charged_size(j);
             }
             Value::Fn { captures, .. } => {
                 total += 16;
@@ -580,6 +1098,9 @@ impl Drop for Value {
             Value::Record(rc) => rc.try_borrow().map(|v| v.is_empty()).unwrap_or(false),
             Value::Enum { payload, .. } => payload.is_empty(),
             Value::Fn { captures, .. } => captures.is_empty(),
+            // Json trees are parser-bounded to depth 512, so
+            // their Rc drop recursion is bounded too.
+            Value::Json(_) => true,
             Value::Option(None) => true,
             Value::Option(Some(inner)) => matches!(&**inner, Value::Nil),
             Value::Result(_, inner) => matches!(&**inner, Value::Nil),
@@ -694,6 +1215,12 @@ fn values_equal_at(a: &Value, b: &Value, depth: usize, span: Span) -> Result<boo
                 }
             }
             Ok(true)
+        }
+        (Value::Json(x), Value::Json(y)) => {
+            if Rc::ptr_eq(x, y) {
+                return Ok(true);
+            }
+            json_equal_at(x, y, depth, span)
         }
         (
             Value::Fn {
@@ -1061,6 +1588,16 @@ fn sandbox_write_file(
     }
 }
 
+/// The JSON payload of a `Json` value, for the `json_*`
+/// accessor arms (wrong Magilingua types trap in the arms
+/// themselves via `builtin_type_trap`).
+fn as_json(value: &Value) -> Option<&Rc<JsonValue>> {
+    match value {
+        Value::Json(j) => Some(j),
+        _ => None,
+    }
+}
+
 pub(crate) fn execute_builtin<H: BuiltinHost>(
     host: &mut H,
     builtin: Builtin,
@@ -1289,6 +1826,137 @@ pub(crate) fn execute_builtin<H: BuiltinHost>(
                 Ok(Value::list(elems))
             }
             other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ParseJson => match arg(0) {
+            Value::Str(text) => Ok(match parse_json_document(host, text, span) {
+                Ok(v) => Value::Result(true, Box::new(Value::Json(v))),
+                Err(JsonFail::Message(m)) => Value::Result(false, Box::new(Value::str(m))),
+                Err(JsonFail::Trap(c)) => return Err(c),
+            }),
+            other => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::ToJson => match as_json(arg(0)) {
+            Some(j) => {
+                for _ in 0..json_node_count(j) {
+                    host.tick(span)?;
+                }
+                let mut out = String::new();
+                json_emit(j, &mut out);
+                Ok(Value::str(out))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonType => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                Ok(Value::str(match &**j {
+                    JsonValue::Null => "null",
+                    JsonValue::Bool(_) => "bool",
+                    JsonValue::Int(_) => "int",
+                    JsonValue::Float(_) => "float",
+                    JsonValue::Str(_) => "string",
+                    JsonValue::List(_) => "array",
+                    JsonValue::Map(_) => "object",
+                }))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonGet => match (as_json(arg(0)), arg(1)) {
+            (Some(j), Value::Str(key)) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Map(map) => map.get(&**key).cloned(),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(|v| Box::new(Value::Json(v)))))
+            }
+            (None, _) => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+            (Some(_), other) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonIndex => match (as_json(arg(0)), arg(1)) {
+            (Some(j), Value::Int(i)) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::List(items) => usize::try_from(*i)
+                        .ok()
+                        .and_then(|idx| items.get(idx))
+                        .cloned(),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(|v| Box::new(Value::Json(v)))))
+            }
+            (None, _) => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+            (Some(_), other) => Err(Control::Trap(builtin_type_trap(name, other, span))),
+        },
+        Builtin::JsonStr => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Str(s) => Some(Value::str((**s).clone())),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonInt => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Int(v) => Some(Value::Int(*v)),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonFloat => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Float(v) => Some(Value::Float(*v)),
+                    JsonValue::Int(v) => Some(Value::Float(*v as f64)),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonBool => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Bool(v) => Some(Value::Bool(*v)),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonLen => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::List(items) => Some(Value::Int(items.len() as i64)),
+                    JsonValue::Map(map) => Some(Value::Int(map.len() as i64)),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
+        },
+        Builtin::JsonKeys => match as_json(arg(0)) {
+            Some(j) => {
+                host.tick(span)?;
+                let found = match &**j {
+                    JsonValue::Map(map) => Some(Value::list(
+                        map.keys().map(|k| Value::str(k.clone())).collect(),
+                    )),
+                    _ => None,
+                };
+                Ok(Value::Option(found.map(Box::new)))
+            }
+            None => Err(Control::Trap(builtin_type_trap(name, arg(0), span))),
         },
         Builtin::Assert => match arg(0) {
             Value::Bool(true) => Ok(Value::Nil),

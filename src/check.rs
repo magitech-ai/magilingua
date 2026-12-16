@@ -507,12 +507,13 @@ impl<'a> Checker<'a> {
         match te {
             TypeExpr::Named { name, args, span } => {
                 let builtin = match name.as_str() {
-                    "Int" | "Float" | "Bool" | "Str" | "Nil" => Some((
+                    "Int" | "Float" | "Bool" | "Str" | "Nil" | "Json" => Some((
                         match name.as_str() {
                             "Int" => Type::Int,
                             "Float" => Type::Float,
                             "Bool" => Type::Bool,
                             "Str" => Type::Str,
+                            "Json" => Type::Json,
                             _ => Type::Nil,
                         },
                         0,
@@ -539,6 +540,7 @@ impl<'a> Checker<'a> {
                         "Float" => Type::Float,
                         "Bool" => Type::Bool,
                         "Str" => Type::Str,
+                        "Json" => Type::Json,
                         "Nil" => Type::Nil,
                         "List" => Type::List(Box::new(resolved[0].clone())),
                         "Option" => Type::Option(Box::new(resolved[0].clone())),
@@ -1806,6 +1808,7 @@ impl<'a> Checker<'a> {
             Type::Int
             | Type::Float
             | Type::Str
+            | Type::Json
             | Type::List(_)
             | Type::Map(_, _)
             | Type::Record(_)
@@ -2849,6 +2852,73 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Type::Never
+            }
+            Builtin::ParseJson => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Str);
+                }
+                Type::Result(Box::new(Type::Json), Box::new(Type::Str))
+            }
+            Builtin::ToJson | Builtin::JsonType => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Str
+            }
+            Builtin::JsonGet => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                    self.check_expr_against(&args[1].value, &Type::Str);
+                }
+                Type::Option(Box::new(Type::Json))
+            }
+            Builtin::JsonIndex => {
+                if arity(self, 2) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.reject_named(&args[1], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                    self.check_expr_against(&args[1].value, &Type::Int);
+                }
+                Type::Option(Box::new(Type::Json))
+            }
+            Builtin::JsonStr => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Option(Box::new(Type::Str))
+            }
+            Builtin::JsonInt | Builtin::JsonLen => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Option(Box::new(Type::Int))
+            }
+            Builtin::JsonFloat => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Option(Box::new(Type::Float))
+            }
+            Builtin::JsonBool => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Option(Box::new(Type::Bool))
+            }
+            Builtin::JsonKeys => {
+                if arity(self, 1) {
+                    self.reject_named(&args[0], "built-in functions");
+                    self.check_expr_against(&args[0].value, &Type::Json);
+                }
+                Type::Option(Box::new(Type::List(Box::new(Type::Str))))
             }
             Builtin::Range => {
                 if arity(self, 2) {

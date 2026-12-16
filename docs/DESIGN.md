@@ -112,6 +112,22 @@ principles rather than patches.
   registered dummy-site defaults in the startup State
   literal (panic-bodied, unreachable before initializers
   overwrite them).
+- **JSON is a dynamic type, not a library convention (2026-12-16).**
+  Agent workloads consume JSON (tool outputs, files, APIs), and
+  the pilot showed agents hand-parsing it with `split` — correct
+  on the fixture, fragile everywhere else. `Json` is therefore a
+  first-class immutable tree type (`parse_json`/`to_json` plus
+  `json_*` accessors), not mapped onto `Map<Str, T>`/`List<T>`
+  (whose homogeneous element types cannot represent a JSON
+  document). It is deliberately inert as a value: not a map key
+  (E0312 at insertion), not ordered (equality only, structural),
+  not iterable — extraction goes through the typed accessors,
+  which return `Option` on kind mismatch instead of trapping.
+  Parsing is bounded (depth 512, 100,000 values, one step tick
+  per value) and failures are `Result.Err` values with byte
+  offsets, identical on all three engines; numbers keep their
+  lexeme kind (in-range integers `Int`, everything else finite
+  `Float`). No new effects: the builtins are pure.
 - **Newlines terminate statements.** One statement per line, no
   semicolons, no ASI. The formatter owns layout; indentation is 4 spaces.
 - **Effects are four nouns.** `io`, `fs`, `time`, `rand`. Declared lists

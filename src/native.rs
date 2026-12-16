@@ -96,6 +96,9 @@ enum STy {
     /// Enum value by declaration name (variants/payloads live
     /// in the Gen registry; payloads are scalars).
     Enum(String),
+    /// JSON tree value (`Rc<MgJson>` in generated code):
+    /// produced by `parse_json`, consumed by `json_*`/`to_json`.
+    Json,
     /// `Result<Ok, Err>` with scalar payloads (Never allowed
     /// on either side from unannotated ctor expressions).
     Result(Box<STy>, Box<STy>),
@@ -128,6 +131,7 @@ impl STy {
             ),
             STy::Record(fields) => format!("std::rc::Rc<{}>", record_name(fields)),
             STy::Enum(name) => format!("std::rc::Rc<MgEnum_{}>", rust_ident(name)),
+            STy::Json => "std::rc::Rc<MgJson>".to_string(),
             STy::Result(ok, err) => format!("Result<{}, {}>", ok.rust(), err.rust()),
             STy::Fn { .. } => format!("std::rc::Rc<MgFn_{}>", helper_tag(self)),
         }
@@ -155,7 +159,9 @@ impl STy {
         visiting: &mut BTreeSet<String>,
     ) -> bool {
         match self {
-            STy::Int | STy::Float | STy::Bool | STy::Nil | STy::Never | STy::Str => true,
+            STy::Int | STy::Float | STy::Bool | STy::Nil | STy::Never | STy::Str | STy::Json => {
+                true
+            }
             STy::List(_) | STy::Option(_) | STy::Map(_, _) => true,
             STy::Record(fields) => fields.iter().all(|(_, t)| t.has_default(enums, visiting)),
             STy::Result(ok, err) => {
@@ -201,6 +207,7 @@ impl STy {
             STy::Str => "String::new()".to_string(),
             STy::Bool => "false".to_string(),
             STy::Nil | STy::Never => "()".to_string(),
+            STy::Json => "std::rc::Rc::new(MgJson::Null)".to_string(),
             STy::List(elem) => format!(
                 "std::rc::Rc::new(std::cell::RefCell::new(Vec::<{}>::new()))",
                 elem.rust()
@@ -312,6 +319,7 @@ impl STy {
             STy::Map(_, _) => "Map",
             STy::Record(_) => "Record",
             STy::Enum(_) => "Enum",
+            STy::Json => "Json",
             STy::Result(_, _) => "Result",
             STy::Fn { .. } => "Fn",
         }
@@ -330,6 +338,7 @@ fn needs_clone_read(ty: &STy) -> bool {
             | STy::Map(_, _)
             | STy::Record(_)
             | STy::Enum(_)
+            | STy::Json
             | STy::Result(_, _)
             | STy::Fn { .. }
     )
@@ -364,6 +373,7 @@ fn helper_tag(ty: &STy) -> String {
         STy::Float => "float".to_string(),
         STy::Nil => "nil".to_string(),
         STy::Never => "never".to_string(),
+        STy::Json => "json".to_string(),
         STy::List(e) => format!("list_{}", helper_tag(e)),
         STy::Option(i) => format!("option_{}", helper_tag(i)),
         STy::Map(k, v) => format!("map_{}{}", helper_tag(k), helper_tag(v)),
@@ -462,6 +472,7 @@ fn nested_elem_ok_depth(ty: &STy, depth: usize) -> bool {
             .iter()
             .all(|(_, f)| nested_elem_ok_depth(f, depth + 1)),
         STy::Enum(_) => true,
+        STy::Json => true,
         // Results nest as contents when both sides are
         // themselves admissible contents (or `Never`).
         STy::Result(ok, err) => {
@@ -529,6 +540,7 @@ fn subset_ty(ty: &Type) -> Option<STy> {
                 _ => None,
             }
         }
+        Type::Json => Some(STy::Json),
         Type::Enum(name) => Some(STy::Enum(name.clone())),
         Type::Result(ok, err) => {
             // Payloads inferred from a lone ctor (`Ok(7)` in a
@@ -590,6 +602,7 @@ fn typeexpr_to_sty(te: &TypeExpr, checked: &Checked) -> Option<STy> {
             "Bool" => Some(STy::Bool),
             "Str" => Some(STy::Str),
             "Nil" => Some(STy::Nil),
+            "Json" => Some(STy::Json),
             "List" if args.len() == 1 => match typeexpr_to_sty(&args[0], checked) {
                 Some(e) if nested_elem_ok(&e) => Some(STy::List(Box::new(e))),
                 _ => None,
@@ -1457,6 +1470,481 @@ struct State {
 const PRELUDE_TAIL: &str = r#"}
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum MgKey { B(bool), I(i64), S(String), F(u64) }
+
+// ---- JSON values (mirror of the tree walker's JsonValue) ----
+#[derive(Clone, PartialEq)]
+enum MgJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<std::rc::Rc<MgJson>>),
+    Map(std::collections::BTreeMap<String, std::rc::Rc<MgJson>>),
+}
+fn mgh_json_size(j: &std::rc::Rc<MgJson>) -> u64 {
+    let mut mg_total: u64 = 0;
+    let mut mg_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut mg_stack: Vec<std::rc::Rc<MgJson>> = vec![j.clone()];
+    while let Some(mg_node) = mg_stack.pop() {
+        if !mg_seen.insert(std::rc::Rc::as_ptr(&mg_node) as usize) {
+            continue;
+        }
+        match &*mg_node {
+            MgJson::Null | MgJson::Bool(_) | MgJson::Int(_) | MgJson::Float(_) => {
+                mg_total += 16;
+            }
+            MgJson::Str(mg_s) => {
+                mg_total += 16 + mg_s.len() as u64;
+            }
+            MgJson::List(mg_items) => {
+                mg_total += 16 + 8 * mg_items.len() as u64;
+                for mg_c in mg_items {
+                    mg_stack.push(mg_c.clone());
+                }
+            }
+            MgJson::Map(mg_map) => {
+                mg_total += 16;
+                for (mg_k, mg_v) in mg_map.iter() {
+                    mg_total += 16 + mg_k.len() as u64;
+                    mg_stack.push(mg_v.clone());
+                }
+            }
+        }
+    }
+    mg_total
+}
+fn mgh_json_escape_into(mg_s: &str, mg_out: &mut String) {
+    mg_out.push('"');
+    for mg_c in mg_s.chars() {
+        match mg_c {
+            '"' => mg_out.push_str("\\\""),
+            '\\' => mg_out.push_str("\\\\"),
+            '\n' => mg_out.push_str("\\n"),
+            '\r' => mg_out.push_str("\\r"),
+            '\t' => mg_out.push_str("\\t"),
+            '\u{8}' => mg_out.push_str("\\b"),
+            '\u{c}' => mg_out.push_str("\\f"),
+            mg_c if (mg_c as u32) < 0x20 => {
+                mg_out.push_str(&format!("\\u{:04x}", mg_c as u32));
+            }
+            mg_c => mg_out.push(mg_c),
+        }
+    }
+    mg_out.push('"');
+}
+fn mgh_json_emit(st: &mut State, mg_j: &MgJson, mg_s: usize, mg_e: usize, mg_out: &mut String) -> Result<(), MgTrap> {
+    mgh_tick(st, mg_s, mg_e)?;
+    match mg_j {
+        MgJson::Null => mg_out.push_str("null"),
+        MgJson::Bool(mg_b) => mg_out.push_str(if *mg_b { "true" } else { "false" }),
+        MgJson::Int(mg_v) => mg_out.push_str(&mg_v.to_string()),
+        MgJson::Float(mg_v) => mg_out.push_str(&mgh_str_float(*mg_v)),
+        MgJson::Str(mg_s2) => mgh_json_escape_into(mg_s2, mg_out),
+        MgJson::List(mg_items) => {
+            mg_out.push('[');
+            for (mg_i, mg_item) in mg_items.iter().enumerate() {
+                if mg_i > 0 {
+                    mg_out.push(',');
+                }
+                mgh_json_emit(st, mg_item, mg_s, mg_e, mg_out)?;
+            }
+            mg_out.push(']');
+        }
+        MgJson::Map(mg_map) => {
+            mg_out.push('{');
+            for (mg_i, (mg_k, mg_v)) in mg_map.iter().enumerate() {
+                if mg_i > 0 {
+                    mg_out.push(',');
+                }
+                mgh_json_escape_into(mg_k, mg_out);
+                mg_out.push(':');
+                mgh_json_emit(st, mg_v, mg_s, mg_e, mg_out)?;
+            }
+            mg_out.push('}');
+        }
+    }
+    Ok(())
+}
+fn mgh_json_render_go(mg_j: &MgJson, mg_depth: usize, mg_nodes: &mut usize, mg_out: &mut String) {
+    if mg_depth > 512 || *mg_nodes > 10000 {
+        mg_out.push('\u{2026}');
+        return;
+    }
+    match mg_j {
+        MgJson::Null => mg_out.push_str("null"),
+        MgJson::Bool(mg_b) => mg_out.push_str(if *mg_b { "true" } else { "false" }),
+        MgJson::Int(mg_v) => mg_out.push_str(&mg_v.to_string()),
+        MgJson::Float(mg_v) => mg_out.push_str(&mgh_str_float(*mg_v)),
+        MgJson::Str(mg_s) => mgh_json_escape_into(mg_s, mg_out),
+        MgJson::List(mg_items) => {
+            mg_out.push('[');
+            for (mg_i, mg_item) in mg_items.iter().enumerate() {
+                if mg_i > 0 {
+                    mg_out.push(',');
+                }
+                *mg_nodes += 1;
+                if mg_depth + 1 > 512 || *mg_nodes > 10000 {
+                    mg_out.push('\u{2026}');
+                } else {
+                    mgh_json_render_go(mg_item, mg_depth + 1, mg_nodes, mg_out);
+                }
+            }
+            mg_out.push(']');
+        }
+        MgJson::Map(mg_map) => {
+            mg_out.push('{');
+            for (mg_i, (mg_k, mg_v)) in mg_map.iter().enumerate() {
+                if mg_i > 0 {
+                    mg_out.push(',');
+                }
+                mgh_json_escape_into(mg_k, mg_out);
+                mg_out.push(':');
+                *mg_nodes += 1;
+                if mg_depth + 1 > 512 || *mg_nodes > 10000 {
+                    mg_out.push('\u{2026}');
+                } else {
+                    mgh_json_render_go(mg_v, mg_depth + 1, mg_nodes, mg_out);
+                }
+            }
+            mg_out.push('}');
+        }
+    }
+}
+fn mgh_str_json(mg_v: &std::rc::Rc<MgJson>) -> String {
+    let mut mg_nodes: usize = 1;
+    let mut mg_out = String::new();
+    mgh_json_render_go(mg_v, 0, &mut mg_nodes, &mut mg_out);
+    mg_out
+}
+fn mgh_json_eq(mg_a: &MgJson, mg_b: &MgJson, mg_depth: usize, mg_s: usize, mg_e: usize) -> Result<bool, MgTrap> {
+    if mg_depth > 512 {
+        return Err(MgTrap::coded(__MG_E0607__, "values are nested too deeply to compare for equality", mg_s, mg_e, None));
+    }
+    match (mg_a, mg_b) {
+        (MgJson::Null, MgJson::Null) => Ok(true),
+        (MgJson::Bool(mg_x), MgJson::Bool(mg_y)) => Ok(mg_x == mg_y),
+        (MgJson::Int(mg_x), MgJson::Int(mg_y)) => Ok(mg_x == mg_y),
+        (MgJson::Float(mg_x), MgJson::Float(mg_y)) => Ok(mg_x == mg_y),
+        (MgJson::Str(mg_x), MgJson::Str(mg_y)) => Ok(mg_x == mg_y),
+        (MgJson::List(mg_x), MgJson::List(mg_y)) => {
+            if mg_x.len() != mg_y.len() {
+                return Ok(false);
+            }
+            for (mg_p, mg_q) in mg_x.iter().zip(mg_y.iter()) {
+                if !mgh_json_eq(mg_p, mg_q, mg_depth + 1, mg_s, mg_e)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (MgJson::Map(mg_x), MgJson::Map(mg_y)) => {
+            if mg_x.len() != mg_y.len() {
+                return Ok(false);
+            }
+            for (mg_k, mg_v) in mg_x.iter() {
+                match mg_y.get(mg_k) {
+                    Some(mg_o) if mgh_json_eq(mg_v, mg_o, mg_depth + 1, mg_s, mg_e)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+enum MgJsonFail {
+    Msg(String),
+    Trap(MgTrap),
+}
+struct MgJsonParser<'a> {
+    st: &'a mut State,
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+    start: usize,
+    end: usize,
+}
+impl<'a> MgJsonParser<'a> {
+    fn err(&self, mg_detail: &str) -> MgJsonFail {
+        MgJsonFail::Msg(format!("json: {} at offset {}", mg_detail, self.pos))
+    }
+    fn tick_node(&mut self) -> Result<(), MgJsonFail> {
+        self.nodes += 1;
+        if self.nodes > 100000 {
+            return Err(self.err("too many values"));
+        }
+        mgh_tick(self.st, self.start, self.end).map_err(MgJsonFail::Trap)
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+    fn parse_value(&mut self, mg_depth: usize) -> Result<std::rc::Rc<MgJson>, MgJsonFail> {
+        self.tick_node()?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(mg_depth),
+            Some(b'[') => self.parse_array(mg_depth),
+            Some(b'"') => Ok(std::rc::Rc::new(MgJson::Str(self.parse_string()?))),
+            Some(b't') => self.parse_literal("true", MgJson::Bool(true)),
+            Some(b'f') => self.parse_literal("false", MgJson::Bool(false)),
+            Some(b'n') => self.parse_literal("null", MgJson::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(self.err("expected value")),
+        }
+    }
+    fn parse_literal(&mut self, mg_word: &str, mg_value: MgJson) -> Result<std::rc::Rc<MgJson>, MgJsonFail> {
+        if self.bytes[self.pos..].starts_with(mg_word.as_bytes()) {
+            self.pos += mg_word.len();
+            Ok(std::rc::Rc::new(mg_value))
+        } else {
+            Err(self.err("invalid literal"))
+        }
+    }
+    fn parse_array(&mut self, mg_depth: usize) -> Result<std::rc::Rc<MgJson>, MgJsonFail> {
+        if mg_depth >= 512 {
+            return Err(self.err("nesting too deep"));
+        }
+        self.pos += 1;
+        let mut mg_items: Vec<std::rc::Rc<MgJson>> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(std::rc::Rc::new(MgJson::List(mg_items)));
+        }
+        loop {
+            mg_items.push(self.parse_value(mg_depth + 1)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(std::rc::Rc::new(MgJson::List(mg_items)));
+                }
+                _ => return Err(self.err("expected ',' or ']'")),
+            }
+        }
+    }
+    fn parse_object(&mut self, mg_depth: usize) -> Result<std::rc::Rc<MgJson>, MgJsonFail> {
+        if mg_depth >= 512 {
+            return Err(self.err("nesting too deep"));
+        }
+        self.pos += 1;
+        let mut mg_map: std::collections::BTreeMap<String, std::rc::Rc<MgJson>> =
+            std::collections::BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(std::rc::Rc::new(MgJson::Map(mg_map)));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected object key"));
+            }
+            let mg_key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err("expected ':'"));
+            }
+            self.pos += 1;
+            let mg_value = self.parse_value(mg_depth + 1)?;
+            mg_map.insert(mg_key, mg_value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(std::rc::Rc::new(MgJson::Map(mg_map)));
+                }
+                _ => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+    }
+    fn parse_string(&mut self) -> Result<String, MgJsonFail> {
+        self.pos += 1;
+        let mut mg_out: Vec<u8> = Vec::new();
+        loop {
+            let Some(mg_b) = self.peek() else {
+                return Err(self.err("unterminated string"));
+            };
+            match mg_b {
+                b'"' => {
+                    self.pos += 1;
+                    break;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let mg_esc = match self.peek() {
+                        Some(mg_x) => mg_x,
+                        None => return Err(self.err("unterminated escape")),
+                    };
+                    self.pos += 1;
+                    match mg_esc {
+                        b'"' => mg_out.push(b'"'),
+                        b'\\' => mg_out.push(b'\\'),
+                        b'/' => mg_out.push(b'/'),
+                        b'b' => mg_out.push(0x08),
+                        b'f' => mg_out.push(0x0c),
+                        b'n' => mg_out.push(b'\n'),
+                        b'r' => mg_out.push(b'\r'),
+                        b't' => mg_out.push(b'\t'),
+                        b'u' => {
+                            let mg_cp = self.parse_hex4()?;
+                            let mg_ch = if (0xD800..0xDC00).contains(&mg_cp) {
+                                if self.bytes[self.pos..].starts_with(b"\\u") {
+                                    self.pos += 2;
+                                    let mg_lo = self.parse_hex4()?;
+                                    if !(0xDC00..0xE000).contains(&mg_lo) {
+                                        return Err(self.err("invalid surrogate pair"));
+                                    }
+                                    let mg_c = 0x10000 + ((mg_cp - 0xD800) << 10) + (mg_lo - 0xDC00);
+                                    match char::from_u32(mg_c) {
+                                        Some(mg_x) => mg_x,
+                                        None => return Err(self.err("invalid unicode escape")),
+                                    }
+                                } else {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                            } else if (0xDC00..0xE000).contains(&mg_cp) {
+                                return Err(self.err("unpaired surrogate"));
+                            } else {
+                                match char::from_u32(mg_cp) {
+                                    Some(mg_x) => mg_x,
+                                    None => return Err(self.err("invalid unicode escape")),
+                                }
+                            };
+                            let mut mg_buf = [0u8; 4];
+                            mg_out.extend_from_slice(mg_ch.encode_utf8(&mut mg_buf).as_bytes());
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                0x00..=0x1F => return Err(self.err("unescaped control character in string")),
+                _ => {
+                    mg_out.push(mg_b);
+                    self.pos += 1;
+                }
+            }
+        }
+        match String::from_utf8(mg_out) {
+            Ok(mg_s) => Ok(mg_s),
+            Err(_) => Err(self.err("invalid utf-8 in string")),
+        }
+    }
+    fn parse_hex4(&mut self) -> Result<u32, MgJsonFail> {
+        let mut mg_value: u32 = 0;
+        for _ in 0..4 {
+            let Some(mg_b) = self.peek() else {
+                return Err(self.err("unterminated unicode escape"));
+            };
+            let mg_digit = match mg_b {
+                b'0'..=b'9' => u32::from(mg_b - b'0'),
+                b'a'..=b'f' => u32::from(mg_b - b'a') + 10,
+                b'A'..=b'F' => u32::from(mg_b - b'A') + 10,
+                _ => return Err(self.err("invalid unicode escape")),
+            };
+            mg_value = mg_value * 16 + mg_digit;
+            self.pos += 1;
+        }
+        Ok(mg_value)
+    }
+    fn parse_number(&mut self) -> Result<std::rc::Rc<MgJson>, MgJsonFail> {
+        let mg_start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err("invalid number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+        let mut mg_is_float = false;
+        if self.peek() == Some(b'.') {
+            mg_is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            mg_is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err("invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let mg_lexeme = match std::str::from_utf8(&self.bytes[mg_start..self.pos]) {
+            Ok(mg_x) => mg_x,
+            Err(_) => return Err(self.err("invalid number")),
+        };
+        if !mg_is_float {
+            if let Ok(mg_v) = mg_lexeme.parse::<i64>() {
+                return Ok(std::rc::Rc::new(MgJson::Int(mg_v)));
+            }
+        }
+        match mg_lexeme.parse::<f64>() {
+            Ok(mg_v) if mg_v.is_finite() => Ok(std::rc::Rc::new(MgJson::Float(mg_v))),
+            _ => Err(self.err("number out of range")),
+        }
+    }
+}
+fn mgh_json_parse(
+    st: &mut State,
+    mg_text: &str,
+    mg_s: usize,
+    mg_e: usize,
+) -> Result<Result<std::rc::Rc<MgJson>, String>, MgTrap> {
+    let mut mg_p = MgJsonParser {
+        st,
+        bytes: mg_text.as_bytes(),
+        pos: 0,
+        nodes: 0,
+        start: mg_s,
+        end: mg_e,
+    };
+    let mg_result = mg_p.parse_value(0);
+    let mg_value = match mg_result {
+        Ok(mg_v) => mg_v,
+        Err(MgJsonFail::Msg(mg_m)) => return Ok(Err(mg_m)),
+        Err(MgJsonFail::Trap(mg_t)) => return Err(mg_t),
+    };
+    mg_p.skip_ws();
+    if mg_p.pos != mg_p.bytes.len() {
+        match mg_p.err("trailing characters") {
+            MgJsonFail::Msg(mg_m) => return Ok(Err(mg_m)),
+            MgJsonFail::Trap(mg_t) => return Err(mg_t),
+        }
+    }
+    Ok(Ok(mg_value))
+}
 fn mgh_key_render(k: &MgKey) -> String {
     match k {
         MgKey::B(b) => b.to_string(),
@@ -1968,6 +2456,7 @@ impl<'a> Gen<'a> {
                 | STy::Map(_, _)
                 | STy::Record(_)
                 | STy::Enum(_)
+                | STy::Json
                 | STy::Option(_)
                 | STy::Result(_, _)
                 | STy::Fn { .. }
@@ -2358,6 +2847,7 @@ impl<'a> Gen<'a> {
                     | STy::Map(_, _)
                     | STy::Record(_)
                     | STy::Enum(_)
+                    | STy::Json
                     | STy::Option(_)
                     | STy::Result(_, _)
                     | STy::Fn { .. }
@@ -2577,6 +3067,11 @@ impl<'a> Gen<'a> {
                         self.node_expr(err, "mg_e")
                     ));
                 }
+                STy::Json => {
+                    out.push_str(&format!(
+                        "            MgNode::{name}(mg_r) => {{ mg_total += mgh_json_size(&mg_r); }}\n"
+                    ));
+                }
                 _ => unreachable!("walker nodes are container-ish"),
             }
         }
@@ -2681,6 +3176,11 @@ impl<'a> Gen<'a> {
                         "                    MgNode::{name}(mg_r) => {{ match &mg_r {{ Ok(mg_x) => {{ mg_out.push_str(\"Result.Ok(\"); mg_stack.push(MgDispFrame::Text(\")\".to_string())); mg_stack.push(MgDispFrame::Node({}, mg_depth + 1)); }}, Err(mg_e) => {{ mg_out.push_str(\"Result.Err(\"); mg_stack.push(MgDispFrame::Text(\")\".to_string())); mg_stack.push(MgDispFrame::Node({}, mg_depth + 1)); }} }} }}\n",
                         self.node_expr(ok, "mg_x"),
                         self.node_expr(err, "mg_e")
+                    ));
+                }
+                STy::Json => {
+                    out.push_str(&format!(
+                        "                    MgNode::{name}(mg_r) => {{ mgh_json_render_go(&mg_r, mg_depth, &mut mg_nodes, &mut mg_out); }}\n"
                     ));
                 }
                 _ => unreachable!("walker nodes are container-ish"),
@@ -2837,6 +3337,11 @@ impl<'a> Gen<'a> {
                         self.node_expr(ok, "mg_q"),
                         self.node_expr(err, "mg_p"),
                         self.node_expr(err, "mg_q")
+                    ));
+                }
+                STy::Json => {
+                    out.push_str(&format!(
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !mgh_json_eq(&mg_x, &mg_y, mg_depth, mg_s, mg_e)? {{ return Ok(false); }} }}\n"
                     ));
                 }
                 _ => unreachable!("walker nodes are container-ish"),
@@ -3040,6 +3545,9 @@ impl<'a> Gen<'a> {
                         ));
                     }
                     out.push_str("        _ => unreachable!(),\n    }\n");
+                }
+                STy::Json => {
+                    out.push_str("    mgh_json_size(v)\n");
                 }
                 _ => unreachable!("only containers registered"),
             }
@@ -3706,6 +4214,7 @@ impl<'a> Gen<'a> {
             .replace("__MG_E0704__", &format!("\"{E0704}\""))
             .replace("__MG_E0703__", &format!("\"{E0703}\""))
             .replace("__MG_E0611__", &format!("\"{E0611}\""))
+            .replace("__MG_E0607__", &format!("\"{E0607}\""))
             .replace("__MG_E0601__", &format!("\"{E0601}\""));
         out.push_str(&prelude_tail);
         out.push_str(&map_helpers_text());
@@ -5762,6 +6271,7 @@ impl<'a> FnGen<'a> {
                         | STy::Map(_, _)
                         | STy::Record(_)
                         | STy::Enum(_)
+                        | STy::Json
                         | STy::Result(_, _)
                         | STy::Fn { .. }
                 ) && lt == rt
@@ -5799,6 +6309,9 @@ impl<'a> FnGen<'a> {
                                     )
                                 }
                             }
+                            STy::Json => {
+                                format!("mgh_json_eq(&{lt2}, &{rt2}, 0, {s}, {e})?")
+                            }
                             _ => format!("{lt2} {sym} {rt2}"),
                         }
                     };
@@ -5808,6 +6321,7 @@ impl<'a> FnGen<'a> {
                             | STy::Map(_, _)
                             | STy::Record(_)
                             | STy::Enum(_)
+                            | STy::Json
                             | STy::Result(_, _)
                             | STy::Fn { .. }
                     ) || walker)
@@ -6450,6 +6964,7 @@ impl<'a> FnGen<'a> {
                     | STy::Map(_, _)
                     | STy::Record(_)
                     | STy::Enum(_)
+                    | STy::Json
                     | STy::Result(_, _) => {
                         let helper = self.g.str_helper_for(&aty).ok_or_else(|| {
                             self.unsupported("this type (native subset)", args[0].value.span)
@@ -6544,6 +7059,7 @@ impl<'a> FnGen<'a> {
                             | STy::Map(_, _)
                             | STy::Record(_)
                             | STy::Enum(_)
+                            | STy::Json
                             | STy::Result(_, _)
                             | STy::Nil
                     )
@@ -6607,6 +7123,7 @@ impl<'a> FnGen<'a> {
                         | STy::Map(_, _)
                         | STy::Result(_, _)
                         | STy::Enum(_)
+                        | STy::Json
                         | STy::Fn { .. }
                 ) {
                     format!("!({})", self.g.value_eq_expr(&lt, "mg_a", "mg_b", span))
@@ -7003,6 +7520,180 @@ impl<'a> FnGen<'a> {
                         "{{ let {xt} = {ae}; let mut {yt}: Vec<{elem_rust}> = {xt}.borrow().clone(); for _ in 0..{yt}.len() {{ mgh_tick(st, {s}, {e})?; }} {sort_stmt} mgh_charge(st, {charge}, {s}, {e})?; std::rc::Rc::new(std::cell::RefCell::new({yt})) }}"
                     ),
                     STy::List(Box::new(inner)),
+                ))
+            }
+            Builtin::ParseJson => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Str {
+                    return Err(self.unsupported("`parse_json` of a non-Str", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let {rt} = mgh_json_parse(st, &{at}, {s}, {e})?; mgh_charge(st, match &{rt} {{ Ok(mg_v) => 16 + mgh_json_size(mg_v), Err(mg_m) => 32 + mg_m.len() as u64 }}, {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Result(Box::new(STy::Json), Box::new(STy::Str)),
+                ))
+            }
+            Builtin::ToJson => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`to_json` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; let mut {ot} = String::new(); mgh_json_emit(st, &{at}, {s}, {e}, &mut {ot})?; mgh_charge(st, 16 + {ot}.len() as u64, {s}, {e})?; {ot} }}"
+                    ),
+                    STy::Str,
+                ))
+            }
+            Builtin::JsonType => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_type` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let rt = self.fresh("r");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {rt}: String = match &*{at} {{ MgJson::Null => \"null\".to_string(), MgJson::Bool(_) => \"bool\".to_string(), MgJson::Int(_) => \"int\".to_string(), MgJson::Float(_) => \"float\".to_string(), MgJson::Str(_) => \"string\".to_string(), MgJson::List(_) => \"array\".to_string(), MgJson::Map(_) => \"object\".to_string() }}; mgh_charge(st, 16 + {rt}.len() as u64, {s}, {e})?; {rt} }}"
+                    ),
+                    STy::Str,
+                ))
+            }
+            Builtin::JsonGet => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`json_get` with this arity", span));
+                }
+                let (je, jt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                if jt != STy::Json {
+                    return Err(self.unsupported("`json_get` of a non-Json", args[0].value.span));
+                }
+                let (ke, kt) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if kt != STy::Str {
+                    return Err(
+                        self.unsupported("`json_get` with a non-Str key", args[1].value.span)
+                    );
+                }
+                let jt2 = self.fresh("j");
+                let kt2 = self.fresh("k");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {jt2} = {je}; let {kt2} = {ke}; mgh_tick(st, {s}, {e})?; let {ot}: Option<std::rc::Rc<MgJson>> = match &*{jt2} {{ MgJson::Map(mg_m) => mg_m.get(&{kt2}).cloned(), _ => None }}; match &{ot} {{ Some(mg_v) => mgh_charge(st, 16 + mgh_json_size(mg_v), {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Json)),
+                ))
+            }
+            Builtin::JsonIndex => {
+                if args.len() != 2 {
+                    return Err(self.unsupported("`json_index` with this arity", span));
+                }
+                let (je, jt) = self.gen_expr(&args[0].value, operand_ctx)?;
+                if jt != STy::Json {
+                    return Err(self.unsupported("`json_index` of a non-Json", args[0].value.span));
+                }
+                let (ke, kt) = self.gen_expr(&args[1].value, operand_ctx)?;
+                if kt != STy::Int {
+                    return Err(
+                        self.unsupported("`json_index` with a non-Int index", args[1].value.span)
+                    );
+                }
+                let jt2 = self.fresh("j");
+                let kt2 = self.fresh("k");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {jt2} = {je}; let {kt2} = {ke}; mgh_tick(st, {s}, {e})?; let {ot}: Option<std::rc::Rc<MgJson>> = match &*{jt2} {{ MgJson::List(mg_items) => usize::try_from({kt2}).ok().and_then(|mg_idx| mg_items.get(mg_idx)).cloned(), _ => None }}; match &{ot} {{ Some(mg_v) => mgh_charge(st, 16 + mgh_json_size(mg_v), {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Json)),
+                ))
+            }
+            Builtin::JsonStr => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_str` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<String> = match &*{at} {{ MgJson::Str(mg_s) => Some(mg_s.clone()), _ => None }}; match &{ot} {{ Some(mg_v) => mgh_charge(st, 32 + mg_v.len() as u64, {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Str)),
+                ))
+            }
+            Builtin::JsonInt => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_int` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<i64> = match &*{at} {{ MgJson::Int(mg_v) => Some(*mg_v), _ => None }}; match &{ot} {{ Some(_) => mgh_charge(st, 32, {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Int)),
+                ))
+            }
+            Builtin::JsonFloat => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_float` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<f64> = match &*{at} {{ MgJson::Float(mg_v) => Some(*mg_v), MgJson::Int(mg_v) => Some(*mg_v as f64), _ => None }}; match &{ot} {{ Some(_) => mgh_charge(st, 32, {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Float)),
+                ))
+            }
+            Builtin::JsonBool => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_bool` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<bool> = match &*{at} {{ MgJson::Bool(mg_v) => Some(*mg_v), _ => None }}; match &{ot} {{ Some(_) => mgh_charge(st, 32, {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Bool)),
+                ))
+            }
+            Builtin::JsonLen => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_len` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<i64> = match &*{at} {{ MgJson::List(mg_items) => Some(mg_items.len() as i64), MgJson::Map(mg_m) => Some(mg_m.len() as i64), _ => None }}; match &{ot} {{ Some(_) => mgh_charge(st, 32, {s}, {e})?, None => mgh_charge(st, 16, {s}, {e})? }}; {ot} }}"
+                    ),
+                    STy::Option(Box::new(STy::Int)),
+                ))
+            }
+            Builtin::JsonKeys => {
+                let (ae, aty) = one_arg(self)?;
+                if aty != STy::Json {
+                    return Err(self.unsupported("`json_keys` of a non-Json", args[0].value.span));
+                }
+                let at = self.fresh("a");
+                let ot = self.fresh("o");
+                Ok((
+                    format!(
+                        "{{ let {at} = {ae}; mgh_tick(st, {s}, {e})?; let {ot}: Option<Vec<String>> = match &*{at} {{ MgJson::Map(mg_m) => Some(mg_m.keys().cloned().collect()), _ => None }}; match {ot} {{ Some(mg_ks) => {{ mgh_charge(st, 32 + 8 * mg_ks.len() as u64 + mg_ks.iter().map(|mg_k| 16 + mg_k.len() as u64).sum::<u64>(), {s}, {e})?; Some(std::rc::Rc::new(std::cell::RefCell::new(mg_ks))) }}, None => {{ mgh_charge(st, 16, {s}, {e})?; None }} }} }}"
+                    ),
+                    STy::Option(Box::new(STy::List(Box::new(STy::Str)))),
                 ))
             }
             Builtin::Panic => {
@@ -7675,6 +8366,10 @@ impl<'a> Gen<'a> {
             STy::Option(inner) => format!(
                 "match (&{a}, &{b}) {{ (Some(mg_x), Some(mg_y)) => {}, (None, None) => true, _ => false }}",
                 self.value_eq_expr(inner, "mg_x", "mg_y", span)
+            ),
+            STy::Json => format!(
+                "std::rc::Rc::ptr_eq(&{a}, &{b}) || mgh_json_eq(&{a}, &{b}, 0, {}, {})?",
+                span.start, span.end
             ),
             STy::Result(ok, err) => format!(
                 "match (&{a}, &{b}) {{ (Ok(mg_x), Ok(mg_y)) => {}, (Err(mg_x), Err(mg_y)) => {}, _ => false }}",
