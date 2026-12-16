@@ -3363,7 +3363,7 @@ impl<'a> Gen<'a> {
                 STy::Fn { .. } => {
                     let tag = helper_tag(ty);
                     out.push_str(&format!(
-                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ match (&*mg_x, &*mg_y) {{\n"
+                        "                (MgNode::{name}(mg_x), MgNode::{name}(mg_y)) => {{ if !std::rc::Rc::ptr_eq(&mg_x, &mg_y) {{ match (mg_x.as_ref(), mg_y.as_ref()) {{\n"
                     ));
                     for site_idx in self.lambda_sites_for_sig(ty) {
                         let site = self.lambda_sites.borrow()[site_idx].clone();
@@ -8604,18 +8604,22 @@ impl<'a> Gen<'a> {
         match ty {
             // Lists compare elementwise (zip) after the ptr_eq
             // shortcut: derived Vec equality would miss the
-            // shortcut for shared NaN-containing elements.
+            // shortcut for shared NaN-containing elements. The
+            // loop (not `.all()`) keeps element `?` propagations
+            // (walker/Json equality) in the enclosing Result
+            // function — a bool closure cannot use `?` (E0277).
             STy::List(elem) => format!(
-                "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|(mg_x, mg_y)| {}))",
+                "std::rc::Rc::ptr_eq(&{a}, &{b}) || {{ let mg_b1 = {a}.borrow(); let mg_b2 = {b}.borrow(); if mg_b1.len() != mg_b2.len() {{ false }} else {{ let mut mg_ok = true; for (mg_x, mg_y) in mg_b1.iter().zip(mg_b2.iter()) {{ if !({}) {{ mg_ok = false; break; }} }} mg_ok }} }}",
                 self.value_eq_expr(elem, "mg_x", "mg_y", span)
             ),
             // Maps compare entrywise in key order (both sides are
             // BTreeMaps over the same MgKey order) after the
-            // ptr_eq shortcut. The value comparison is
-            // parenthesized: it may itself be a top-level `||`
-            // form, and `&&` binds tighter than `||`.
+            // ptr_eq shortcut. Loop form for the same `?` reason
+            // as lists; key mismatch short-circuits before the
+            // value comparison, matching the tree walker's
+            // missing-key false.
             STy::Map(_, v) => format!(
-                "std::rc::Rc::ptr_eq(&{a}, &{b}) || ({a}.borrow().len() == {b}.borrow().len() && {a}.borrow().iter().zip({b}.borrow().iter()).all(|((mg_k1, mg_v1), (mg_k2, mg_v2))| mg_k1 == mg_k2 && ({})))",
+                "std::rc::Rc::ptr_eq(&{a}, &{b}) || {{ let mg_b1 = {a}.borrow(); let mg_b2 = {b}.borrow(); if mg_b1.len() != mg_b2.len() {{ false }} else {{ let mut mg_ok = true; for ((mg_k1, mg_v1), (mg_k2, mg_v2)) in mg_b1.iter().zip(mg_b2.iter()) {{ if mg_k1 != mg_k2 || !({}) {{ mg_ok = false; break; }} }} mg_ok }} }}",
                 self.value_eq_expr(v, "mg_v1", "mg_v2", span)
             ),
             STy::Option(inner) => format!(
@@ -8693,7 +8697,11 @@ impl<'a> Gen<'a> {
                 // fields with the shared-captures ptr
                 // shortcut; different sites are unequal.
                 let tag = helper_tag(ty);
-                let mut arms = format!("match (&*{a}, &*{b}) {{ ");
+                // `.as_ref()` normalizes owned Rc places and
+                // reference places (list/map iterator items are
+                // `&Rc<MgFn<..>>`, where `&*` would yield
+                // `&Rc<..>` and the Site patterns mismatch).
+                let mut arms = format!("match ({a}.as_ref(), {b}.as_ref()) {{ ");
                 for site_idx in self.lambda_sites_for_sig(ty) {
                     let site = self.lambda_sites.borrow()[site_idx].clone();
                     let fields: Vec<(String, STy)> = site.captures_list();

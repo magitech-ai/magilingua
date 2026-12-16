@@ -7388,3 +7388,113 @@ fn native_mixed_effect_fn_sigs() {
         }
     }
 }
+#[test]
+fn native_container_equality() {
+    // Regression (PR #74 review follow-up): equality of
+    // containers holding `fn` values generated
+    // `match (&*x, &*y)` — for iterator reference places
+    // that is `&Rc<MgFn<..>>`, so Site patterns mismatched
+    // (E0308). And walker/Json element equality embedded
+    // `?` inside `.all()` bool closures (E0277). Both
+    // arms now normalize with `.as_ref()` and loop
+    // instead of `.all()`. Cases must be identical on
+    // tree/vm/native.
+    let dir = TempDir::new("native-container-equality");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "fn-containers",
+            concat!(
+                "type Holder = { f: fn(Int) -> Int }\n",
+                "fn adder(n: Int) -> fn(Int) -> Int {\n",
+                "    fn(x: Int) -> Int { x + n }\n",
+                "}\n",
+                "fn main() effects(io) {\n",
+                "    let f = fn(a: Int) -> Int { a + 1 }\n",
+                "    let g = fn(a: Int) -> Int { a + 1 }\n",
+                "    print(str([f] == [f]))\n",
+                "    print(str([f] == [g]))\n",
+                "    print(str([[f]] == [[f]]))\n",
+                "    let o: Option<fn(Int) -> Int> = Some(f)\n",
+                "    print(str(o == Some(f)))\n",
+                "    print(str(o == None))\n",
+                "    let m: Map<Str, fn(Int) -> Int> = [\"k\": f]\n",
+                "    print(str(m == [\"k\": f]))\n",
+                "    print(str(m == [\"k\": g]))\n",
+                "    print(str(Holder(f: f) == Holder(f: f)))\n",
+                "    print(str(Holder(f: f) == Holder(f: g)))\n",
+                "    let a1 = adder(1)\n",
+                "    let a2 = adder(1)\n",
+                "    let a3 = adder(2)\n",
+                "    print(str([a1] == [a2]))\n",
+                "    print(str([a1] == [a3]))\n",
+                "    print(str(f == f))\n",
+                "    print(str([f] != [g]))\n",
+                "}\n"
+            ),
+            "true\nfalse\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\ntrue\n",
+        ),
+        (
+            "fn-in-recursive-enum",
+            concat!(
+                "enum T {\n",
+                "    Leaf(fn(Int) -> Int),\n",
+                "    Node(T),\n",
+                "}\n",
+                "fn main() effects(io) {\n",
+                "    let f = fn(a: Int) -> Int { a + 1 }\n",
+                "    let g = fn(a: Int) -> Int { a + 1 }\n",
+                "    let t1 = T.Node(T.Leaf(f))\n",
+                "    let t2 = T.Node(T.Leaf(f))\n",
+                "    let t3 = T.Node(T.Leaf(g))\n",
+                "    print(str(t1 == t2))\n",
+                "    print(str(t1 == t3))\n",
+                "    print(str([t1] == [t2]))\n",
+                "    print(str([t1] == [t3]))\n",
+                "}\n"
+            ),
+            "true\nfalse\ntrue\nfalse\n",
+        ),
+        (
+            "json-and-recursive-enum-containers",
+            concat!(
+                "enum T {\n",
+                "    Leaf(Int),\n",
+                "    Node(T),\n",
+                "}\n",
+                "fn main() effects(io) {\n",
+                "    let j1 = match parse_json(\"[1, 2]\") {\n",
+                "        Result.Ok(v) => v,\n",
+                "        Result.Err(e) => panic(e),\n",
+                "    }\n",
+                "    print(str([j1] == [j1]))\n",
+                "    print(str([T.Leaf(1)] == [T.Leaf(1)]))\n",
+                "    print(str([\"k\": j1] == [\"k\": j1]))\n",
+                "}\n"
+            ),
+            "true\ntrue\ntrue\n",
+        ),
+    ];
+    for (tag, src, expected) in cases {
+        let file = dir.write(&format!("{tag}.magilingua"), src);
+        for engine in ["tree", "vm", "native"] {
+            let output = run(
+                &[
+                    "run",
+                    file.to_str().unwrap(),
+                    "--engine",
+                    engine,
+                    "--allow",
+                    "io",
+                ],
+                dir.path(),
+            );
+            assert!(
+                output.status.success(),
+                "{tag} {engine}: {} {}",
+                stdout(&output),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(stdout(&output), *expected, "{tag} {engine}");
+        }
+    }
+}
