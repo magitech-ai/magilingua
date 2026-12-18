@@ -1,0 +1,15 @@
+## Fuzz seed: closure values inside containers (native equality walker).
+enum Tree {
+    Empty,
+    Node(Tree, Int, Tree),
+}
+
+fn main() effects(io) {
+    let f = fn(x: Int) -> Int { x + 1 }
+    let g = fn(x: Int) -> Int { x + 2 }
+    print(str([f] == [f]))
+    print(str([f] == [g]))
+    let t = Tree.Node(Tree.Empty, 1, Tree.Empty)
+    print(str([t] == [t]))
+    print(str(sort_by([2, 1], fn(a: Int, b: Int) -> Bool { a < b })))
+}

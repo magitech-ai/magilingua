@@ -1,0 +1,23 @@
+## Fuzz seed: 0.3.0 sort + sort_by comparator seams.
+type Row = { key: Int, tag: Str }
+
+fn main() effects(io) {
+    let xs = [3, 1, 2]
+    print(str(sort(xs)))
+    let rows = [Row(key: 2, tag: "b"), Row(key: 1, tag: "a"), Row(key: 2, tag: "a")]
+    let less = fn(a: Row, b: Row) -> Bool {
+        if a.key < b.key {
+            true
+        } else if a.key > b.key {
+            false
+        } else {
+            a.tag < b.tag
+        }
+    }
+    let sorted = sort_by(rows, less)
+    for r in sorted {
+        print(f"{r.key} {r.tag}")
+    }
+    let by_len = ["banana", "fig", "cherry"]
+    print(str(sort_by(by_len, fn(a: Str, b: Str) -> Bool { len(a) < len(b) })))
+}
