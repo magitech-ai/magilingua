@@ -35,6 +35,15 @@ ease. Nothing here is implied to exist today.
       artifact). The deterministic harness above remains the
       CI coverage mechanism; libFuzzer is the deeper,
       on-demand sweep.
+      Post-0.3.0 campaign (2026-12-18): the mutation corpus was
+      extended with 21 Json/sort/sort_by tokens and three
+      check-clean seeds (PR #80) so the new surface is actually
+      reached. All campaigns clean, explicit exit 0: 3 × 200,000
+      deterministic mutations (seeds 20261218, 48879, 314159;
+      600,000 cases), 2 × 2,000 differential tree/vm/native runs
+      (seeds 20261218, 48879; 4,000 programs), and 85,000
+      libFuzzer runs (55k seed 20261218 + 30k seed 8675309),
+      zero artifacts, zero panics or engine divergences.
 - [x] TOCTOU-safe path resolution (dirfd-relative opens on Linux):
       component-by-component walk anchored to open directory fds via
       `/proc/self/fd/<fd>/<name>` with `O_NOFOLLOW` on every component
