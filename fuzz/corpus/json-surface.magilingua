@@ -1,0 +1,35 @@
+## Fuzz seed: the 0.3.0 Json surface (parse, accessors, constructors).
+fn main() effects(io) {
+    let doc = parse_json("[{\"name\":\"ada\",\"age\":36},{\"name\":\"alan\"}]")
+    match doc {
+        Result.Ok(root) => {
+            let mut obj: Map<Str, Json> = [:]
+            match json_index(root, 0) {
+                Option.Some(item) => {
+                    match json_get(item, "name") {
+                        Option.Some(name) => set(obj, "name", name),
+                        Option.None => nil,
+                    }
+                    match json_get(item, "age") {
+                        Option.Some(age) => {
+                            match json_int(age) {
+                                Option.Some(n) => set(obj, "age", json_from_int(n + 1)),
+                                Option.None => nil,
+                            }
+                        },
+                        Option.None => nil,
+                    }
+                },
+                Option.None => nil,
+            }
+            set(obj, "list", json_array([json_null(), json_from_bool(true)]))
+            match json_len(root) {
+                Option.Some(n) => set(obj, "len", json_from_int(n)),
+                Option.None => nil,
+            }
+            print(to_json(json_object(obj)))
+            print(json_type(root))
+        },
+        Result.Err(e) => print(e),
+    }
+}
