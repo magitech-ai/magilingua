@@ -73,11 +73,24 @@ struct Parser {
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
+        Self::with_depth(tokens, 0)
+    }
+
+    /// Create a sub-parser inheriting the parent's active nesting depth.
+    /// Interpolation expressions are parsed by a fresh `Parser` over the
+    /// lexer's nested FStr token stream, so resetting depth to 0 lets
+    /// nested interpolations multiply recursive stack frames (e.g. 36
+    /// interpolations × 90 parenthesised expressions ≈ 3,200 frames)
+    /// and abort the process with a stack overflow before the exact
+    /// post-parse `depth_excess_span` gate can reject the program.
+    /// Carrying depth across the boundary makes the `guarded` cap
+    /// cumulative and keeps parsing stack-safe by construction.
+    fn with_depth(tokens: Vec<Token>, depth: usize) -> Self {
         Parser {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
-            depth: 0,
+            depth,
         }
     }
 
@@ -875,7 +888,7 @@ impl Parser {
                     match part {
                         FPart::Text(text) => out.push(StrPart::Text(text)),
                         FPart::Expr(tokens) => {
-                            let mut sub = Parser::new(tokens);
+                            let mut sub = Parser::with_depth(tokens, self.depth);
                             let expr = match sub.parse_expr() {
                                 Ok(expr) => expr,
                                 Err(()) => {

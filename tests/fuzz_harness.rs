@@ -28,6 +28,7 @@ const REGRESSION_SEEDS: &[(&str, Option<&str>)] = &[
     ("deep-parens.magilingua", Some("E0208")),
     ("deep-type.magilingua", Some("E0208")),
     ("else-if-chain.magilingua", Some("E0208")),
+    ("interp-depth-compose.magilingua", Some("E0208")),
     ("nested-blocks.magilingua", Some("E0208")),
     ("nested-interp.magilingua", Some("E0102")),
     ("postfix-chain.magilingua", Some("E0208")),
