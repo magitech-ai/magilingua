@@ -17,6 +17,14 @@ ease. Nothing here is implied to exist today.
       postfix chains (100-operation cap)/types/blocks/else-if/interpolation
       now produce `E0208`/`E0102` diagnostics);
       counterfactual: removing the guards makes the harness abort.
+      Cumulative interpolation depth (2026-12-25): interpolation
+      sub-parsers previously reset `Parser.depth` to 0, so composed
+      inputs (5 nested `f"..."` × 90 parenthesised expressions)
+      overflowed the stack before the post-parse AST-depth gate.
+      Sub-parsers now inherit the parent's depth via `Parser::with_depth`,
+      making the `guarded` cap cumulative across interpolation
+      boundaries; regression seed `interp-depth-compose.magilingua`
+      pins `E0208` (pre-fix: stack overflow, exit 134).
       libFuzzer harness (2026-12-15, opt-in): feasibility
       probe found only the stable toolchain installed and
       `cargo fuzz` absent, with `libfuzzer-sys` an external

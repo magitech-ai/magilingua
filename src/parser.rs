@@ -16,13 +16,14 @@ pub fn parse(tokens: Vec<Token>, comments: Vec<Comment>) -> ParseOutput {
     let mut parser = Parser::new(tokens);
     let items = parser.parse_items();
     let mut diagnostics = parser.diagnostics;
-    // Exact tree-depth gate: per-sub-parser counters cannot see
-    // compositions across interpolation boundaries (each nested
-    // interpolation parses with fresh counters), so the bound the
-    // later stages rely on is enforced here, once, on the finished
-    // tree with the same iterative walker the entry points use.
-    // This makes "parser-legal => within MAX_AST_DEPTH" true by
-    // construction rather than by counter arithmetic.
+    // Exact tree-depth gate: parser nesting is bounded incrementally
+    // (including cumulatively across interpolation boundaries), but
+    // flat operator/postfix chains build deep trees without deep
+    // recursion, so the bound the later stages rely on is also
+    // enforced here, once, on the finished tree with the same
+    // iterative walker the entry points use. This makes
+    // "parser-legal => within MAX_AST_DEPTH" true by construction
+    // rather than by counter arithmetic.
     if diagnostics.iter().all(|d| !d.is_error()) {
         let program = Program { items, comments };
         return match depth_excess_span(&program) {
@@ -73,11 +74,24 @@ struct Parser {
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
+        Self::with_depth(tokens, 0)
+    }
+
+    /// Create a sub-parser inheriting the parent's active nesting depth.
+    /// Interpolation expressions are parsed by a fresh `Parser` over the
+    /// lexer's nested FStr token stream, so resetting depth to 0 lets
+    /// nested interpolations multiply recursive stack frames (e.g. 36
+    /// interpolations × 90 parenthesised expressions ≈ 3,200 frames)
+    /// and abort the process with a stack overflow before the exact
+    /// post-parse `depth_excess_span` gate can reject the program.
+    /// Carrying depth across the boundary makes the `guarded` cap
+    /// cumulative and keeps parsing stack-safe by construction.
+    fn with_depth(tokens: Vec<Token>, depth: usize) -> Self {
         Parser {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
-            depth: 0,
+            depth,
         }
     }
 
@@ -875,7 +889,7 @@ impl Parser {
                     match part {
                         FPart::Text(text) => out.push(StrPart::Text(text)),
                         FPart::Expr(tokens) => {
-                            let mut sub = Parser::new(tokens);
+                            let mut sub = Parser::with_depth(tokens, self.depth);
                             let expr = match sub.parse_expr() {
                                 Ok(expr) => expr,
                                 Err(()) => {
