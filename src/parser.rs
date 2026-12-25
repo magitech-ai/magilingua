@@ -16,13 +16,14 @@ pub fn parse(tokens: Vec<Token>, comments: Vec<Comment>) -> ParseOutput {
     let mut parser = Parser::new(tokens);
     let items = parser.parse_items();
     let mut diagnostics = parser.diagnostics;
-    // Exact tree-depth gate: per-sub-parser counters cannot see
-    // compositions across interpolation boundaries (each nested
-    // interpolation parses with fresh counters), so the bound the
-    // later stages rely on is enforced here, once, on the finished
-    // tree with the same iterative walker the entry points use.
-    // This makes "parser-legal => within MAX_AST_DEPTH" true by
-    // construction rather than by counter arithmetic.
+    // Exact tree-depth gate: parser nesting is bounded incrementally
+    // (including cumulatively across interpolation boundaries), but
+    // flat operator/postfix chains build deep trees without deep
+    // recursion, so the bound the later stages rely on is also
+    // enforced here, once, on the finished tree with the same
+    // iterative walker the entry points use. This makes
+    // "parser-legal => within MAX_AST_DEPTH" true by construction
+    // rather than by counter arithmetic.
     if diagnostics.iter().all(|d| !d.is_error()) {
         let program = Program { items, comments };
         return match depth_excess_span(&program) {
